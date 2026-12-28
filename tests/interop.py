@@ -408,7 +408,13 @@ def xattrs_of_nodes_again(s, d): tagged_nodes(s, d); subprocess.run(["cp", "-a",
 @scenario("-aX -n", linux=True, xattrs=True)
 def xattrs_dry_run(s, d): tagged(s, d)
 
-@scenario("-aX --link-dest=../prev", linux=True, xattrs=True, itemize=False)
+@scenario("-aX --copy-dest=../prev", linux=True, xattrs=True)
+def xattrs_copy_dest(s, d): xattrs_link_dest(s, d); os.mkfifo(f"{s}/p"); os.mkfifo(f"{os.path.dirname(d)}/prev/p"); [os.utime(p, (T0, T0)) for p in (f"{s}/p", f"{os.path.dirname(d)}/prev/p")]
+
+@scenario("-aX --compare-dest=../prev", linux=True, xattrs=True)
+def xattrs_compare_dest(s, d): xattrs_link_dest(s, d)
+
+@scenario("-aX --link-dest=../prev", linux=True, xattrs=True)
 def xattrs_link_dest(s, d):
     p = os.path.dirname(d) + "/prev"; tagged(s, d); shutil.copytree(s, p, symlinks=True); settle(p); os.setxattr(f"{p}/small", "user.a", b"other")
 
@@ -418,6 +424,13 @@ def acl(path, *entries, default=False):
     os.setxattr(path, "system.posix_acl_default" if default else "system.posix_acl_access", raw)
 
 U, USER, G, GROUP, MASK, O, NOID = 1, 2, 4, 8, 16, 32, 0xffffffff
+
+@scenario("-rA --no-p", linux=True, xattrs=True, itemize=False)
+def acls_without_modes(s, d):
+    for n in ("new", "old", "same"):
+        write(f"{s}/{n}/f", "f", mode=0o664); write(f"{s}/{n}/plain", "f", mode=0o664); os.chmod(f"{s}/{n}", 0o775)
+        acl(f"{s}/{n}/f", (U, 6, NOID), (USER, 7, 5), (G, 6, NOID), (MASK, 7, NOID), (O, 4, NOID)); acl(f"{s}/{n}", (U, 7, NOID), (USER, 7, 5), (G, 5, NOID), (MASK, 7, NOID), (O, 5, NOID))
+        if n != "new": write(f"{d}/{n}/f", "f" if n == "same" else "older", mode=0o600); write(f"{d}/{n}/plain", "older", mode=0o600)
 
 def listed_nodes(d, user=77):
     for n in nodes(d):
@@ -1122,6 +1135,32 @@ def crtimes_dry(s, d): with_births(s, d)
 def crtimes_without_support(s, d): basic(s)
 
 
+def with_old_versions(name, options, **kw):
+    def setup(s, d):
+        old(s, d); write(f"{d}/a.txt", "before\n", T0 - 500, 0o640); write(f"{s}/longer", "start, and the rest"); write(f"{d}/longer", "start"); os.symlink("elsewhere", f"{s}/turned"); os.symlink("here", f"{d}/turned")
+        write(f"{s}/big2", text(90_000)); write(f"{d}/big2", text(90_000).replace(b"a", b"b", 40)); write(f"{d}/sub/gone"); write(f"{s}/new")
+    setup.__name__ = "keeps_" + name; scenario(options)(setup)
+
+def old(s, d): basic(s); basic(d); write(f"{s}/sub/b", "changed")
+
+# With --inplace there's nothing to rename: the old version has to be copied before it's lost.
+for name, options in (("inplace", "-ab --inplace"), ("inplace_without_times", "-rlb --inplace"), ("inplace_suffix", "-ab --inplace --suffix=.old --delete"), ("inplace_inside", "-a --inplace --backup-dir=.kept --delete"),
+                      ("inplace_delta", "-ab --inplace --no-whole-file"), ("append", "-ab --append"), ("append_verify", "-ab --append-verify"), ("append_verify_without_times", "-rb --append-verify"), ("devices", "-ab --write-devices"),
+                      ("dry", "-abn --inplace"), ("told", "-ab --info=backup --debug=backup"), ("inplace_told", "-ab --inplace --info=backup")): with_old_versions(name, options)
+
+# Written in place, but starting from another file: nothing of it is where it should be yet.
+def starts_elsewhere(s, d):
+    whole = text(300_000, 31); prev = f"{os.path.dirname(d)}/prev"
+    for n, old in (("cut", whole[:200_000]), ("grown", whole + b"more"), ("edited", whole[:150_000] + b"!" + whole[150_000:]), ("damaged", b"!" + whole[1:])):
+        write(f"{s}/{n}", whole, T0 + 5); write(f"{prev}/{n}", old); write(f"{s}/both/{n}", whole, T0 + 5); write(f"{prev}/both/{n}", old); write(f"{d}/both/{n}", old[:100_000])
+    write(f"{s}/name.one", whole, T0 + 5); write(f"{d}/name.two", whole[:250_000] + b"!")
+
+for way in ("--inplace", "--write-devices", "--append", "--append-verify", "--inplace --sparse"):
+    for kind in ("--link-dest=../prev", "--copy-dest=../prev", "--compare-dest=../prev", "--fuzzy"):
+        setup = lambda s, d: starts_elsewhere(s, d); setup.__name__ = "elsewhere_in_place" + re.sub("[^a-z]+", "_", way + kind)
+        # Stock rsync doesn't get it right with --append.
+        if "append" not in way: scenario(f"-a --no-whole-file {way} {kind}", itemize=False)(setup)
+
 # ---- the environment
 
 def with_lists(name, value, args):
@@ -1455,6 +1494,137 @@ def with_mistake(option):
 for option in ("--block-size=200000", "--usermap=", "--suffix=a/b", "--suffix=", "--files-from=", "--password-file=NAMES", "--block-size=1M"): with_mistake(option)
 
 
+# ---- what is somewhere else, and what is in the way
+
+def elsewhere(s, d):
+    """Everything there is, as it is in another directory, or with another mode, time or contents."""
+    prev = f"{os.path.dirname(d)}/prev"
+    for how in ("same", "mode", "time", "text", "here", "stale"):
+        for root in (s, prev):
+            other = root == prev
+            write(f"{root}/{how}/f", "right" if how != "text" or not other else "wrong", T0 + 7 * (how == "time" and other), 0o600 if how == "mode" and other else 0o644)
+            write(f"{root}/{how}/in/g", "g"); os.chmod(f"{root}/{how}/in", 0o700 if how == "mode" and other else 0o755)
+            os.symlink("a" if how != "text" or not other else "b", f"{root}/{how}/l"); os.mkfifo(f"{root}/{how}/p", 0o600 if how == "mode" and other else 0o640); os.utime(f"{root}/{how}/p", (T0, T0))
+            for n in ("one", "two"): os.link(f"{root}/{how}/f", f"{root}/{how}/{n}")
+    write(f"{d}/here/f", "right"); write(f"{d}/here/one", "right"); write(f"{d}/stale/f", "old", T0 - 9, 0o640); os.symlink("old", f"{d}/stale/l"); os.makedirs(f"{d}/stale/in")
+
+def with_elsewhere(kind, options):
+    def setup(s, d): elsewhere(s, d); settle(f"{os.path.dirname(d)}/prev")
+    setup.__name__ = f"elsewhere_{kind}{options.replace(' ', '')}".replace("-", "_"); told(f"{options} -i --{kind}-dest=../prev", no_dir_times="t" not in options and "a" not in options)(setup)
+
+for kind in ("link", "copy", "compare"):
+    # Without -H, "one" and "two" are files like any other. With it, stock rsync hangs now and then when it has only some of the names.
+    for options in ("-a", "-r", "-rt", "-rlD", "-a -ii", "-rlt --checksum", "-a --size-only", "-aI"): with_elsewhere(kind, options)
+
+def linked_group(there):
+    """Three names of one file. `there` says how each is at the destination: newer, older, right or absent."""
+    def setup(s, d):
+        write(f"{s}/a", "source", T0)
+        for n in "bc": os.link(f"{s}/a", f"{s}/{n}")
+        for n, how in zip("abc", there):
+            if how != "-": write(f"{d}/{n}", {"n": "newer!!", "o": "old", "r": "source"}[how], T0 + {"n": 50, "o": -50, "r": 0}[how])
+    return setup
+
+for there in ("n--", "nr-", "no-", "-n-", "--n", "nnn", "o--", "-o-", "r--", "rrr", "-r-"):
+    for name, options in (("update", "-aHu"), ("ignore_existing", "-aH --ignore-existing"), ("existing", "-aH --existing"), ("too_big", "-aH --max-size=2"), ("removing", "-aH --remove-source-files")):
+        setup = linked_group(there); setup.__name__ = f"group_{name}_{there.replace('-', '_')}"; setup.compare_source = True; scenario(options)(setup)
+
+@scenario("-aH --compare-dest=../prev")
+def group_elsewhere(s, d): linked_group("---")(s, d); linked_group("---")(f"{os.path.dirname(d)}/prev", d)
+
+def in_the_way(s, d):
+    write(f"{s}/dir/f", "f"); write(f"{s}/dir/in/g", "g"); write(f"{d}/dir", "a file"); write(f"{s}/file", "f"); write(f"{d}/file/in/g", "g"); os.symlink("q", f"{s}/link"); write(f"{d}/link/k", "k"); os.mkfifo(f"{s}/pipe"); os.makedirs(f"{d}/pipe")
+    os.symlink("q", f"{s}/link2"); os.makedirs(f"{d}/link2"); write(f"{s}/through/f", "f"); os.makedirs(f"{d}/real"); os.symlink("real", f"{d}/through")
+
+for name, options in (("plain", "-a"), ("dry", "-an"), ("delete", "-a --delete"), ("delete_dry", "-an --delete"), ("force_dry", "-an --force"), ("protected", "-an --delete --exclude=k"), ("backup", "-ab"), ("backup_delete", "-ab --delete"), ("existing", "-a --existing")):
+    setup = lambda s, d: in_the_way(s, d); setup.__name__ = "in_the_way_" + name; setup.no_dir_times = True; scenario(options)(setup)
+
+# Stock rsync gives the file that stays the time of the directory that couldn't be made.
+@scenario("-a --ignore-existing", itemize=False)
+def in_the_way_ignored(s, d): in_the_way(s, d); os.remove(f"{d}/dir"); os.mkdir(f"{d}/dir")
+in_the_way_ignored.no_dir_times = in_the_way_ignored.no_link_times = True
+
+@scenario("-rlD")
+def without_modes(s, d):
+    """Pipes keep the mode of what they replace, files don't."""
+    for n, make in (("link", lambda p: os.symlink("x", p)), ("file", lambda p: write(p, "x", mode=0o604)), ("pipe", lambda p: os.mkfifo(p, 0o604))): os.mkfifo(f"{s}/p.{n}", 0o640); make(f"{d}/p.{n}"); write(f"{s}/f.{n}", "f", mode=0o640); make(f"{d}/f.{n}")
+
+@scenario("-r")
+def inherits_group(s, d): write(f"{s}/a/b/f"); os.makedirs(f"{d}/x"); os.chmod(d, 0o2755); write(f"{s}/x/y/f"); os.chmod(f"{d}/x", 0o2775)
+inherits_group.no_dir_times = True
+
+@scenario("-rtb --backup-dir=../kept --delete")
+def backup_directories(s, d):
+    for n, mode in (("a", 0o700), ("a/b", 0o1777), ("gone", 0o750)): write(f"{d}/{n}/f", "old", T0 - 9); os.chmod(f"{d}/{n}", mode)
+    write(f"{s}/a/f", "new"); write(f"{s}/a/b/f", "new")
+
+# With --no-dirs, a stock client refuses names that it asked for itself.
+NAMED = "a/\nfile/\nlnk/\ndeep/er/\n#not a comment\n;nor this\nabsent/\n"
+def named(s, d): write(f"{s}/a/f"); write(f"{s}/a/b/g"); write(f"{s}/file"); write(f"{s}/target/t"); os.symlink("target", f"{s}/lnk"); write(f"{s}/deep/er/h"); write(f"{s}/#not a comment"); write(f"{s}/;nor this")
+for name, options in (("relative", "-lt"), ("flat", "-lt --no-R"), ("recursive", "-ltr"), ("flat_recursive", "-ltr --no-R"), ("no_dirs", "-lt --no-dirs"), ("no_dirs_flat", "-lt --no-dirs --no-R")):
+    setup = lambda s, d: named(s, d); setup.__name__ = "names_with_slash_" + name; scenario(options + " --files-from=NAMES", files_from=NAMED if "no_dirs" not in name else NAMED.replace("#not a comment\n;nor this\n", ""), push_only="no_dirs" in name)(setup)
+
+# When it sends with -R, brsync makes the whole list at once, and a stock client says so.
+def from_root(s, d): write(f"{s}/a/f"); write(f"{s}/a/b/g"); os.symlink("f", f"{s}/a/l")
+for name, options in (("all", "-aR"), ("contents", "-dRl"), ("skipped", "-R"), ("excluded", "-aR --exclude=/a"), ("not_implied", "-aR --no-implied-dirs"), ("verbose", "-aRv --no-i")):
+    setup = lambda s, d: from_root(s, d); setup.sources = lambda s: [f"{s}/a/"]; setup.__name__ = "from_root_" + name; told(options + ("" if "v" in options else " -i"), push_only="v" in options)(setup)
+
+@scenario("-a --modify-window=0 -zz --protocol=28")
+def itemized_before_29(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 5); write(f"{s}/turned/x"); write(f"{d}/turned", "file")
+
+for name, options in (("fuzzy", "-ay"), ("prune", "-am"), ("several_dirs", "-a --link-dest=../x --link-dest=../y"), ("merge", "-aF"), ("negated", "-a --filter=-!_*.o"), ("acls", "-aA"), ("xattrs", "-aX")):
+    setup = lambda s, d: basic(s); setup.__name__ = "too_old_for_" + name; scenario(options + " --protocol=28", linux=name in ("acls", "xattrs"), no_local=name in ("acls", "xattrs"))(setup)
+
+def labelled(s, d):
+    write(f"{s}/f", "f"); write(f"{d}/f", "f")
+    for n, v in (("a", b"1"), ("ab", b"2"), ("b", b"3")): os.setxattr(f"{s}/f", "user." + n, v)
+    for n, v in (("a", b"old"), ("old", b"5")): os.setxattr(f"{d}/f", "user." + n, v)
+
+for name, rules in (("exclude", "-x_user.a*"), ("negated", "-x!_user.b"), ("receiver", "-xr_*"), ("sender", "-xs_*"), ("protect", "Px_user.old"), ("hide", "Hx_user.a"), ("include", "+x_user.a,-x_*"), ("anchored", "-x_/user.a"), ("leaf", "-x_a"), ("perishable", "-xp_user.a"), ("deleting", "-xr_user.old")):
+    setup = lambda s, d: labelled(s, d); setup.__name__ = "xattr_rule_" + name; scenario(["-aX", *(["--delete"] if name == "deleting" else []), *("--filter=" + r for r in rules.split(","))], linux=True)(setup)
+
+@scenario("-a --inplace --no-whole-file")
+def in_place_read_only(s, d): delta(s, d); [os.chmod(f"{b}/{f}", 0o444) for b, _, fs in os.walk(d) for f in fs]
+
+@scenario("-ab --backup-dir=.kept --delete-delay")
+def delayed_and_kept(s, d): basic(s); write(f"{d}/.kept/old/x"); write(f"{d}/a.txt", "old", T0 - 9); write(f"{d}/gone/y"); write(f"{d}/sub/z")
+
+for name, options in (("dirlinks", "-aXk"), ("unsafe", "-aX --copy-unsafe-links"), ("all", "-aXL"), ("unsafe_acls", "-aA --copy-unsafe-links")):
+    def setup(s, d):
+        out = f"{os.path.dirname(d)}/out"; write(f"{s}/real/f"); write(f"{out}/o"); os.symlink("real", f"{s}/dl"); os.symlink(out, f"{s}/ol"); os.symlink(f"{out}/o", f"{s}/of"); os.symlink("real/f", f"{s}/fl")
+        for p in (f"{s}/real", f"{s}/real/f", out, f"{out}/o"): os.setxattr(p, "user.k", b"v")
+    setup.__name__ = "followed_with_attributes_" + name; scenario(options, linux=True)(setup)
+
+@scenario("-a --remove-source-files -kK", itemize=False)
+def removed_by_another_name(s, d): write(f"{s}/real/f"); os.symlink("real", f"{s}/again")
+
+def labelled_deep(s, d):
+    for n in ("f", "sub/f", "sub/in/f", "other/f"):
+        write(f"{s}/{n}", "f")
+        for k in "ab": os.setxattr(f"{s}/{n}", "user." + k, b"1")
+    write(f"{s}/sub/.f", "-x user.a\n")
+
+@scenario(["-aX", "-f", ": .f"], linux=True)
+def xattr_rule_in_a_directory(s, d): labelled_deep(s, d)
+
+for line in ("- *.o", "*.o", "+ a.o\n*.o", "*.o\n!\nc", "# c\n*.o", "-*.o", "P a.o", "exclude *.o"):
+    for kind in (":-", ":+", ":n-", ":-w", ":C", ".-", "exclude-from"):
+        def setup(s, d, line=line, kind=kind):
+            for n in ("a.o", "b.o", "- x.o", "+ a.o", "c", "sub/a.o", "sub/c"): write(f"{s}/{n}")
+            write(f"{s}/{'.cvsignore' if kind == ':C' else '.f'}", line + "\n")
+        setup.__name__ = "patterns_only_" + re.sub("[^A-Za-z0-9]+", lambda m: "_" + "".join(f"{ord(c):x}" for c in m[0]) + "_", kind + line)
+        scenario(["-a", f"--exclude-from={{W}}/src/.f" if kind == "exclude-from" else f"--filter={kind} {{W}}/src/.f" if kind == ".-" else f"--filter={kind}" if kind == ":C" else f"--filter={kind} .f"], push_only=True)(setup)
+
+for there in ("o--", "-o-", "nr-", "nnn", "-r-"):
+    setup = linked_group(there); setup.__name__ = f"group_append_{there.replace('-', '_')}"; scenario("-aH --append")(setup)
+
+@scenario("-rt --usermap=0:7 --groupmap=0:7 --no-o --no-g", linux=True, root=True)
+def maps_taken_back(s, d): basic(s)
+
+for name, options in (("list", "-av"), ("list_at_once", "-av --no-i-r"), ("deltas", "-avv --no-whole-file"), ("whole", "-avv -W"), ("stats", "-a --stats --no-i-r"), ("silenced", "-av --info=flist0"), ("quiet", "-avq")):
+    setup = lambda s, d: delta(s, d); setup.__name__ = "announces_" + name; told(options)(setup)
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -1483,8 +1653,8 @@ def snapshot(root, opts):
 
 
 # What stock rsync tells that has no equal here, and numbers that depend on the implementation.
-UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
-COUNTS = re.compile(rb"(?<=sent )[\d,.]+|(?<=received )[\d,.]+|[\d,.]+(?:[KMG]i?)?(?= bytes/sec)|(?<=speedup is )[\d,.]+")
+UNTOLD = re.compile(rb"done$|building file list \.\.\. $|Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
+COUNTS = re.compile(rb"(?<=sent )[\d,.]+|(?<=received )[\d,.]+|[\d,.]+(?:[KMG]i?)?(?= bytes/sec)|(?<=speedup is )[\d,.]+|(?<=hash_hits=)\d+|(?<=false_alarms=)\d+|(?<=File list size: ).+|[\d.]+(?= seconds)")
 
 
 # Since some version after 3.5.0.
@@ -1493,7 +1663,7 @@ counts_blocks = False
 
 def plain_lines(lines):
     if not counts_blocks: lines = [l for l in lines if not l.startswith(TOUCHED)]
-    return [COUNTS.sub(b"N", l) for l in lines if not UNTOLD.match(l) or l in (b"building file list", b"receiving file list")]
+    return [COUNTS.sub(b"N", l) for l in lines if not UNTOLD.match(l)]
 
 
 def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
@@ -1630,6 +1800,40 @@ def list_checks(ours, ref, ctx):
         want = go(program, ["-r", "--list-only", f"--rsync-path={ref}", "-e", ctx.rsh, "s/", f"h:{w}/x/"]); results.append(want[0] == 0 and b"a.txt" in b"".join(want[1]) and not os.listdir(f"{w}/x"))
         results[-1] or print(f"FAIL list to another place with {program}: {want}")
     return results
+
+
+def append_checks(ours, ctx):
+    """--append with a version elsewhere, which stock rsync leaves half done: it has to end up right."""
+    results = []; w = f"{ctx.tmp}/w"
+    for way in ("--append", "--append-verify"):
+        for kind in ("--link-dest", "--copy-dest", "--compare-dest", "--fuzzy"):
+            subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True); starts_elsewhere(f"{w}/s", f"{w}/d"); option = kind if kind == "--fuzzy" else f"{kind}=../prev"
+            code = subprocess.run([ours, "-a", way, option, f"--rsync-path={ours}", "-e", ctx.rsh, f"{w}/s/", f"h:{w}/d/"]).returncode
+            bad = [n for n in ("cut", "grown", "edited", "damaged", "name.one", "both/cut") if open(f"{w}/s/{n}", "rb").read() != open(f"{w}/d/{n}", "rb").read()]
+            results.append(code == 0 and not bad); results[-1] or print(f"FAIL {way} {option}: status {code}, wrong: {bad}")
+    return results
+
+
+def mount_checks(ours, ref, ctx):
+    """-x stays in one file system, also when it deletes. Only root can mount, and not everywhere."""
+    results = []; w = f"{ctx.tmp}/w"; places = [f"{w}/{p}" for p in ("d/m", "d/n/o", "d/both", "s/there")]
+    def clear():
+        for p in places: subprocess.run(["umount", p], stderr=subprocess.DEVNULL)
+        shutil.rmtree(w, ignore_errors=True)
+    def fill():
+        clear(); basic(f"{w}/s"); write(f"{w}/s/both/f"); write(f"{w}/d/gone/x"); os.makedirs(f"{w}/s/there")
+        for p in places:
+            os.makedirs(p, exist_ok=True)
+            if subprocess.run(["mount", "-t", "tmpfs", "none", p], stderr=subprocess.DEVNULL).returncode: return False
+            write(f"{p}/keep", "precious")
+        return True
+    if sys.platform != "linux" or os.geteuid() != 0 or not fill(): clear(); return []
+    for options in ("-ax --delete -vv", "-ax --delete-excluded --exclude=zz -v", "-axn --delete -v", "-axx --delete -vv", "-axx", "-ax --delete-before", "-ax --delete-delay", "-a"):
+        def go(program):
+            fill(); p = subprocess.run([program, *options.split(), f"{w}/s/", f"{w}/d/"], stdout=subprocess.PIPE, stderr=subprocess.PIPE); return p.returncode, plain_lines(sorted(p.stdout.split(b"\n"))), snapshot(f"{w}/d", dict(no_dir_times=True))
+        want, got = go(ref), go(ours); results.append(want == got)
+        if want != got: print(f"FAIL mounts {options}\n    want {[x for x in want[1] if x not in got[1]]} {want[0]}\n    got  {[x for x in got[1] if x not in want[1]]} {got[0]}\n    files {set(want[2].items()) ^ set(got[2].items())}")
+    clear(); return results
 
 
 def other_checks(ours, ctx):
@@ -2232,7 +2436,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "starts_elsewhere", "announces_", "itemized_before", "inherits_group", "backup_directories"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
@@ -2291,6 +2495,8 @@ def main():
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))
     if ctx.k in "other": results = other_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if ctx.k in "appended elsewhere": results = append_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "mounts": results = mount_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "lists":
         results = list_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "batch":

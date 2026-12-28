@@ -38,12 +38,15 @@ that brsync doesn't have is an error, never ignored.
 - Symlinks copied, followed (`-L`, `-k`, `--copy-unsafe-links`), left out or
   kept at the destination (`-K`)
 - Files on their way while the rest of the tree is still being read
-- Snapshots with `--link-dest`, and lists of names with `--files-from`
+- Snapshots with `--link-dest`, and lists of names with `--files-from`. With
+  `--backup`, the version that `--link-dest` or `--compare-dest` replaces is
+  kept; stock rsync loses it
 - Interrupted copies that go on: `--partial-dir`, `--append`
 - Batches to repeat an update elsewhere (`--write-batch`, `--read-batch`), in
   rsync's own format. One that rsync writes needs `--no-inc-recursive`
 - Extended attributes (`-X`), ACLs on Linux (`-A`), both on special files too,
-  and creation times on macOS (`-N`)
+  and creation times on macOS (`-N`). Filters choose which attributes
+  (`--filter='-x user.cache*'`)
 - Lists and records that say what you ask for: `--info`, `--out-format`,
   `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
 - An end at a set time: `--stop-at`, `--stop-after`
@@ -160,13 +163,15 @@ ends by itself, with an error of its own.
 ```sh
 blood test                          # units
 tests/interop.py build/brsync       # against the rsync on this machine
+tests/combinations.py build/brsync  # the same, with random trees and options
 tests/linux.sh                      # everything, in a container with Debian's
 tests/macos.sh                      # everything, against Apple's and Homebrew's
 ```
 
 Each scenario of `tests/interop.py` runs with stock rsync at both ends first.
 brsync then takes one end, or both, and has to leave the same files, exit with
-the same status and print the same `-i` list.
+the same status and print the same `-i` list. `tests/combinations.py` does it with
+options that nobody thought of together, and says which of them a failure needs.
 
 ## Origins
 

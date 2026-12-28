@@ -15,6 +15,8 @@ priv fn subject_of(word: str) -> (str, u8) {
 pub struct Info {
     pub backup: u8 = 0
     pub del: u8 = 0
+    pub flist: u8 = 0
+    pub mount: u8 = 0
     pub name: u8 = 0
     pub nonreg: u8 = 1
     pub progress: u8 = 0
@@ -27,8 +29,8 @@ pub struct Info {
 /// What `-v` turns on, by how often it's given.
 pub fn Info.of(verbose: u32) -> Info {
     let i = Info {}
-    if verbose >= 1 { i.del = 1; i.name = 1; i.stats = 1; i.symsafe = 1 }
-    if verbose >= 2 { i.backup = 1; i.name = 2; i.remove = 1; i.skip = 1 }
+    if verbose >= 1 { i.del = 1; i.flist = 1; i.name = 1; i.stats = 1; i.symsafe = 1 }
+    if verbose >= 2 { i.backup = 1; i.mount = 1; i.name = 2; i.remove = 1; i.skip = 1 }
     i
 }
 
@@ -56,9 +58,11 @@ pub fn Info.change(mut i: Info, text: str) fails { Fault } {
             "stats" => i.stats = level,
             "symsafe" => i.symsafe = level,
             // brsync has nothing to say about these, at any level.
-            "copy" | "flist" | "misc" | "mount" => {},
+            "copy" | "misc" => {},
+            "flist" => i.flist = level,
+            "mount" => i.mount = level,
             "all" => i = Info {
-                backup: level, del: level, name: level, nonreg: level, progress: level, remove: level,
+                backup: level, del: level, flist: level, mount: level, name: level, nonreg: level, progress: level, remove: level,
                 skip: level, stats: level, symsafe: level,
             },
             "none" => i = Info { nonreg: 0 },
@@ -71,7 +75,7 @@ pub fn Info.change(mut i: Info, text: str) fails { Fault } {
 pub fn Info.unlike(i: Info, other: Info) -> Vec<(str, u8)> {
     let out: Vec<(str, u8)> = []
     for (name, mine, theirs) in [
-        ("BACKUP", i.backup, other.backup), ("DEL", i.del, other.del), ("NAME", i.name, other.name),
+        ("BACKUP", i.backup, other.backup), ("DEL", i.del, other.del), ("FLIST", i.flist, other.flist), ("MOUNT", i.mount, other.mount), ("NAME", i.name, other.name),
         ("NONREG", i.nonreg, other.nonreg), ("PROGRESS", i.progress, other.progress), ("REMOVE", i.remove, other.remove),
         ("SKIP", i.skip, other.skip), ("STATS", i.stats, other.stats), ("SYMSAFE", i.symsafe, other.symsafe),
     ] {
@@ -85,6 +89,8 @@ Use OPT or OPT1 for level 1 output, OPT2 for level 2, etc.; OPT0 silences.
 
 BACKUP     files backed up
 DEL        deletions at the destination
+FLIST      1) when the list of files is made, 2) and how far it is
+MOUNT      mount points left out or kept
 NAME       1) names of what changes, 2) and of what doesn't
 NONREG     skipped non-regular files (on unless it's 0)
 PROGRESS   1) progress of each file, 2) of everything
@@ -93,11 +99,11 @@ SKIP       files left out by an option (2 says more)
 STATS      1) totals at the end, 2) with details
 SYMSAFE    symlinks copied because they're unsafe
 
-COPY, FLIST, MISC and MOUNT are accepted, but brsync has nothing to say there.
+COPY and MISC are accepted, but neither brsync nor rsync has anything to say there.
 ALL        all of them
 NONE       none of them
 
--v means DEL,NAME,STATS,SYMSAFE and -vv adds BACKUP,NAME2,REMOVE,SKIP.
+-v means DEL,FLIST,NAME,STATS,SYMSAFE and -vv adds BACKUP,MOUNT,NAME2,REMOVE,SKIP.
 """
 
 /// How much to say about what goes on inside, as `--debug` takes it.
@@ -107,7 +113,9 @@ pub struct Debug {
     pub cmd: u8 = 0
     pub connect: u8 = 0
     pub del: u8 = 0
+    pub deltasum: u8 = 0
     pub filter: u8 = 0
+    pub flist: u8 = 0
     pub fuzzy: u8 = 0
     pub nstr: u8 = 0
     pub proto: u8 = 0
@@ -116,7 +124,7 @@ pub struct Debug {
 /// What `-vv` and more turn on, as in stock rsync.
 pub fn Debug.of(verbose: u32) -> Debug {
     let d = Debug {}
-    if verbose >= 2 { d.cmd = 1; d.connect = 1; d.del = 1; d.filter = 1 }
+    if verbose >= 2 { d.cmd = 1; d.connect = 1; d.del = 1; d.deltasum = 1; d.filter = 1; d.flist = 1 }
     if verbose >= 3 { d.backup = 1; d.connect = 2; d.del = 2; d.filter = 2; d.fuzzy = 1 }
     if verbose >= 4 { d.proto = 1 }
     d
@@ -141,11 +149,13 @@ pub fn Debug.change(mut d: Debug, text: str) fails { Fault } {
             "filter" => d.filter = level,
             "fuzzy" => d.fuzzy = level,
             "nstr" => d.nstr = level,
+            "deltasum" => d.deltasum = level,
+            "flist" => d.flist = level,
             "proto" => d.proto = level,
             // They tell about the insides of stock rsync, which brsync doesn't share.
-            "acl" | "bind" | "chdir" | "deltasum" | "dup" | "exit" | "flist" | "genr" | "hash" | "hlink" | "iconv" | "io"
+            "acl" | "bind" | "chdir" | "dup" | "exit" | "genr" | "hash" | "hlink" | "iconv" | "io"
                 | "own" | "recv" | "send" | "time" => {},
-            "all" => d = Debug { backup: level, cmd: level, connect: level, del: level, filter: level, fuzzy: level, nstr: level, proto: level },
+            "all" => d = Debug { backup: level, cmd: level, connect: level, del: level, deltasum: level, filter: level, flist: level, fuzzy: level, nstr: level, proto: level },
             "none" => d = Debug {},
             _ => fail Fault.new(EXIT_SYNTAX, "Unknown --debug item: \"$word\""),
         }
@@ -159,19 +169,22 @@ BACKUP     where the old version of a file goes
 CMD        the command that starts the other side
 CONNECT    connections to a daemon (2 says to which address)
 DEL        2) each directory that's looked through for files to delete
+DELTASUM   how much of the old files could be used
 FILTER     which rule hides, shows or protects a file
+FLIST      whether files are sent whole
 FUZZY      the file that --fuzzy starts from
 NSTR       the checksum and the compression agreed on
 PROTO      the protocol of each side
 
-ACL, BIND, CHDIR, DELTASUM, DUP, EXIT, FLIST, GENR, HASH, HLINK, ICONV, IO, OWN,
-RECV, SEND and TIME are accepted, but they're about the insides of stock rsync
+ACL, BIND, CHDIR, DUP, EXIT, GENR, HASH, HLINK, ICONV, IO, OWN, RECV,
+SEND and TIME are accepted, but they're about the insides of stock rsync
 and brsync has nothing to say there.
 ALL        all of them
 NONE       none of them
 
--vv means CMD,CONNECT,DEL,FILTER, -vvv adds BACKUP,CONNECT2,DEL2,FUZZY and -vvvv
-adds PROTO. It isn't passed on to the other side: use -M--debug=... for that.
+-vv means CMD,CONNECT,DEL,DELTASUM,FILTER,FLIST, -vvv adds BACKUP,CONNECT2,DEL2,
+FUZZY and -vvvv adds PROTO. It isn't passed on to the other side: use
+-M--debug=... for that.
 """
 
 /// The parts of a daemon's visit that its log names.
@@ -199,6 +212,8 @@ pub struct Logger {
     pub groups: bool
     /// Where each source starts, for `%f`.
     pub roots: Vec<Vec<u8>>
+    /// With --relative, a name that was given from the root is told that way.
+    pub relative: bool
     /// The wall clock when the monotonic one was at zero, and how far local time is from UTC.
     base: i64
     zone: i64
@@ -214,7 +229,7 @@ pub struct Logger {
 pub fn Logger.new() -> Logger {
     Logger {
         out_fd: 1, file_fd: -1, hold: false, held: std.bytes.Bytes.new(), out_format: "%n%L", file_format: "%i %n%L", raw_names: false, owners: true, groups: true,
-        roots: Vec.new(), base: 0, zone: 0, pid: 0, syslog: .None, visit: Visit {}, keeps_deletions: true,
+        roots: Vec.new(), relative: false, base: 0, zone: 0, pid: 0, syslog: .None, visit: Visit {}, keeps_deletions: true,
     }
 }
 
@@ -383,7 +398,7 @@ pub fn Logger.fill(l: Logger, format: str, e: Entry, code: str, op: str, other_n
         let slash: str = if is_dir(e.mode) { "/" } else { "" }
         let piece: Vec<u8> = match b[at] {
             'i' => std.bytes.of_str(code),
-            'n' => join_bytes(l.name(e.name), slash),
+            'n' => join_bytes(if l.relative && e.root < l.roots.len() && std.bytes.eq(l.roots[e.root], b"/") { join_bytes(b"/", l.name(e.name)) } else { l.name(e.name) }, slash),
             // Another name of a symlink is a hard link first.
             'L' => if !other_name.is_empty() { join_bytes(b" => ", l.name(other_name)) }
                 else if is_link(e.mode) && !e.target.is_empty() { join_bytes(b" -> ", l.name(e.target)) } else { Vec.new() },

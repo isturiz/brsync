@@ -86,7 +86,7 @@ test "socket options" {
 test "debug words" {
     let d: Debug = Debug.of(2)
     d.change("filter0,FUZZY2,hash3")?
-    assert d == Debug { cmd: 1, connect: 1, del: 1, fuzzy: 2 }
+    assert d == Debug { cmd: 1, connect: 1, del: 1, deltasum: 1, flist: 1, fuzzy: 2 }
     assert Debug.of(1) == Debug {}
     assert (try d.change("nosuch")).is_err()
 }

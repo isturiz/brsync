@@ -87,15 +87,17 @@ priv fn bare_module_path(path: [u8]) -> Vec<u8> {
     clean
 }
 
+priv fn ends_in_slash(arg: [u8]) -> bool { arg[arg.len() - 1] == '/' || arg.len() > 1 && std.bytes.eq(arg[arg.len() - 2..arg.len()], b"/.") }
+
 pub fn Source.parse(arg: [u8], relative: bool) -> Source {
     if arg.is_empty() { return Source { base: b".".to_vec(), name: b".".to_vec() } }
     if relative {
         // "/./" marks where the kept part starts.
         let mark: u64 = std.bytes.find(arg, 0, arg.len(), b"/./")
         if mark < arg.len() {
-            return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]) }
+            return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]), contents: ends_in_slash(arg) }
         }
-        return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg) }
+        return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg), contents: ends_in_slash(arg) }
     }
     let leaf: [u8] = leaf_of(arg)
     if leaf.is_empty() || std.bytes.eq(leaf, b".") || std.bytes.eq(leaf, b"..") {
@@ -221,6 +223,12 @@ priv fn list_sources(o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>) -> Ve
             if s.base.is_empty() { s.base = b".".to_vec() }
             s.name = leaf_of(s.name).to_vec()
         }
+        // As in an argument, "a/" is what's in a.
+        if !o.relative && slash && !std.bytes.eq(s.name, b".") {
+            if s.given.is_none() { s.given = .Some(if std.bytes.eq(base, b".") { 0 } else { base.len() }) }
+            s.base = join_path(s.base, s.name)
+            s.name = b".".to_vec()
+        }
         out.push(move s)
     }
     out
@@ -297,8 +305,14 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         // As if it weren't there, by its own name or through a symlink.
         if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) || hides_behind(o, s.base, s.name) { fail std.os.Errno { code: std.os.ENOENT } }
     }
+    let named: bool = s.contents && !o.follows_links() && !std.bytes.eq(s.name, b".") && tree.stat(s.name)? is .Some(m) && is_link(m.mode) && tree.stat_through(s.name)? is .Some(d) && is_dir(d.mode)
+    if named {
+        // With the slash, it's the directory that's meant.
+        w.bases[index].pass(mut tree, o, s.name)?
+        if !w.bases[index].through.contains(s.name) { w.bases[index].through.push(s.name.clone()) }
+    }
     let links: u32 = 0
-    let .Some(meta) = w.find(mut c, o, mut tree, s.name, mut links)? else {
+    let .Some(meta) = (if named { tree.stat_through(s.name)? } else { w.find(mut c, o, mut tree, s.name, mut links)? }) else {
         if o.missing is .Complain || links > 0 { fail std.os.Errno { code: std.os.ENOENT } }
         if o.missing is .Delete {
             // An entry without a type tells the receiver.
@@ -306,6 +320,14 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
             gone.root = index
             w.list.push(move gone)
         }
+        return
+    }
+    let root: bool = std.bytes.eq(s.name, b".")
+    if o.filter.needs_root() { o.filter.start(absolute_path(s.base, o.confined)?, root, o.confined) }
+    o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
+    if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
+    if is_dir(meta.mode) && !o.recursive && !o.dirs {
+        c.inform("skipping directory ${if std.bytes.eq(s.base, b"/") && o.relative { "/" } else { "" }}${shown(s.name)}")?
         return
     }
     // Older receivers make the directories they miss. Newer ones want to be told.
@@ -325,14 +347,6 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
             e.implied = true
             w.list.push(move e)
         }
-    }
-    let root: bool = std.bytes.eq(s.name, b".")
-    if o.filter.needs_root() { o.filter.start(absolute_path(s.base, o.confined)?, root, o.confined) }
-    o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
-    if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
-    if is_dir(meta.mode) && !o.recursive && !o.dirs {
-        c.inform("skipping directory ${shown(s.name)}")?
-        return
     }
     let before: u64 = w.list.len()
     w.add(mut c, o, mut tree, s.name, meta, index, kind)?
@@ -393,9 +407,15 @@ priv fn Walker.walk_dir(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tr
             continue
         }
         if c.filtered(o.filter, path, is_dir(m.mode), .Sending)? { continue }
-        let descend: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == step.dev)
+        let mounted: bool = o.one_file_system > 0 && is_dir(m.mode) && m.dev != step.dev
+        if mounted && o.one_file_system > 1 {
+            if o.info.mount > 0 { c.inform("[sender] skipping mount-point dir ${shown(path)}")? }
+            continue
+        }
+        let descend: bool = is_dir(m.mode) && o.recursive && !mounted
         let at: u64 = w.list.len()
         w.add(mut c, o, mut tree, path, m, index, kind)?
+        c.list_grows(w.list.len())
         if descend && w.list.len() > at {
             w.list[at].content = true
             let next = Step { dir: move path, hops: through, dev: step.dev }
@@ -501,7 +521,8 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         try {
             // With --fake-super anything may be a plain file underneath.
             let real: u32 = if o.fakes() { (tree.stat(path)? ?? m).mode } else { m.mode }
-            let reach: Reach = o.reach(Posix.geteuid() == 0)
+            let reach: Reach = o.reach(Posix.geteuid() == 0, .Sending)
+            reach.rules = o.filter.xattr_rules(path)
             if is_reg(real) || is_dir(real) {
                 // Through the symlink, if that's what it was.
                 let fd: std.os.Fd = tree.open_file(path, O_RDONLY | nonblock_flag(), o.follows_links(), false)?

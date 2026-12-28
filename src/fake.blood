@@ -41,6 +41,8 @@ priv fn described(text: [u8], m: Meta) -> Meta {
 /// Makes the open file `fd` stand for `wanted`. When it really is that, there's nothing to write.
 pub fn set_apparent(fd: i32, wanted: Meta) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
     let m = Meta.of_open(fd)?
+    // A real pipe or device can't have such attributes.
+    if !is_reg(m.mode) && !is_dir(m.mode) { return set_open_mode(fd, wanted.mode & 0o777)? }
     let mode: u32 = real_mode(wanted.mode)
     if m.mode != mode { set_open_mode(fd, mode)? }
     if wanted.mode == mode && wanted.uid == m.uid && wanted.gid == m.gid {
@@ -121,6 +123,17 @@ pub fn make_stand_in(dir: std.os.BorrowedDirFd, name: [u8], wanted: Meta, target
     let done: u64 = 0
     while done < target.len() { done += fd.pwrite(target[done..target.len()], done)? }
     set_apparent(fd.borrow().raw_fd(), wanted)?
+}
+
+/// Moves what's special about the real mode of `path` to where it's written down.
+pub fn drop_privileges(mut tree: Tree, path: [u8]) needs { std.os.Libc, Posix, XattrSys } {
+    try {
+        let fd: std.os.Fd = open_to_look(mut tree, path)?
+        defer std.os.close(move fd) ?? ()
+        let raw: i32 = fd.borrow().raw_fd()
+        let m = Meta.of_open(raw)?
+        if (is_reg(m.mode) || is_dir(m.mode)) && real_mode(m.mode) != m.mode { set_apparent(raw, apparent(raw, m))? }
+    } catch { std.os.Errno { .. } => {} }
 }
 
 /// Changes parts of what the file `name` stands for.

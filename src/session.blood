@@ -169,6 +169,17 @@ pub fn random_number() -> u64 needs { std.sys.Random } fails { Fault } {
 }
 
 /// The receiver needs the rules only to know what not to delete.
+/// Refuses what the protocol in use has no way to say.
+pub fn check_protocol(c: Conn, o: Options) fails { Fault } {
+    let late: Option<(str, i32)> = if (o.xattrs || o.acls) && c.protocol < 30 { .Some(("--xattrs and --acls need", 30)) }
+        else if o.fuzzy && c.protocol < 29 { .Some(("--fuzzy needs", 29)) }
+        else if o.prune_empty && c.protocol < 29 { .Some(("--prune-empty-dirs needs", 29)) }
+        else if o.alt_dirs.len() > 1 && c.protocol < 29 { .Some(("more than one other directory to look in needs", 29)) }
+        else { .None }
+    if late is .Some((what, since)) { fail Fault.new(EXIT_PROTOCOL, "$what protocol $since or later, and this is ${c.protocol}") }
+    if o.crtimes && !c.varint_flags { fail Fault.new(EXIT_PROTOCOL, "--crtimes needs protocol 30, and rsync 3.2 or later on the other side") }
+}
+
 priv fn receiver_wants_rules(c: Conn, o: Options) -> bool {
     o.prune_empty || (!(o.delete is .Never) && (!o.delete_excluded || c.protocol >= 29))
 }
@@ -216,6 +227,14 @@ pub fn exchange_rules(mut c: Conn, mut o: Options, sending: bool) needs { std.os
             }
         }
         c.write_i32(0)?
+    } else if c.protocol < 30 {
+        // It isn't told, but would only know half of what is asked.
+        for r in o.filter.rules {
+            if r.perishable && !r.lenient && !r.implied { fail Fault.new(EXIT_PROTOCOL, "the other side is too old for some of the filter rules") }
+            if c.protocol < 29 && !r.implied && (if r.merge is .Some(k) { !o.filter.merges[k].cvs } else { r.to_wire(c.protocol).is_none() }) {
+                fail Fault.new(EXIT_PROTOCOL, "the other side is too old for some of the filter rules")
+            }
+        }
     }
     if o.cvs_exclude && (if o.server { sending } else { !sending }) { o.add_cvs_rules(c.protocol)? }
     // An old client couldn't say this rule, and counts on -C to say it.
@@ -238,7 +257,7 @@ pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix
         if o.filter.hides_in_module(path, false) { fail bad }
         read_in_module(path)? ?? fail bad
     } else { read_patterns(o.trust(), o.files_from)? }
-    o.from_names = .Some(split_names(text, o.from0, !(pulling && o.from0)))
+    o.from_names = .Some(split_names(text, o.from0, !pulling))
 }
 
 /// Whoever has the list of names isn't always who has the files. Like the arguments, names are only
@@ -358,7 +377,7 @@ pub fn item_code(e: Entry, flags: u32, o: Options, arrow: u8) -> str {
     }
     out.push_byte(if flags & ITEM_CHANGE != 0 { 'c' } else { '.' })
     out.push_byte(if flags & ITEM_SIZE != 0 && !link { 's' } else { '.' })
-    out.push_byte(if flags & ITEM_TIME == 0 { '.' } else if o.times { 't' } else { 'T' })
+    out.push_byte(if flags & ITEM_TIME == 0 { '.' } else if o.times && !(is_link(e.mode) && o.omit_link_times) { 't' } else { 'T' })
     out.push_byte(if flags & ITEM_PERMS != 0 { 'p' } else { '.' })
     out.push_byte(if flags & ITEM_OWNER != 0 { 'o' } else { '.' })
     out.push_byte(if flags & ITEM_GROUP != 0 { 'g' } else { '.' })
@@ -384,8 +403,11 @@ pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs 
     if !wanted && !kept { return }
     // Files leave, unless they stay here.
     let code: str = item_code(e, item.flags, o, if o.local { '>' } else { arrow })
+    // Before protocol 29 nobody says what differs.
+    if c.protocol < 29 && item.flags & ITEM_TRANSFER != 0 { code = "${code[0..2]}?????????" }
     let op: str = if arrow == '<' { "send" } else { "recv" }
-    let other: Vec<u8> = if item.flags & ITEM_NAME_FOLLOWS != 0 { item.other_name.clone() } else { Vec.new() }
+    // The name of a similar file to start from isn't news.
+    let other: Vec<u8> = if item.flags & ITEM_NAME_FOLLOWS != 0 && item.flags & ITEM_TRANSFER == 0 { item.other_name.clone() } else { Vec.new() }
     if wanted {
         let line: std.bytes.Bytes = c.log.fill(c.log.out_format, e, code, op, other)
         line.push_byte('\n')
@@ -405,6 +427,10 @@ pub struct Totals {
     pub matched: u64 = 0
     /// Blocks of 4 KiB that were written.
     pub touched: u64 = 0
+    /// The size of the list of files, and how long it took to make and to send, in milliseconds.
+    pub list_size: u64 = 0
+    pub list_made: i64 = 0
+    pub list_sent: i64 = 0
     pub kinds: Kinds = Kinds {}
     pub deleted: Kinds = Kinds {}
     pub created: Kinds = Kinds {}
@@ -416,6 +442,8 @@ pub struct Totals {
 pub fn count_totals(list: Vec<Entry>, mut t: Totals) {
     t.files += list.len()
     for e in list {
+        // Named twice, and there only once.
+        if e.skipped { continue }
         t.kinds.add(e.mode)
         if is_reg(e.mode) || is_link(e.mode) { t.size += e.size }
     }

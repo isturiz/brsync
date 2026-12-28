@@ -36,6 +36,8 @@ pub struct Rule {
     pub lenient: bool
     /// Matches the path from the root of the file system.
     pub absolute: bool
+    /// About the names of extended attributes, not of files.
+    pub for_xattrs: bool
     /// Stands for the rules of a file in each directory: `Filter.merges[merge]`.
     pub merge: Option<u64>
     /// Follows from another rule, which the other side also has.
@@ -84,7 +86,7 @@ pub fn Rule.new(include: bool, text: [u8]) -> Rule {
     let deep: bool = std.bytes.find(pattern, 0, pattern.len(), b"**") < pattern.len()
     Rule {
         include, pattern, anchored, dir_only, whole_tree,
-        negated: false, for_sender: true, for_receiver: true, perishable: false, lenient: false, absolute: false,
+        negated: false, for_sender: true, for_receiver: true, perishable: false, lenient: false, absolute: false, for_xattrs: false,
         merge: .None, implied: false, strip: Vec.new(), lead: Vec.new(), origin: .Given, has_slash: slash, has_deep: deep,
     }
 }
@@ -123,7 +125,7 @@ pub fn Filter.add_lines(mut f: Filter, include: bool, data: [u8]) {
 
 /// The rule in the syntax every protocol from 26 on reads. `.None` when an old one can't have it.
 pub fn Rule.to_wire(r: Rule, protocol: i32) -> Option<Vec<u8>> {
-    if protocol < 29 && (r.negated || r.absolute) { return .None }
+    if protocol < 29 && (r.negated || r.absolute || r.for_xattrs) { return .None }
     let out: Vec<u8> = []
     out.push(if r.include { '+' } else { '-' })
     if r.absolute { out.push('/') }
@@ -133,6 +135,7 @@ pub fn Rule.to_wire(r: Rule, protocol: i32) -> Option<Vec<u8>> {
         if r.for_receiver && !r.for_sender { out.push('r') }
     }
     if r.perishable && protocol >= 30 { out.push('p') }
+    if r.for_xattrs { out.push('x') }
     out.push(' ')
     out.push_bytes(r.text())
     .Some(out)
@@ -198,7 +201,7 @@ pub fn Rule.applies_to(r: Rule, side: Side) -> bool {
 
 /// What this rule alone says. `root` is the absolute path of the transfer's root.
 pub fn Rule.verdict(r: Rule, path: [u8], dir: bool, side: Side, root: [u8]) -> Verdict {
-    if !r.applies_to(side) { return .Unmatched }
+    if r.for_xattrs || !r.applies_to(side) { return .Unmatched }
     let hit: bool = false
     if r.absolute {
         let whole: Vec<u8> = join_path(root, path)
@@ -213,6 +216,12 @@ pub fn Rule.verdict(r: Rule, path: [u8], dir: bool, side: Side, root: [u8]) -> V
         hit = r.matches(path, dir)
     }
     if hit == r.negated { .Unmatched } else if r.include { .Included } else { .Excluded }
+}
+
+/// Whether the first of these rules about attributes that matches `name` excludes it.
+pub fn excludes_xattr(rules: Vec<Rule>, name: [u8], side: Side) -> bool {
+    for r in rules { if r.applies_to(side) && r.matches(name, false) != r.negated { return !r.include } }
+    false
 }
 
 /// The user's rules, as a file for `--filter='. FILE'` has them. What -C adds isn't among them.

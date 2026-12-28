@@ -334,6 +334,8 @@ pub fn run_client(mut o: Options) -> u8
         // Before the ones meant for the other side alone, which have the last word.
         args.truncate(args.len() - o.remote_args.len())
         args.append_move(o.local_args())
+        // Rules only cross over to a receiver that deletes, but these matter to it anyway.
+        if sending { for r in o.filter.rules { if r.for_xattrs && r.for_receiver && r.to_wire(PROTOCOL_MAX) is .Some(rule) { args.push(join_bytes(b"--filter=", rule)) } } }
         for a in o.remote_args { args.push(a.clone()) }
     }
     // --debug is for this side alone, and here this side is both.
@@ -360,7 +362,10 @@ pub fn run_client(mut o: Options) -> u8
     if !sending { ask_for(mut o, paths)? }
     o.paths = move paths
     let totals = Totals {}
-    if !hidden.is_empty() { c.write_secluded(o.name_codec()?, hidden)? }
+    if !hidden.is_empty() {
+        if o.debug.cmd > 0 { c.log.say("protected args: ${command_text(hidden[1..hidden.len()].to_vec())}\n") }
+        c.write_secluded(o.name_codec()?, hidden)?
+    }
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
     peer.finish(mut c, result)?
 }
@@ -455,7 +460,8 @@ pub fn ask_for(mut o: Options, paths: Vec<Vec<u8>>) needs { std.os.Libc, Posix, 
     for n in with_translations(o, o.from_names ?? Vec.new())? {
         let inside: Vec<u8> = path_in_module(n, "", false)
         let s = Source.parse(inside, true)
-        if !o.relative { s.name = leaf_of(s.name).to_vec() }
+        // Without -R, "a/" brings what's in a, by any name.
+        if !o.relative { s.name = if s.contents { b".".to_vec() } else { leaf_of(s.name).to_vec() } }
         o.wanted.push(move s)
     }
 }
@@ -533,10 +539,10 @@ pub fn in_units(x: f64, level: u32) -> str {
     "${decimal(left, if left < 10.0 { 2 } else if left < 100.0 { 1 } else { 0 }, false)}${units[at]}${if level > 2 { "i" } else { "" }}"
 }
 
-/// With up to two decimals, rounded as C does: by what the number really holds, which for 1.535 is
+/// With up to three decimals, rounded as C does: by what the number really holds, which for 1.535 is
 /// a bit less, and to even when it's exactly halfway.
 pub fn decimal(x: f64, places: u64, groups: bool) -> str {
-    let scale: u64 = match places { 0 => 1, 1 => 10, _ => 100 }
+    let scale: u64 = match places { 0 => 1, 1 => 10, 2 => 100, _ => 1000 }
     let whole: u64 = x.to_u64()
     let part: u64 = ((x - whole.to_f64()) * 72057594037927936.0).to_u64() * scale
     let half: u64 = 1 << 55
@@ -544,7 +550,7 @@ pub fn decimal(x: f64, places: u64, groups: bool) -> str {
     let all: u64 = whole * scale + (part >> 56)
     if rest > half || (rest == half && all % 2 == 1) { all += 1 }
     let left: str = if groups { grouped(all / scale) } else { "${all / scale}" }
-    match places { 0 => left, 1 => "$left.${all % 10}", _ => "$left.${pad2(all % 100)}" }
+    match places { 0 => left, 1 => "$left.${all % 10}", 2 => "$left.${pad2(all % 100)}", _ => "$left.${all / 100 % 10}${pad2(all % 100)}" }
 }
 
 priv fn rate_of(x: f64, level: u32) -> str {
@@ -564,6 +570,8 @@ priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.
         out.push("Literal data: ${count_text(t.literal, o.human)} bytes\n")
         if c.protocol >= 33 { out.push("Number of 4 KiB logical blocks touched: ${count_text(t.touched, std.num.min(o.human, 1))}\n") }
         out.push("Matched data: ${count_text(t.matched, o.human)} bytes\n")
+        out.push("File list size: ${count_text(t.list_size, o.human)}\n")
+        if t.list_made > 0 { out.push("File list generation time: ${decimal(t.list_made.to_f64() / 1000.0, 3, false)} seconds\nFile list transfer time: ${decimal(t.list_sent.to_f64() / 1000.0, 3, false)} seconds\n") }
         out.push("Total bytes sent: ${count_text(c.bytes_out, o.human)}\n")
         out.push("Total bytes received: ${count_text(c.bytes_in, o.human)}\n")
     }

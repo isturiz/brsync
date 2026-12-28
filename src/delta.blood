@@ -252,7 +252,14 @@ priv fn Index.new(s: Sums) -> Index {
 }
 
 @derive(Copy)
-pub struct DeltaStats { pub literal: u64 = 0, pub matched: u64 = 0 }
+pub struct DeltaStats {
+    pub literal: u64 = 0
+    pub matched: u64 = 0
+    pub blocks: u64 = 0
+    /// How often a rolling checksum was a known one, and how often only by chance.
+    pub hits: u64 = 0
+    pub mistakes: u64 = 0
+}
 
 /// Literal data waits for a match until there's this much of it.
 priv const LITERAL_HIGH: u64 = 262144
@@ -337,7 +344,7 @@ priv fn send_matches(
             let weak: u32 = roll.sum()
             let block: u32 = index.heads[index.slot(weak)]
             if block != NOBODY {
-                hit = find_block(s, index, block, weak, data[i..i + len], seeding, hope, if forward_only { done + i } else { 0 })
+                hit = find_block(s, index, block, weak, data[i..i + len], seeding, hope, if forward_only { done + i } else { 0 }, mut stats)
                 if hit.is_some() { break }
             }
             if i + len < data.len() {
@@ -360,6 +367,7 @@ priv fn send_matches(
             out.block(mut c, block, data[i..i + len])?
             stats.literal += i
             stats.matched += len
+            stats.blocks += 1
             at = done + i + len
             done = at
             if block & 63 == 0 { c.show_progress(done, size, false) }
@@ -378,7 +386,7 @@ priv fn send_matches(
 }
 
 priv fn find_block(
-    s: Sums, index: Index, start: u32, weak: u32, data: [u8], seeding: Seeding, hope: u64, floor: u64,
+    s: Sums, index: Index, start: u32, weak: u32, data: [u8], seeding: Seeding, hope: u64, floor: u64, mut stats: DeltaStats,
 ) -> Option<u64> {
     let strong: Option<[u8; 20]> = .None
     let first_try: bool = hope < s.count && s.weak[hope] == weak && s.block_len(hope) == data.len()
@@ -386,6 +394,7 @@ priv fn find_block(
     let guess: bool = first_try
     loop {
         if s.weak[block] == weak && s.block_len(block) == data.len() && (floor == 0 || block * s.block >= floor) {
+            if strong.is_none() { stats.hits += 1 }
             let digest: [u8; 20] = strong ?? seeding.block_digest(data)
             strong = .Some(digest)
             let from: u64 = block * s.strong_len
@@ -393,7 +402,10 @@ priv fn find_block(
         }
         if guess { guess = false; block = start.to_u64(); continue }
         let next: u32 = index.next[block]
-        if next == NOBODY { break .None }
+        if next == NOBODY {
+            if strong.is_some() { stats.mistakes += 1 }
+            break .None
+        }
         block = next.to_u64()
     }
 }

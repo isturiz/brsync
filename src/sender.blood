@@ -2,14 +2,15 @@
 namespace brsync
 
 pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.tasks.Tasks } fails { Fault } {
-    if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
-    if o.crtimes && !c.varint_flags { fail Fault.new(EXIT_PROTOCOL, "--crtimes needs protocol 30, and rsync 3.2 or later on the other side") }
+    check_protocol(c, o)?
     let codec: Option<NameCodec> = o.name_codec()?
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
         else if o.awaits_names() { receive_from_names(mut c, if o.secluded ?? false { codec } else { .None })? }
         else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
+    c.list_begins(o, true)
+    let started: u64 = std.perf.now_ns()
     let w: Walker = Walker.start(mut c, mut o, paths, names, seeding.list_kind)?
     let mask: u32 = current_umask()
     let modes: Vec<ModeRule> = if o.server { o.own_chmod.clone() } else { o.chmod.clone() }
@@ -19,6 +20,9 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.list_kind)
     c.start_tape(o, seeding)?
+    c.list_ends(w.list.len())
+    let made: u64 = std.perf.now_ns()
+    let before: u64 = c.bytes_out
     let writer = ListWriter.new(c.recurses)
     if codec is .Some(n) {
         let wired: Vec<Entry> = n.send(mut c, mut w.list, mut w.io_error)?
@@ -31,6 +35,9 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     if c.protocol < 30 { c.write_i32(w.io_error)? }
     c.flush()?
     c.io_error = c.io_error | w.io_error
+    totals.list_size = c.bytes_out - before
+    totals.list_made = std.num.max((made - started) / 1_000_000, 1).to_i64()
+    totals.list_sent = ((std.perf.now_ns() - made) / 1_000_000).to_i64()
     count_totals(w.list, mut totals)
     c.progress.total_files = w.list.len()
     c.progress.total_size = totals.size.to_u64()
@@ -49,11 +56,13 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
 
     c.log.roots = [b.path.clone() for b in w.bases]
+    c.log.relative = o.relative
     let out = TokenWriter.new(seeding.zip, seeding.zip.level(o.compress_level), std.num.min(o.compress_threads, std.os.cpu_count()))
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
     // Whatever is asked for again arrived damaged.
     let sent: std.Set<i32> = std.Set.new()
+    let (blocks, hits, mistakes) = (0u64, 0u64, 0u64)
     let p = Pieces { ends: [w.list.len()], done: 0, now: 0, dirs: 0, stack: Vec.new() }
     if c.recurses {
         c.number_piece(root_of(w.list), w.list.len())
@@ -149,6 +158,9 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             c.show_progress(m.size.to_u64(), m.size.to_u64(), true)
             totals.literal += stats.literal
             totals.matched += stats.matched
+            blocks += stats.blocks
+            hits += stats.hits
+            mistakes += stats.mistakes
             0
         } catch {
             std.os.Errno { code } => code,
@@ -168,6 +180,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             }
         }
     }
+    if c.debug.deltasum > 0 { c.inform("total: matches=$blocks  hash_hits=$hits  false_alarms=$mistakes data=${totals.literal}")? }
     c.write_ndx(NDX_DONE)?
     if c.is_server || c.tape.running {
         // The other side knows its own totals, but whoever plays the batch doesn't.
@@ -177,8 +190,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         c.write_varlong(totals.size, 3)?
         if c.protocol >= 29 {
             // How long the list took to build and to send, in milliseconds.
-            c.write_varlong(0, 3)?
-            c.write_varlong(0, 3)?
+            c.write_varlong(totals.list_made, 3)?
+            c.write_varlong(totals.list_sent, 3)?
         }
         c.tape.alone = false
         if c.is_server && c.io_error != 0 && c.protocol >= 30 {
@@ -266,6 +279,8 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             dir.unlink_at_bytes(leaf_of(e.name), 0)?
         } catch {
             std.os.Errno { code } => {
+                // Followed symlinks can lead twice to the same file.
+                if code == std.os.ENOENT { c.inform("sender file already removed: ${shown(e.name)}")?; continue }
                 c.complain("can't remove \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?
                 continue
             },

@@ -8,7 +8,7 @@ priv fn wire_of(text: str) -> str fails { Fault } {
 }
 
 test "merge rules are written as stock rsync writes them" {
-    for text in [": /.rsync-filter", ":n- .r", ":w .r", ":s .r", ":C .cvsignore", ":n-p .r"] { assert wire_of(text)? == text }
+    for text in [": /.rsync-filter", ":n- .r", ":w .r", ":s .r", ":C .cvsignore", ":n-p .r", "-x user.a", "-!x user.*"] { assert wire_of(text)? == text }
     assert wire_of(":C")? == ":C .cvsignore"
     assert wire_of("dir-merge,s .r")? == ":s .r"
     for bad in [":x .r", ":", ": a/b", "zzz", "-C x", ". file", "- "] { assert (try wire_of(bad)).is_err() }

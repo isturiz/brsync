@@ -128,7 +128,6 @@ priv const VALUE_MAX: u64 = 16777216
 priv const LIST_MAX: u64 = 65536
 
 /// Which attributes a process handles.
-@derive(Copy)
 pub struct Reach {
     /// The ones only root can set, too.
     pub root: bool
@@ -136,6 +135,9 @@ pub struct Reach {
     pub fake: bool = false
     /// `-XX`: the ones where rsync writes things down for itself, too.
     pub all: bool = false
+    /// What the user says about their names. With any rule, the usual limits don't hold.
+    pub rules: Vec<Rule> = Vec.new()
+    pub side: Side = .Sending
 }
 
 /// What rsync's own attributes start with, and what goes before the names that `fake` replaces.
@@ -178,11 +180,12 @@ pub fn read_xattrs(h: Holder, reach: Reach) -> Vec<Xattr> needs { XattrSys } fai
         at = end + 1
         let name: Vec<u8> = if std.os.linux() { local.clone() } else { join_bytes(b"user.", local) }
         // Those are the system's own, such as ACLs.
-        if starts_with(name, b"system.") || (starts_with(name, OWN) && (reach.fake || !reach.all)) { continue }
+        if (starts_with(name, b"system.") && reach.rules.is_empty()) || (starts_with(name, OWN) && (reach.fake || !reach.all)) { continue }
         if reach.fake {
             if !starts_with(name, b"user.") { continue }
             if starts_with(name, REPLACED) { name = name[REPLACED.len()..name.len()].to_vec() }
         }
+        if excludes_xattr(reach.rules, name, reach.side) { continue }
         let value: Vec<u8> = h.get(local)?
         out.push(Xattr { name, len: value.len(), value, full: true })
     }
@@ -267,8 +270,9 @@ pub fn XattrStore.read(mut s: XattrStore, mut c: Conn) -> u64 needs { std.os.Lib
 /// outside `user.`.
 priv fn is_ours(name: [u8], reach: Reach) -> bool {
     if starts_with(name, OWN) { return reach.all && !reach.fake }
+    if excludes_xattr(reach.rules, name, reach.side) { return false }
     if starts_with(name, b"user.") { return true }
-    (std.os.linux() || reach.fake) && reach.root && !starts_with(name, b"system.")
+    (std.os.linux() || reach.fake) && reach.root && !(starts_with(name, b"system.") && reach.rules.is_empty())
 }
 
 /// What `there` lacks of list `at`. `.None` when nothing differs, or else the numbers of the long
