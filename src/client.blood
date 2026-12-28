@@ -202,6 +202,7 @@ pub fn run_client(mut o: Options) -> u8
     // The user it copies as may not be able to read this.
     if o.names_there.is_empty() && !o.copy_as.is_empty() && !o.files_from.is_empty() { read_from_names(mut o, !sending)? }
     let far: Place = if sending { dest.clone() } else { places[0].clone() }
+    if !o.list_only { create_batch(mut o, match dest { .Local { path } => path.clone(), .Shell { path, .. } => path.clone(), .Daemon { path, .. } => path.clone() })? }
     if far is .Daemon { host, port, .. } {
         let far_paths: Vec<Vec<u8>> = if sending { if dest is .Daemon { path, .. } { [path.clone()] } else { Vec.new() } } else { paths.clone() }
         return run_with_daemon(mut o, host, port, sending, far_paths, paths, if dest is .Local { path } { path.clone() } else { Vec.new() }, deadline)?
@@ -398,9 +399,12 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock }
     fails { Fault }
 {
-    set_nonblocking(c.in_fd)
-    set_nonblocking(c.out_fd)
+    if !c.playing {
+        set_nonblocking(c.in_fd)
+        set_nonblocking(c.out_fd)
+    }
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    c.tape.fd = o.tape_fd
     c.quiet = o.quiet
     c.info = o.info
     c.debug = o.debug
@@ -413,11 +417,12 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     let start: u64 = std.sys.Clock.now()
     o.sender = sending
     try {
-        let seeding: Seeding = handshake(mut c, o, greeted)?
+        let seeding: Seeding = if c.playing { read_batch_head(mut c, mut o)? } else { handshake(mut c, o, greeted)? }
         if o.skips_compression() && seeding.zip is .Zstd { warn(mut c, "--skip-compress has no effect with zstd: use --compress-choice=zlibx")? }
         c.log.keep(if sending { "building file list" } else { "receiving file list" })
         if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
         c.hang_up()?
+        c.tape.stop()?
     } catch {
         Fault { code, message } => {
             c.log.keep("brsync: $message")
@@ -461,7 +466,7 @@ priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.
         let moved: u64 = c.bytes_in + c.bytes_out
         let rate: u64 = if elapsed == 0 { 0 } else { (moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u64() }
         let hundredths: u64 = if moved == 0 { 0 } else { t.size.to_u64() * 100 / moved }
-        let dry: str = if o.dry_run { " (DRY RUN)" } else { "" }
+        let dry: str = if o.only_batch { " (BATCH ONLY)" } else if o.dry_run { " (DRY RUN)" } else { "" }
         out.push("\nsent ${bytes_text(c.bytes_out, o.human)} bytes  received ${bytes_text(c.bytes_in, o.human)} bytes  ${bytes_text(rate, o.human)} bytes/sec\n")
         out.push("total size is ${bytes_text(t.size.to_u64(), o.human)}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
     } else {

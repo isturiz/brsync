@@ -212,6 +212,17 @@ pub fn Rule.verdict(r: Rule, path: [u8], dir: bool, side: Side, root: [u8]) -> V
     if hit == r.negated { .Unmatched } else if r.include { .Included } else { .Excluded }
 }
 
+/// The user's rules, as a file for `--filter='. FILE'` has them. What -C adds isn't among them.
+pub fn Filter.on_wire(f: Filter) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for r in f.rules {
+        if r.implied || r.lenient || r.origin is .Cvs { continue }
+        let text: Option<Vec<u8>> = if r.merge is .Some(k) { f.merges[k].to_wire(PROTOCOL_MAX) } else { r.to_wire(PROTOCOL_MAX) }
+        if text is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
 /// Whether a rule asks where the transfer's root is.
 pub fn Filter.needs_root(f: Filter) -> bool {
     if !f.merges.is_empty() { return true }

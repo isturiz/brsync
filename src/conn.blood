@@ -90,6 +90,13 @@ pub struct Conn {
     pub signal_fd: i32
     pub progress: Progress
     pub log: Logger
+    pub tape: Tape
+    /// The input is a batch: nobody hears what's written.
+    pub playing: bool
+    /// The flags that said what the other side can do.
+    pub abilities: i32
+    /// Lists of names have one for id 0 at the end.
+    pub names_zero: bool
     pub info: Info
     pub debug: Debug
     /// What the other side speaks, however old we have to be for it.
@@ -146,6 +153,10 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         signal_fd: -1,
         progress: Progress {},
         log: Logger.new(),
+        tape: Tape.none(),
+        playing: false,
+        abilities: 0,
+        names_zero: false,
         info: Info {},
         debug: Debug {},
         their_protocol: 0,
@@ -232,6 +243,11 @@ pub fn Conn.number_out(c: Conn, ndx: i32) -> i32 { if c.theirs.is_empty() { ndx 
 
 pub fn Conn.number_in(c: Conn, ndx: i32) -> i32 { if c.ours.is_empty() { ndx } else { c.ours[ndx.to_u64()] } }
 
+/// Records what has arrived and nobody has read.
+pub fn Conn.tape_unread(mut c: Conn) needs { std.os.Libc } fails { Fault } {
+    c.tape.record(c.input.view_range(c.input_at, c.input.len()).to_vec())?
+}
+
 pub fn Conn.start_mux_out(mut c: Conn) { c.mux_out = true }
 
 // ---- output
@@ -258,6 +274,8 @@ priv fn Conn.frame_room(mut c: Conn) -> u64 {
 
 /// Queues `data`, sending what has piled up once there's plenty of it.
 pub fn Conn.write(mut c: Conn, data: [u8]) needs { std.os.Libc } fails { Fault } {
+    if c.tape.running && !c.tape.hears { c.tape.record(data)? }
+    if c.playing || c.tape.alone { return }
     let at: u64 = 0
     while at < data.len() {
         let take: u64 = std.num.min(c.frame_room(), data.len() - at)
@@ -468,6 +486,7 @@ priv fn Conn.demux(mut c: Conn, raw: [u8]) needs { std.os.Libc } fails { Fault }
         let take: u64 = std.num.min(c.frame_left, raw.len() - at)
         if c.frame_tag == MSG_DATA {
             c.input.push_bytes(raw[at..at + take])
+            if c.tape.running && c.tape.hears { c.tape.record(raw[at..at + take])? }
         } else {
             c.message.push_bytes(raw[at..at + take])
         }

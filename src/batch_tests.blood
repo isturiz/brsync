@@ -1,0 +1,30 @@
+namespace brsync
+
+priv fn script(line: Vec<str>, dest: str) -> str needs { std.os.Libc, Posix, std.sys.Env } fails { Fault } {
+    let o = Options.parse([std.bytes.of_str(w) for w in line])?
+    let text: str = play_script(o, dest).to_str() ?? ""
+    // The first word is this program's name.
+    text[(text.find("' ") ?? 0) + 2..text.len()].clone()
+}
+
+test "the script of a batch" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        assert script(["-avz", "--write-batch=B", "src/", "h:dst/"], "dst/")? == "'-avz' --read-batch='B' $${1:-'dst/'}\n"
+        assert script(["-r", "--delete", "--only-write-batch", "it's", "-e", "ssh -p 2", "a", "b"], "b")? == "'-r' '--delete' --read-batch='it'\\''s' '-e' 'ssh -p 2' $${1:-'b'}\n"
+        // Rules travel inside, whatever way they were given. Lists of names have done their part.
+        let ruled: str = script(["-a0f", "- *.o", "--files-from=x", "--write-batch=B", "--exclude", "/tmp/", "a", "b"], "")?
+        assert ruled == "--filter='._-' '-a' --read-batch='B' $${1:-'.'} <<'#E#'\n- *.o\n- /tmp/\n#E#\n"
+    }
+}
+
+test "what a batch can't be combined with" {
+    provide { std.os.Libc, Posix } {
+        assert (try Options.parse([b"--write-batch=a".to_vec(), b"--read-batch=b".to_vec(), b"x".to_vec()])).is_err()
+        let o = Options.parse([b"-an".to_vec(), b"--write-batch=a".to_vec(), b"x".to_vec(), b"y".to_vec()])?
+        assert o.write_batch.is_empty() && o.dry_run && !o.only_batch
+        let p = Options.parse([b"-a".to_vec(), b"--only-write-batch=a".to_vec(), b"x".to_vec(), b"y".to_vec()])?
+        assert p.only_batch && p.dry_run
+        assert p.server_args(true).contains(b"--only-write-batch=X".to_vec())
+        assert !p.server_args(false).contains(b"--only-write-batch=X".to_vec())
+    }
+}

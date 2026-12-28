@@ -173,6 +173,14 @@ pub struct Options {
     /// What `--debug` asked for, for this side alone.
     pub debug_words: Vec<str>
     pub hold_output: bool
+    /// A batch to write or to read.
+    pub write_batch: Vec<u8>
+    pub read_batch: Vec<u8>
+    /// `--only-write-batch`: a dry run that sends what it would, but only to the batch.
+    pub only_batch: bool
+    pub tape_fd: i32
+    /// The options as they were given.
+    pub words: Vec<Word>
     /// `--skip-compress`, if it was given.
     pub packed: Vec<Vec<u8>>
     priv packed_text: Option<Vec<u8>>
@@ -244,7 +252,7 @@ pub fn Options.new() -> Options {
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
-        info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), help_on: "", debug: Debug {}, debug_words: Vec.new(), hold_output: false, packed: Vec.new(), packed_text: .None, max_alloc: 1 << 30, max_alloc_text: "", early_input: Vec.new(), out_format: .None, log_file: Vec.new(), log_file_format: .None,
+        info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), help_on: "", debug: Debug {}, debug_words: Vec.new(), hold_output: false, write_batch: Vec.new(), read_batch: Vec.new(), only_batch: false, tape_fd: -1, words: Vec.new(), packed: Vec.new(), packed_text: .None, max_alloc: 1 << 30, max_alloc_text: "", early_input: Vec.new(), out_format: .None, log_file: Vec.new(), log_file_format: .None,
         raw_names: false, all_to_stderr: false, family: .None, connect_timeout: 0, socket_options: Vec.new(), stop_after: 0, stop_at: "",
         human: false, list_only: false, remove_source: false, server: false, sender: false,
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
@@ -385,6 +393,9 @@ How to transfer
   -4, --ipv4               only connect over IPv4
   -6, --ipv6               only connect over IPv6
       --early-input=FILE   send FILE to the daemon's early exec script
+      --write-batch=FILE   also write the update to FILE, and a script to repeat it
+      --only-write-batch=FILE  the same, without changing the destination
+      --read-batch=FILE    make the update that's in FILE
       --password-file=FILE read the daemon password from FILE
 
 Output
@@ -461,7 +472,7 @@ priv fn takes_value(name: str) -> bool {
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
             | "partial-dir" | "temp-dir" | "copy-as" | "confine-root" | "iconv" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
-            | "skip-compress" | "max-alloc" | "early-input" | "compress-threads" | "zt" | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
+            | "write-batch" | "only-write-batch" | "read-batch" | "skip-compress" | "max-alloc" | "early-input" | "compress-threads" | "zt" | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
 }
@@ -588,7 +599,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         match name {
             // "-" is the connection. Anything else would be a file of the daemon's machine.
             "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "address" | "copy-as" | "log-file" | "early-input" =>
+            "exclude-from" | "include-from" | "password-file" | "config" | "address" | "copy-as" | "log-file" | "early-input" | "write-batch" | "read-batch" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -661,6 +672,12 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         },
         "info" => if text == "help" { o.help_on = INFO_HELP } else { o.info_words.push(text) },
         "debug" => if text == "help" { o.help_on = DEBUG_HELP } else { o.debug_words.push(text) },
+        "write-batch" | "only-write-batch" => {
+            // The client writes it. Its server only has to know that nothing is to change.
+            o.only_batch = name == "only-write-batch"
+            if !o.server { o.write_batch = value.to_vec() }
+        },
+        "read-batch" => o.read_batch = value.to_vec(),
         "log-file" => o.log_file = value.to_vec(),
         "log-file-format" => { check_format(text)?; o.log_file_format = .Some(text) },
         "outbuf" => match std.text.ascii_lower_str(text) {
@@ -779,6 +796,17 @@ pub fn check_munging() needs { std.os.Libc } fails { Fault } {
     if there is .Some(m) && is_dir(m.mode) { fail Fault.new(EXIT_UNSUPPORTED, "disarmed symlinks aren't safe when there is a directory $MUNGED") }
 }
 
+/// An option as it was given, for the script that plays a batch.
+pub struct Word {
+    /// The long name. For short ones, that of the one with a value, if there is one.
+    pub name: str
+    /// Short options, or a long one without a value. Empty for a long one with it.
+    pub flags: Vec<u8>
+    pub value: Option<Vec<u8>>
+}
+
+pub fn Options.uses_batch(o: Options) -> bool { !o.write_batch.is_empty() || !o.read_batch.is_empty() || o.only_batch }
+
 /// Reads the arguments after the program's name.
 pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc, Posix } fails { Fault } { Options.parse_from(args, false)? }
 
@@ -812,6 +840,7 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
                     fail Fault.new(EXIT_SYNTAX, "--$name needs a value")
                 }
                 o.set_value(name, value)?
+                o.words.push(Word { name: name.clone(), flags: Vec.new(), value: .Some(move value) })
                 continue
             }
             let plain: str = if name.starts_with("no-") { name[3..name.len()].clone() } else { name.clone() }
@@ -820,15 +849,18 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
                 !name.starts_with("no-"),
             )
             if !known { fail Fault.new(EXIT_SYNTAX, "unknown option: ${as_text(arg)}") }
+            o.words.push(Word { name: move plain, flags: arg.clone(), value: .None })
             // Its administrator decides about these.
             if confined && (o.insecure_links || o.copy_devices || o.write_devices) { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name") }
             continue
         }
         let at: u64 = 1
+        let word = Word { name: "", flags: ['-'], value: .None }
         while at < arg.len() {
             let c: u8 = arg[at]
             at += 1
             if c == '0' { o.from0 = true; continue }
+            word.flags.push(c)
             if c == 'P' { o.partial = true; o.progress = true; continue }
             if c == 'F' {
                 o.filter_files += 1
@@ -843,16 +875,22 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
             if c == 'e' && o.server { o.client_info = arg[at..arg.len()].to_vec(); break }
             if at < arg.len() {
                 if arg[at] == '=' { at += 1 }
-                o.set_value(name, arg[at..arg.len()])?
+                word.value = .Some(arg[at..arg.len()].to_vec())
             } else if i < args.len() {
-                o.set_value(name, args[i])?
+                word.value = .Some(args[i].clone())
                 i += 1
             } else {
                 fail Fault.new(EXIT_SYNTAX, "-${as_text([c])} needs a value")
             }
+            o.set_value(name, word.value ?? Vec.new())?
+            word.name = name.clone()
             break
         }
+        if word.flags.len() > 1 { o.words.push(move word) }
     }
+    if !o.write_batch.is_empty() && !o.read_batch.is_empty() { fail Fault.new(EXIT_SYNTAX, "--write-batch and --read-batch can not be used together") }
+    // A real dry run has nothing to write.
+    if o.dry_run { o.only_batch = false; o.write_batch = Vec.new() } else if o.only_batch { o.dry_run = true }
     if o.insecure_links && !o.confine_root.is_empty() { fail Fault.new(EXIT_SYNTAX, "--insecure-links doesn't work with --confine-root") }
     if o.munge_links { check_munging()? }
     if o.suffix.is_empty() && o.backup_dir.is_empty() { o.suffix = b"~".to_vec() }
@@ -948,7 +986,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     for _ in 0..o.verbose { short.push_byte('v') }
     if o.quiet { short.push_byte('q') }
     if o.update { short.push_byte('u') }
-    if o.dry_run { short.push_byte('n') }
+    if o.dry_run && !o.only_batch { short.push_byte('n') }
     if o.links { short.push_byte('l') }
     if o.copy_links { short.push_byte('L') }
     if o.copy_dirlinks && !sending { short.push_byte('k') }
@@ -999,7 +1037,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (sending && o.itemize && !o.itemize_all, "--log-format=%i"), (sending && o.itemize_all, "--log-format=%i%I"),
         // It keeps the server from listing files itself: that's done here.
         (sending && !o.itemize && o.verbose == 0 && (o.info.name > 0 || o.out_format.is_some()), "--log-format=X"),
-        (sending && o.stats, "--stats"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
+        (sending && o.stats, "--stats"), (sending && o.only_batch, "--only-write-batch=X"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
         (!o.implied_dirs, "--no-implied-dirs"),
     ] {
         if on { out.push(std.bytes.of_str(text)) }

@@ -105,7 +105,11 @@ pub fn receive_names(mut c: Conn) -> Map<u32, Vec<u8>> needs { std.os.Libc } fai
     let names: Map<u32, Vec<u8>> = Map.new()
     loop {
         let id: u32 = c.read_number()?.to_u32()
-        if id == 0 { return names }
+        if id == 0 {
+            // Zero is never looked up by its name.
+            if c.names_zero { let zero: u64 = c.read_u8()?.to_u64(); let _ = c.take(zero)? }
+            return names
+        }
         let len: u64 = c.read_u8()?.to_u64()
         names.insert(id, c.take(len)?.to_vec())
     }

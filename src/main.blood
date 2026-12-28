@@ -42,6 +42,7 @@ priv fn run() -> u8
         if limit != "" && !o.server && !o.daemon && !o.limits_memory() { o.limit_memory(limit)? }
         if o.daemon { return run_daemon(o)? }
         if o.server { return run_server(mut o, args, 0, 1)? }
+        if !o.read_batch.is_empty() { return play_batch(mut o)? }
         run_client(mut o)?
     } catch {
         Fault { code, message } => {

@@ -167,13 +167,37 @@ def dry_run(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1)
 @scenario("-an --delete")
 def dry_run_delete(s, d): delete(s, d)
 
-# Which name of a group comes first depends, in stock rsync too, on how it walked the tree, so the
-# lists can't be compared. The links can.
+# With incremental recursion, stock rsync picks the name that gets the contents before it knows them
+# all, so the lists can't be compared. The links can.
 @scenario("-aH", protocols=True, itemize=False)
 def hard_links(s, d):
     write(f"{s}/one", "1"); os.link(f"{s}/one", f"{s}/two"); os.makedirs(f"{s}/d"); os.link(f"{s}/one", f"{s}/d/three")
     write(f"{s}/z1", text(90_000)); os.link(f"{s}/z1", f"{s}/z2"); write(f"{s}/alone")
     write(f"{d}/two", "old"); write(f"{d}/z1", text(90_000)); write(f"{d}/z2", "other")
+
+@scenario("-aH --no-inc-recursive", protocols=(29, 30, 31))
+def hard_links_listed(s, d): hard_links(s, d)
+
+@scenario("-aH --no-inc-recursive")
+def hard_links_here(s, d):
+    # Groups where none, one or several of the names are at the destination, old or up to date.
+    for n, (old, same) in enumerate((("", ""), ("b", ""), ("c", ""), ("bc", ""), ("", "b"), ("", "c"), ("b", "c"), ("c", "b"), ("a", "c"))):
+        write(f"{s}/{n}a", f"new{n}")
+        for x in "bc": os.link(f"{s}/{n}a", f"{s}/{n}{x}")
+        for x in old: write(f"{d}/{n}{x}", "old", T0 - 5)
+        for x in same: write(f"{d}/{n}{x}", f"new{n}")
+
+@scenario("-aH --no-inc-recursive --ignore-existing")
+def hard_links_ignoring(s, d): hard_links_here(s, d)
+
+@scenario("-aH --no-inc-recursive --existing")
+def hard_links_existing(s, d): hard_links_here(s, d)
+
+@scenario("-aHii --no-inc-recursive")
+def hard_links_again(s, d): hard_links_here(s, d); write(f"{s}/x"); os.link(f"{s}/x", f"{s}/y"); write(f"{d}/x"); os.link(f"{d}/x", f"{d}/y")
+
+@scenario("-anH --no-inc-recursive")
+def hard_links_dry(s, d): hard_links_here(s, d)
 
 @scenario("-a")
 def types_change(s, d):
@@ -288,10 +312,10 @@ def grown(s, d):
         write(f"{s}/{n}", whole, T0 + 5); write(f"{d}/{n}", had)
     write(f"{s}/new", whole)
 
-@scenario("-a --append", protocols=True, itemize=False)
+@scenario("-a --append", protocols=True)
 def append(s, d): grown(s, d)
 
-@scenario("-a --append-verify", protocols=True, itemize=False)
+@scenario("-a --append-verify", protocols=True)
 def append_verify(s, d): grown(s, d)
 
 @scenario("-az --append-verify", itemize=False)
@@ -1317,7 +1341,7 @@ def daemon_checks(ours, ref, ctx):
     results = []
     def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL daemon {name}\n    {detail}")
     try:
-        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source", "link_dest", "files_from", "backup_dir", "partial_dir", "delay_updates", "temp_dir", "relative_through_links")]
+        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "hard_links_here", "odd_names", "relative", "file_to_new_name", "remove_source", "link_dest", "files_from", "backup_dir", "partial_dir", "delay_updates", "temp_dir", "relative_through_links")]
         # Without chroot, a stock 3.5.0 daemon finds none of the files that --files-from names, and says
         # they vanished. It can't be the measure of that.
         if os.geteuid() != 0: chosen = [s for s in chosen if s["name"] != "files_from"]
@@ -1401,6 +1425,84 @@ def daemon_checks(ours, ref, ctx):
     return results
 
 
+BATCHED = ("archive_into_nothing", "archive_again", "delta", "compressed_delta", "compressed_new", "delete", "delete_spares_excluded", "hard_links", "odd_names",
+           "types_change", "inplace", "append", "append_verify", "checksum", "sparse", "relative", "file_to_new_name", "numeric_ids", "devices", "xattrs", "xattrs_change", "acls", "backup")
+
+
+def batch_checks(ours, ref, ctx):
+    """What one side writes with --write-batch, the other has to turn into the same files."""
+    results = []; w = f"{ctx.tmp}/w"; batch = f"{ctx.tmp}/batch"
+    def check(name, bad, err=b""):
+        results.append(not bad)
+        if bad: print(f"FAIL batch {name}\n    " + "\n    ".join(str(b)[:500] for b in bad[:5]) + (f"\n    stderr: {err[:300].decode(errors='replace').strip()}" if err else ""))
+    def fresh(sc, alter=None):
+        subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True)
+        for f in (batch, batch + ".sh"):
+            if os.path.exists(f): os.unlink(f)
+        os.makedirs(f"{w}/src"); os.makedirs(f"{w}/dst"); sc["setup"](f"{w}/src", f"{w}/dst"); settle(f"{w}/src"); settle(f"{w}/dst")
+        subprocess.run(["cp", "-a", f"{w}/dst", f"{w}/copy"], check=True)
+        if alter: alter(f"{w}/copy"); settle(f"{w}/copy")
+    def go(program, *args):
+        p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60, cwd=w)
+        return p.returncode, plain_lines(sorted(l for l in p.stdout.split(b"\n") if l)), p.stderr
+    def write_and_play(sc, writer, reader, protocol, direction="local", only=False, alter=None, script=False):
+        fresh(sc, alter); fn = sc["setup"]; before = snapshot(f"{w}/dst", sc)
+        source = getattr(fn, "sources", lambda s: [s + "/"])(f"{w}/src"); target = getattr(fn, "target", lambda d: d + "/")(f"{w}/dst")
+        remote = [] if direction == "local" else [f"--rsync-path={ref}", "-e", ctx.rsh]
+        args = list(sc["args"]) + ["-i"] + ([f"--protocol={protocol}"] if protocol else [])
+        code, out, err = go(writer, *args, "--no-inc-recursive", f"--{'only-' * only}write-batch={batch}", *remote,
+                            *(["h:" + s for s in source] if direction == "pull" else source), ("h:" if direction == "push" else "") + target)
+        bad = [] if code in sc.get("batch_codes", (0,)) else [f"writing ended with {code}"]
+        if only and snapshot(f"{w}/dst", sc) != before: bad.append("the destination changed")
+        if bad: return dict(bad=bad, err=err)
+        copy = target.replace("/dst", "/copy")
+        code, listed, err = go("sh", batch + ".sh", copy) if script else go(reader, *args, f"--read-batch={batch}", copy)
+        return dict(bad=[], status=code, out=listed, err=err, files=snapshot(f"{w}/copy", sc), written=out)
+    for sc in SCENARIOS:
+        if sc["name"] not in BATCHED or sc.get("root") and os.geteuid() != 0: continue
+        for protocol in (27, 28, 29, 30, 31, None) if sc["protocols"] else (None,):
+            if protocol and protocol < 30 and (sc.get("xattrs") or sc["name"] in ("acls",)): continue
+            # Without changing the destination, stock rsync too may not notice what a real update would.
+            wants = [write_and_play(sc, ref, ref, protocol, only=only) for only in (False, True)]
+            if wants[0]["bad"] or wants[1]["bad"]: check(f"{sc['name']} stock alone", wants[0]["bad"] + wants[1]["bad"]); continue
+            for label, writer, reader, direction, only, script in (
+                ("ours->stock", ours, ref, "local", False, False), ("stock->ours", ref, ours, "local", False, False), ("ours->ours", ours, ours, "local", True, False),
+                ("ours->script", ours, ours, "local", False, True), ("push ours->stock", ours, ref, "push", False, False), ("pull ours->stock", ours, ref, "pull", False, False),
+                ("push only ours->stock", ours, ref, "push", True, False), ("pull only ours->stock", ours, ref, "pull", True, False),
+            ):
+                # Nobody checks the result of an update that isn't made, so a damaged start goes unnoticed.
+                if only and sc["name"].startswith("append"): continue
+                got = write_and_play(sc, writer, reader, protocol, direction, only, script=script)
+                if only:
+                    # Stock rsync lists what the batch recorded, and links and directories change only later.
+                    for r in (wants[1], got): r["out"] = [l for l in r.get("out", []) if l[:2] not in (b"hf", b".d")]
+                check(f"{sc['name']} {label} protocol={protocol or 'newest'}", got["bad"] or differences(wants[only], got, (protocol or 31) >= 29), got["err"])
+    # A copy that isn't what the batch was made for.
+    sc = next(s for s in SCENARIOS if s["name"] == "delta")
+    def already(d): shutil.copy2(f"{w}/src/same", f"{d}/same") if os.path.exists(f"{w}/src/same") else None; shutil.copytree(f"{w}/src", d, dirs_exist_ok=True)
+    want = write_and_play(sc, ref, ref, None, alter=already); got = write_and_play(sc, ours, ours, None, alter=already)
+    check("already up to date", got["bad"] or differences(want, got, True), got["err"])
+    fresh(sc); shutil.copytree(f"{w}/src", f"{w}/dst", dirs_exist_ok=True); shutil.rmtree(f"{w}/copy"); os.makedirs(f"{w}/copy")
+    go(ours, "-a", f"--write-batch={batch}", f"{w}/src/", f"{w}/dst/"); code, out, err = go(ours, "-a", f"--read-batch={batch}", f"{w}/copy/")
+    check("files the batch hasn't got", [] if code == 23 and any(b"No batched update" in l for l in out) else [(code, out, err)])
+    for args, expected in ((["-a", f"--read-batch={batch}", f"--write-batch={batch}2", "copy/"], 1), (["-a", f"--read-batch={w}/none", "copy/"], 11),
+                           (["-a", f"--read-batch={batch}", "h:copy/"], 1), (["-a", f"--write-batch={w}/none/b", "src/", "dst/"], 3), (["-a", "--protocol=28", f"--read-batch={batch}", "copy/"], 2)):
+        codes = [go(p, *args)[0] for p in (ref, ours)]; check(f"error of {args[1:3]}", [] if codes == [expected] * 2 else [f"exit status {codes}, not {expected}"])
+    # Damaged on the way: it has to end, by itself, without touching anything else.
+    fresh(sc); go(ours, "-az", "--checksum-seed=7", f"--write-batch={batch}", f"{w}/src/", f"{w}/dst/"); whole = open(batch, "rb").read(); r = random.Random(7); worst = []
+    write(f"{w}/outside", "here")
+    for n in range(60):
+        data = bytearray(whole)
+        for _ in range(r.randint(1, 6)): data[int(len(data) * r.random() ** 2)] = r.randrange(256)
+        with open(batch, "wb") as f: f.write(data[:r.randrange(len(data))] if n % 4 == 0 else data)
+        try: code, _, err = go(ours, "-a", f"--read-batch={batch}", f"{w}/copy/")
+        except subprocess.TimeoutExpired: code = "HANG"
+        if code == "HANG" or code < 0 or code > 35: worst.append((n, code))
+    check("damaged files", worst or ([] if open(f"{w}/outside").read() == "here" and sorted(os.listdir(w)) == ["copy", "dst", "outside", "src"] else [os.listdir(w)]))
+    fresh(sc); go(ours, "-an", f"--write-batch={batch}", f"{w}/src/", f"{w}/dst/"); check("a dry run writes no batch", [batch] if os.path.exists(batch) else [])
+    return results
+
+
 def differences(want, got, itemize):
     out = []
     if want["status"] != got["status"]: out.append(f"exit status {got['status']}, not {want['status']}")
@@ -1446,6 +1548,7 @@ OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "sk
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
+OPENRSYNC_DIFFERS.update({n: "has no --no-inc-recursive" for n in ("hard_links_listed", "hard_links_here", "hard_links_ignoring", "hard_links_existing", "hard_links_again", "hard_links_dry")})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 
@@ -1483,6 +1586,8 @@ def main():
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))
     if ctx.k in "other": results = other_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "batch":
+        results = batch_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "daemon":
         results = daemon_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)

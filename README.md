@@ -35,6 +35,8 @@ that brsync doesn't have is an error, never ignored.
   kept at the destination (`-K`)
 - Snapshots with `--link-dest`, and lists of names with `--files-from`
 - Interrupted copies that go on: `--partial-dir`, `--append`
+- Batches to repeat an update elsewhere (`--write-batch`, `--read-batch`), in
+  rsync's own format. One that rsync writes needs `--no-inc-recursive`
 - Extended attributes (`-X`), and ACLs on Linux (`-A`)
 - Lists and records that say what you ask for: `--info`, `--out-format`,
   `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
@@ -78,15 +80,14 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 138 of them |
+| Long options, without the `--no-` forms | 143 | 141 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |
 | Program size, arm64 Linux | 0.7 MB | 1.1 MB |
 | Age | since 1996 | since December 2026 |
 
-Besides the gaps above, brsync has no batch mode. For data that
-matters, use rsync.
+For data that matters, use rsync.
 
 ## Install
 

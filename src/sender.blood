@@ -16,6 +16,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
+    c.start_tape(o, seeding)?
     if codec is .Some(n) {
         let wired: Vec<Entry> = n.send(mut c, mut w.list, mut w.io_error)?
         send_list(mut c, wired, f, w.io_error, mut w.extras)?
@@ -59,7 +60,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         }
         let e: Entry = w.list[item.ndx.to_u64()]
         if item.flags & ITEM_NEW != 0 { totals.created.add(e.mode) }
-        let asks: bool = o.xattrs && !o.dry_run && item.flags & ITEM_XATTR != 0
+        let asks: bool = o.xattrs && (!o.dry_run || o.only_batch) && item.flags & ITEM_XATTR != 0
         if asks { item.wants = read_wants(mut c)? }
         if item.flags & ITEM_TRANSFER == 0 {
             log_item(mut c, o, e, item, '<')?
@@ -69,7 +70,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         }
         if phase == 2 { fail Fault.stream("a request for a file after the last phase") }
         if !is_reg(e.mode) { fail Fault.stream("a request for the contents of ${shown(e.name)}, which isn't a file") }
-        if o.dry_run {
+        if o.dry_run && !o.only_batch {
             log_item(mut c, o, e, item, '<')?
             write_item(mut c, item)?
             totals.sent_files += 1
@@ -90,10 +91,12 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             log_item(mut c, o, e, item, '<')?
             write_item(mut c, item)?
             if asks { w.extras.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
+            c.tape.alone = o.only_batch && !c.is_server
             write_sum_head(mut c, sums)?
             let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
             out.begin(is_packed(e.name, o.packed))
             let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace, append)?
+            c.tape.alone = false
             if source.damaged {
                 c.io_error = c.io_error | IOERR_GENERAL
                 c.complain("read errors in \"${shown(e.name)}\"")?
@@ -124,7 +127,9 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         }
     }
     c.write_ndx(NDX_DONE)?
-    if c.is_server {
+    if c.is_server || c.tape.running {
+        // The other side knows its own totals, but whoever plays the batch doesn't.
+        c.tape.alone = !c.is_server
         c.write_varlong(c.bytes_in.to_i64(), 3)?
         c.write_varlong(c.bytes_out.to_i64(), 3)?
         c.write_varlong(totals.size, 3)?
@@ -133,7 +138,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             c.write_varlong(0, 3)?
             c.write_varlong(0, 3)?
         }
-        if c.io_error != 0 && c.protocol >= 30 {
+        c.tape.alone = false
+        if c.is_server && c.io_error != 0 && c.protocol >= 30 {
             let body = std.bytes.Bytes.new()
             put_i32(mut body, c.io_error)
             c.write_message(MSG_IO_ERROR, body)?

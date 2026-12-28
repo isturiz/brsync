@@ -431,6 +431,10 @@ pub fn Kinds.add(mut k: Kinds, mode: u32) {
     else if is_special(mode) { k.special += 1 } else { k.reg += 1 }
 }
 
+pub fn Kinds.join(mut k: Kinds, other: Kinds) {
+    k.reg += other.reg; k.dir += other.dir; k.link += other.link; k.dev += other.dev; k.special += other.special
+}
+
 pub fn Kinds.text(k: Kinds) -> str {
     let total: u64 = k.reg + k.dir + k.link + k.dev + k.special
     let parts: Vec<str> = []

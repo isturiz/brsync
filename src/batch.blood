@@ -1,0 +1,225 @@
+/// Batches: a file with everything a sender says, to repeat the same update elsewhere.
+///
+/// A batch starts with the options that change how the rest is read, the protocol, what the
+/// sender could do and the checksum seed. The rest is the sender's data, without frames, as a
+/// client that receives would have read it, up to the totals and the goodbye. It holds no
+/// requests, so whoever plays it takes what it wants and lets the rest go by.
+namespace brsync
+
+/// The options in a batch's first number, by bit.
+priv const RECURSIVE: u32 = 1 << 0
+priv const OWNER: u32 = 1 << 1
+priv const GROUP: u32 = 1 << 2
+priv const LINKS: u32 = 1 << 3
+priv const DEVICES: u32 = 1 << 4
+priv const HARD_LINKS: u32 = 1 << 5
+priv const CHECKSUM: u32 = 1 << 6
+priv const DIRS: u32 = 1 << 7
+priv const COMPRESS: u32 = 1 << 8
+priv const ICONV: u32 = 1 << 9
+priv const ACLS: u32 = 1 << 10
+priv const XATTRS: u32 = 1 << 11
+priv const INPLACE: u32 = 1 << 12
+priv const APPEND: u32 = 1 << 13
+priv const APPEND_VERIFY: u32 = 1 << 14
+
+/// The newest protocol whose batches can be read. What protocol 32 changed isn't in them.
+priv const BATCH_PROTOCOL_MAX: i32 = 32
+
+/// Where a batch is being written, if it is.
+pub struct Tape {
+    fd: i32
+    held: std.bytes.Bytes
+    /// Everything said (or, when this side receives, heard) is recorded.
+    pub running: bool
+    pub hears: bool
+    /// What is said goes to the batch and not to the other side.
+    pub alone: bool
+}
+
+pub fn Tape.none() -> Tape { Tape { fd: -1, held: std.bytes.Bytes.new(), running: false, hears: false, alone: false } }
+
+pub fn Tape.record(mut t: Tape, data: [u8]) needs { std.os.Libc } fails { Fault } {
+    t.held.push_bytes(data)
+    if t.held.len() >= 262144 { t.release()? }
+}
+
+/// Writes what's held. A batch with a hole would do harm later, so nothing here is forgiven.
+priv fn Tape.release(mut t: Tape) needs { std.os.Libc } fails { Fault } {
+    let at: u64 = 0
+    while at < t.held.len() {
+        at += try { std.os.Libc.write(t.fd, t.held.view_range(at, t.held.len()))?.to_u64() } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail Fault.os(EXIT_FILE_IO, "can't write the batch file", std.os.Errno { code }) },
+        }
+    }
+    t.held.clear()
+}
+
+pub fn Tape.stop(mut t: Tape) needs { std.os.Libc } fails { Fault } {
+    if t.fd < 0 { return }
+    t.release()?
+    std.os.close(std.os.from_raw(t.fd)) ?? ()
+    t.fd = -1
+    t.running = false
+}
+
+// ---- writing
+
+/// Creates the batch file and, beside it, the script that plays it.
+pub fn create_batch(mut o: Options, dest: [u8]) needs { std.os.Libc, Posix, std.sys.Env } fails { Fault } {
+    if o.write_batch.is_empty() || o.dry_run && !o.only_batch { return }
+    let script: Vec<u8> = join_bytes(o.write_batch, b".sh")
+    let text: std.bytes.Bytes = play_script(o, dest)
+    try {
+        let fd: std.os.Fd = open_trusted(o.trust(), script, O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | cloexec_flag(), 0o700)?
+        defer std.os.close(move fd) ?? ()
+        write_fully(fd.borrow().raw_fd(), text)
+    } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(script)}", e) }
+    o.tape_fd = try { std.os.into_raw(open_trusted(o.trust(), o.write_batch, O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | cloexec_flag(), 0o600)?) } catch {
+        e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(o.write_batch)}", e),
+    }
+}
+
+/// Writes the beginning of the batch. Call when the file list is what comes next.
+pub fn Conn.start_tape(mut c: Conn, o: Options, seeding: Seeding) needs { std.os.Libc } fails { Fault } {
+    if c.tape.fd < 0 { return }
+    let flags: u32 = 0
+    let converts: bool = if o.iconv is .Some(spec) { !spec.is_empty() } else { false }
+    for (on, bit) in [
+        (o.recursive, RECURSIVE), (o.owner, OWNER), (o.group, GROUP), (o.links, LINKS), (o.devices, DEVICES), (o.hard_links, HARD_LINKS),
+        (o.checksum, CHECKSUM), (o.recursive || o.dirs, DIRS), (o.compress, COMPRESS), (converts, ICONV), (o.acls, ACLS), (o.xattrs, XATTRS),
+        (o.inplace, INPLACE), (o.append is .Trust, APPEND), (o.append is .Verify, APPEND_VERIFY),
+    ] { if on { flags = flags | bit } }
+    let head = std.bytes.Bytes.new()
+    put_i32(mut head, flags.to_i32())
+    put_i32(mut head, c.protocol)
+    if c.protocol >= 30 { put_varint(mut head, c.abilities) }
+    put_i32(mut head, seeding.seed)
+    c.tape.record(head)?
+    c.tape.hears = !o.sender
+    if c.tape.hears { c.tape_unread()? }
+    c.tape.running = true
+}
+
+/// The command that plays the batch on another copy of the destination.
+pub fn play_script(o: Options, dest: [u8]) -> std.bytes.Bytes needs { std.sys.Env } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(quoted(if std.os.argv0_bytes() is .Some(name) { name.into_vec() } else { b"brsync".to_vec() }))
+    // Rules given on the command line may come from files that aren't there later.
+    let rules: Vec<Vec<u8>> = o.filter.on_wire()
+    if !rules.is_empty() { out.push_str(" --filter='._-'") }
+    for w in o.words {
+        let ruled: bool = match w.name {
+            "exclude" | "include" | "filter" | "exclude-from" | "include-from" | "files-from" | "from0" => true,
+            _ => false,
+        }
+        let flags: Vec<u8> = w.flags.clone()
+        // In "-avf RULE" only the end is about rules.
+        if ruled && !flags.is_empty() { flags.truncate(if w.value.is_some() { flags.len() - 1 } else { 0 }) }
+        if flags.len() > 1 { out.push_byte(' '); out.push_bytes(quoted(flags)) }
+        if ruled { continue }
+        if w.value is .Some(value) {
+            let name: str = if w.name == "write-batch" || w.name == "only-write-batch" { "read-batch" } else { w.name.clone() }
+            out.push_str(if w.flags.is_empty() { " --$name=" } else { " " })
+            out.push_bytes(quoted(value))
+        }
+    }
+    out.push_str(" $${1:-")
+    out.push_bytes(quoted(if dest.is_empty() { b".".to_vec() } else { dest.to_vec() }))
+    out.push_str("}")
+    if !rules.is_empty() {
+        out.push_str(" <<'#E#'\n")
+        for r in rules { out.push_bytes(r); out.push_byte('\n') }
+        out.push_str("#E#")
+    }
+    out.push_byte('\n')
+    out
+}
+
+/// In single quotes for a shell.
+pub fn quoted(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['\'']
+    for b in text { if b == '\'' { out.push_bytes(b"'\\''") } else { out.push(b) } }
+    out.push('\'')
+    out
+}
+
+// ---- playing
+
+/// `--read-batch`: updates the only path that's given.
+pub fn play_batch(mut o: Options) -> u8
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    fails { Fault }
+{
+    let last: Vec<u8> = o.paths.pop() ?? fail Fault.new(EXIT_SYNTAX, "--read-batch needs a destination")
+    let .Local { path: dest } = Place.parse(last, o.port)? else { fail Fault.new(EXIT_SYNTAX, "remote destination is not allowed with --read-batch") }
+    o.paths = Vec.new()
+    let fd: i32 = if std.bytes.eq(o.read_batch, b"-") { 0 } else {
+        try { std.os.into_raw(open_trusted(o.trust(), o.read_batch, O_RDONLY | cloexec_flag(), 0)?) } catch { e => fail Fault.os(EXIT_FILE_IO, "can't open ${shown(o.read_batch)}", e) }
+    }
+    let c = Conn.new(fd, -1)
+    c.playing = true
+    c.log.setup(o)
+    let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let totals = Totals {}
+    run_role(mut c, mut o, false, false, dest, mut totals)?
+}
+
+/// Reads the beginning of a batch, in place of a handshake, and takes over its options.
+pub fn read_batch_head(mut c: Conn, mut o: Options) -> Seeding needs { std.os.Libc } fails { Fault } {
+    let flags: u32 = c.read_i32()?.to_u32()
+    let theirs: i32 = c.read_i32()?
+    if theirs < 20 || theirs > 1000 { fail Fault.new(EXIT_PROTOCOL, "that isn't a batch file") }
+    if theirs < PROTOCOL_MIN { fail Fault.new(EXIT_PROTOCOL, "the batch file has protocol $theirs, too old: $PROTOCOL_MIN is the oldest supported") }
+    if theirs > (if o.protocol == PROTOCOL_MAX { BATCH_PROTOCOL_MAX } else { o.protocol }) {
+        fail Fault.new(EXIT_PROTOCOL, "The protocol version in the batch file is too new ($theirs > ${o.protocol}).")
+    }
+    c.protocol = std.num.min(theirs, PROTOCOL_MAX)
+    let seed_first: bool = false
+    if c.protocol >= 30 {
+        let abilities: i32 = c.read_varint()?
+        if abilities & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_UNSUPPORTED, "this batch was written with incremental recursion, which isn't supported: write it with --no-inc-recursive") }
+        seed_first = c.use_abilities(abilities)
+    }
+    for (bit, name, short) in [
+        (RECURSIVE, "recurse", "r"), (OWNER, "owner", "o"), (GROUP, "group", "g"), (LINKS, "links", "l"), (DEVICES, "devices", "D"),
+        (HARD_LINKS, "hard-links", "H"), (CHECKSUM, "checksum", "c"), (DIRS, "dirs", "d"), (COMPRESS, "compress", "z"), (ACLS, "acls", "A"),
+        (XATTRS, "xattrs", "X"), (INPLACE, "inplace", ""), (APPEND, "append", ""), (APPEND_VERIFY, "append-verify", ""),
+    ] {
+        let on: bool = flags & bit != 0
+        if on == o.has(name) { continue }
+        o.set(name, on)
+        let both: str = if short == "" { "--$name" } else { "--$name (-$short)" }
+        if o.info.name > 0 { c.inform("${if on { "Setting" } else { "Clearing" }} the $both option to match the batchfile.")? }
+    }
+    let kind: HashKind = digest_kind(c.protocol)
+    let zip: Zip = if o.compress { .Zlib } else { .Off }
+    check_batch_choices(o, kind)?
+    let seed: i32 = c.read_i32()?
+    Seeding { kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
+}
+
+/// A batch doesn't say which checksum and compression it uses: they're always the same.
+pub fn check_batch_choices(o: Options, kind: HashKind) fails { Fault } {
+    if o.sum_choice is .Some(k) && k != kind { fail Fault.new(EXIT_UNSUPPORTED, "a batch can't have another checksum than ${if kind is .Md5 { "md5" } else { "md4" }}") }
+    if o.compress && o.zip_choice is .Some(z) && !(z is .Zlib) { fail Fault.new(EXIT_UNSUPPORTED, "a batch can't have another compression than zlib") }
+}
+
+priv fn Options.has(o: Options, name: str) -> bool {
+    match name {
+        "recurse" => o.recursive, "owner" => o.owner, "group" => o.group, "links" => o.links, "devices" => o.devices,
+        "hard-links" => o.hard_links, "checksum" => o.checksum, "dirs" => o.dirs || o.recursive, "compress" => o.compress, "acls" => o.acls,
+        "xattrs" => o.xattrs, "inplace" => o.inplace, "append" => o.append is .Trust, _ => o.append is .Verify,
+    }
+}
+
+priv fn Options.set(mut o: Options, name: str, on: bool) {
+    match name {
+        "recurse" => o.recursive = on, "owner" => o.owner = on, "group" => o.group = on, "links" => o.links = on, "devices" => o.devices = on,
+        "hard-links" => o.hard_links = on, "checksum" => o.checksum = on, "dirs" => o.dirs = on, "compress" => o.compress = on, "acls" => o.acls = on,
+        "xattrs" => o.xattrs = on, "inplace" => o.inplace = on,
+        "append" => o.append = if on { .Trust } else { .Off },
+        _ => o.append = if on { .Verify } else { .Off },
+    }
+}

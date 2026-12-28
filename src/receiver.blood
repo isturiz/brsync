@@ -29,6 +29,8 @@ pub struct Receiver {
     redo: Vec<u64>
     /// First entry of each group of hard links, and the groups whose file is in place.
     leaders: Map<u64, u64>
+    /// The entries of each group of hard links.
+    groups_of: Map<u64, Vec<u64>>
     ready: std.Set<u64>
     late_links: Vec<u64>
     /// Directories to finish last: what goes on inside changes their times.
@@ -56,6 +58,8 @@ pub struct Receiver {
     seen: Vec<Sibling>
     removed: u64
     removed_kinds: Kinds
+    /// Made here while playing a batch.
+    made: Kinds
     delete_refused: bool
     /// Makes the names of temporary files.
     salt: u64
@@ -98,6 +102,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         send_from_names(mut c, if o.secluded ?? false { codec } else { .None }, o.from_names ?? Vec.new())?
     }
     let f = Fields.of(o, seeding.kind)
+    c.start_tape(o, seeding)?
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
     let list: Vec<Entry> = std.mem.take(mut got.list)
@@ -140,12 +145,20 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     let r = Receiver {
         list, extras: std.mem.replace(mut got.extras, Extras.new()), seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: o.super_user ?? (o.fake_super || Posix.geteuid() == 0), fake: o.fakes(), reach: o.reach(o.super_user ?? (Posix.geteuid() == 0)), unhindered: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
-        leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
+        leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
-        seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, delete_refused: false, salt: random_number()?,
+        seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, made: Kinds {}, delete_refused: false, salt: random_number()?,
     }
     r.asked = std.Vec.filled(count, false)
+    for i in 0..count {
+        if r.list[i].skipped { continue }
+        if r.list[i].hard is .Some(group) {
+            let members: Vec<u64> = r.groups_of.remove(group) ?? Vec.new()
+            members.push(i)
+            r.groups_of.insert(group, move members)
+        }
+    }
     let tree: Tree = r.open_destination(mut c, o, dest)?
     tree.follow_inside = o.keep_dirlinks
     defer Tree.close(move tree)
@@ -176,6 +189,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if o.delete is .Default { o.delete = if c.protocol < 30 { .Before } else { .During } }
     if o.delete is .Before { r.delete_everywhere(mut c, o, mut tree)? }
     r.exchange_files(mut c, o, mut tree, mut others, mut totals)?
+    if c.playing { r.settle_batch(mut c, mut totals)? }
     if !c.is_server {
         totals.peer_in = c.read_varlong(3)?
         totals.peer_out = c.read_varlong(3)?
@@ -335,7 +349,8 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
     let asked_all: bool = false
     loop {
         // Ask as long as there's nothing to read, so requests and data overlap.
-        if at < r.list.len() && c.queued().len() < 32768 && !c.has(1)? {
+        // A batch is there from the start, and says less when nobody knows what to look for.
+        if at < r.list.len() && (c.playing || c.queued().len() < 32768 && !c.has(1)?) {
             if !r.list[at].skipped { r.generate(mut c, o, mut tree, mut others, at)? }
             at += 1
             continue
@@ -351,20 +366,34 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
             if phase == 1 {
                 r.again = true
                 r.finish_links(mut c, o, mut tree, true)?
-                for i in std.mem.take(mut r.redo) { r.request(mut c, o, mut tree, mut others, i, ITEM_TRANSFER, true)? }
+                for i in std.mem.take(mut r.redo) {
+                    // What the first try left behind differs in its own way.
+                    let there: Option<Meta> = try { tree.stat_as(r.path(i), r.fake)? } catch { std.os.Errno { .. } => .None }
+                    let flags: u32 = if there is .Some(m) { r.differences(o, r.list[i], m) } else { ITEM_NEW }
+                    r.request(mut c, o, mut tree, mut others, i, ITEM_TRANSFER | flags, true)?
+                }
                 c.write_ndx(NDX_DONE)?
                 if last_phase == 2 { c.write_ndx(NDX_DONE)? }
             }
             continue
         }
         let i: u64 = item.ndx.to_u64()
-        let with_values: bool = o.xattrs && !o.dry_run && item.flags & ITEM_XATTR != 0
+        let discards: bool = o.dry_run && (c.playing || o.only_batch && !c.is_server)
+        let with_values: bool = o.xattrs && (!o.dry_run || c.playing || o.only_batch) && item.flags & ITEM_XATTR != 0
         if with_values { r.extras.xattrs.read_values(mut c, r.list[i].xattrs ?? 0)? }
         if item.flags & ITEM_TRANSFER == 0 {
-            if item.flags & ITEM_NEW != 0 { totals.created.add(r.list[i].mode) }
-            log_item(mut c, o, r.list[i], item, '>')?
+            // What a batch says about these happened elsewhere.
+            if !c.playing {
+                if item.flags & ITEM_NEW != 0 { totals.created.add(r.list[i].mode) }
+                log_item(mut c, o, r.list[i], item, '>')?
+            }
             // Only now have all the values arrived.
-            if with_values { r.set_xattrs(mut c, mut tree, i)? }
+            if with_values && !o.dry_run { r.set_xattrs(mut c, mut tree, i)? }
+            continue
+        }
+        if !r.asked[i] && c.playing {
+            c.inform("(Skipping batched update for \"${shown(r.list[i].name)}\")")?
+            r.discard_file(mut c)?
             continue
         }
         if !r.asked[i] { fail Fault.stream("contents for ${shown(r.list[i].name)}, which wasn't asked for") }
@@ -374,7 +403,10 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         log_item(mut c, o, r.list[i], item, '>')?
         totals.sent_files += 1
         totals.sent_size += r.list[i].size
-        if o.dry_run { continue }
+        if o.dry_run {
+            if discards { r.discard_file(mut c)? }
+            continue
+        }
         c.progress.left = r.list.len() - 1 - i
         match r.receive_file(mut c, o, mut tree, mut others, i, mut totals)? {
             .Good => if !o.delay_updates {
@@ -387,6 +419,31 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
                 else { c.complain("${shown(r.list[i].name)} failed verification: update discarded")? }
             },
         }
+    }
+}
+
+/// Reads the contents of a file that has no use here.
+priv fn Receiver.discard_file(mut r: Receiver, mut c: Conn) needs { std.os.Libc } fails { Fault } {
+    let head: Sums = read_sum_head(mut c, r.seeding.kind.len())?
+    r.tokens.begin()?
+    loop {
+        match r.tokens.next(mut c)? {
+            .End => break,
+            .Data => {},
+            // The decompressor counts what it's told to remember, whatever that is.
+            .Block { index } => r.tokens.remember(std.Vec.filled(head.block_len(index), 0u8))?,
+        }
+    }
+    let _ = c.take(r.seeding.kind.len())?
+}
+
+/// After a batch: what it did here without the sender knowing, and what it couldn't do.
+priv fn Receiver.settle_batch(mut r: Receiver, mut c: Conn, mut totals: Totals) needs { std.os.Libc } fails { Fault } {
+    totals.created.join(r.made)
+    for i in 0..r.list.len() {
+        if !r.asked[i] { continue }
+        c.failed_files = true
+        c.inform("(No batched update for \"${shown(r.list[i].name)}\")")?
     }
 }
 
@@ -541,12 +598,12 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         return r.make_dir(mut c, o, mut tree, i, path, there, false)?
     }
     if r.list[i].hard is .Some(group) {
-        if r.leaders.lookup(group).is_some() {
+        if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, group, i)) }
+        if r.leaders.lookup(group) != Option.Some(i) {
             // Another name of a file handled before. It may still be on its way.
             if r.ready.contains(group) || o.dry_run { r.link_to_leader(mut c, o, mut tree, i, true)? } else { r.late_links.push(i) }
             return
         }
-        r.leaders.insert(group, i)
     }
     if is_reg(mode) { return r.check_file(mut c, o, mut tree, mut others, i, path, there)? }
 
@@ -676,13 +733,20 @@ priv fn new_atime(o: Options, e: Entry) -> Option<i64> { if o.atimes && !is_dir(
 priv fn Receiver.announce(mut r: Receiver, mut c: Conn, o: Options, i: u64, flags: u32, move other_name: Vec<u8>, wants: Option<Vec<u64>>)
     needs { std.os.Libc } fails { Fault }
 {
-    if c.protocol >= 29 {
+    if c.playing {
+        // No echo is going to come.
+        let item = Item.new(i, if other_name.is_empty() { flags } else { flags | ITEM_NAME_FOLLOWS })
+        item.other_name = move other_name
+        if wants.is_some() { item.flags = item.flags | ITEM_XATTR }
+        if flags & ITEM_NEW != 0 { r.made.add(r.list[i].mode) }
+        log_item(mut c, o, r.list[i], item, '>')?
+    } else if c.protocol >= 29 {
         let item = Item.new(i, if other_name.is_empty() { flags } else { flags | ITEM_NAME_FOLLOWS })
         item.other_name = move other_name
         if wants is .Some(asked) {
             item.flags = item.flags | ITEM_XATTR
             write_item(mut c, item)?
-            if !o.dry_run { r.extras.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
+            if !o.dry_run || o.only_batch { r.extras.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
         } else {
             write_item(mut c, item)?
         }
@@ -1080,6 +1144,7 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     let path: Vec<u8> = r.path(i)
     // After a damaged first try, start from what's at the destination.
     if again { let _ = r.basis_of.remove(i) }
+    if c.playing { return }
     let elsewhere: Option<Basis> = r.basis_of.lookup(i)
     let item = Item.new(i, flags)
     if elsewhere.is_some() && c.protocol >= 29 {
@@ -1098,7 +1163,7 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, flags & ITEM_NEW == 0)
     if wants.is_some() { item.flags = item.flags | ITEM_XATTR }
     write_item(mut c, item)?
-    if o.dry_run { return }
+    if o.dry_run && !o.only_batch { return }
     if wants is .Some(asked) { r.extras.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
     if !r.whole_file && (flags & ITEM_NEW == 0 || elsewhere.is_some()) {
         let done: bool = try {
@@ -1541,15 +1606,35 @@ priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree
     }
 }
 
+/// Which name of a group gets the contents, and the others a link to it. The first that's here
+/// already is the one to update, or not even that. Entry `i` is the first of the group to come.
+priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, group: u64, i: u64) -> u64 needs { std.os.Libc } {
+    let last: u64 = i
+    for k in r.groups_of.lookup(group) ?? Vec.new() {
+        if k < i { continue }
+        let there: Option<Meta> = if r.nowhere { .None } else { try { tree.stat(r.path(k))? } catch { std.os.Errno { .. } => .None } }
+        let here: bool = if there is .Some(m) { (m.mode & S_IFMT) == (r.list[k].mode & S_IFMT) } else { false }
+        // What's here is nobody's business with --ignore-existing, and what isn't, with --existing.
+        if here && !o.ignore_existing { return k }
+        if !here && !o.existing { last = k }
+    }
+    last
+}
+
 priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, announce: bool) needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     let leader: u64 = r.leaders.lookup(r.list[i].hard ?? return) ?? return
     let from: Vec<u8> = r.path(leader)
     let to: Vec<u8> = r.list[i].name.clone()
     let .Ok(old) = r.look(mut c, mut tree, from)? else { return }
     let .Ok(there) = r.look(mut c, mut tree, to)? else { return }
-    if old is .Some(a) && there is .Some(b) && a.dev == b.dev && a.ino == b.ino { return }
+    if old is .Some(a) && there is .Some(b) && a.dev == b.dev && a.ino == b.ino {
+        if announce && o.itemize_all { r.announce(mut c, o, i, ITEM_LOCAL | ITEM_NAME_FOLLOWS, Vec.new(), .None)? }
+        return
+    }
     if announce {
-        r.announce(mut c, o, i, ITEM_LOCAL | (if there.is_none() { ITEM_NEW } else { ITEM_CHANGE }), from.clone(), .None)?
+        let same_kind: bool = if there is .Some(m) { (m.mode & S_IFMT) == (r.list[i].mode & S_IFMT) } else { false }
+        let flags: u32 = if there is .Some(m) && same_kind { r.differences(o, r.list[i], m) } else { ITEM_NEW }
+        r.announce(mut c, o, i, ITEM_LOCAL | flags, from.clone(), .None)?
     }
     if o.dry_run { return }
     if there is .Some(m) {
