@@ -384,17 +384,19 @@ pub fn Conn.inform(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault }
     if c.is_server { c.write_message(MSG_INFO, line)? } else { write_fully(1, line) }
 }
 
-/// Says goodbye: closes the output and reads on until the other side is gone, so that its last
-/// words are heard.
+/// Reads on until the other side is gone, so that its last words are heard. Only then is it safe
+/// to close: openrsync takes an early end of file for unread data, and fails.
 pub fn Conn.hang_up(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     c.flush()?
-    if c.out_fd != c.in_fd { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
-    c.out_fd = -1
     while !c.eof {
         c.input.clear()
         c.input_at = 0
         if !c.pull_some()? { c.wait(true, false)? }
     }
+    if c.out_fd != c.in_fd { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
+    std.os.close(std.os.from_raw(c.in_fd)) ?? ()
+    c.out_fd = -1
+    c.in_fd = -1
 }
 
 /// Best effort: a closed terminal is no reason to stop a transfer.
