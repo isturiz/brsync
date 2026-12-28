@@ -41,6 +41,10 @@ pub struct Conn {
     /// Demultiplexed input, read from `input_at`.
     priv input: std.bytes.Bytes
     priv input_at: u64
+    /// Up to protocol 30 the names of `--files-from` go between two frames, without one of their
+    /// own. While they're expected, frames are taken apart one by one, and the rest waits here.
+    priv one_by_one: bool
+    priv held: std.bytes.Bytes
     /// Framing state: header bytes seen so far, then what is left of the frame.
     priv head: [u8; 4]
     priv head_len: u64
@@ -103,6 +107,8 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         chunk: Vec.new(),
         input: std.bytes.Bytes.new(),
         input_at: 0,
+        one_by_one: false,
+        held: std.bytes.Bytes.new(),
         head: [0u8; 4],
         head_len: 0,
         frame_tag: 0,
@@ -161,7 +167,49 @@ pub fn Conn.start_mux_in(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     let ahead: Vec<u8> = c.input.view_range(c.input_at, c.input.len()).to_vec()
     c.input.clear()
     c.input_at = 0
-    c.demux(ahead)?
+    if c.one_by_one { c.held.push_bytes(ahead) } else { c.demux(ahead)? }
+}
+
+/// Call before the names of a `--files-from` list can arrive.
+pub fn Conn.expect_names(mut c: Conn) { c.one_by_one = c.protocol <= 30 }
+
+/// A name of that list. Empty at the end.
+pub fn Conn.read_name(mut c: Conn) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    let out: Vec<u8> = []
+    if !c.one_by_one || !c.mux_in {
+        loop {
+            let b: u8 = c.read_u8()?
+            if b == 0 { return out }
+            if out.len() >= NAME_LIMIT { fail Fault.stream("a file name of impossible length") }
+            out.push(b)
+        }
+    }
+    // Read as plain input for a moment.
+    let frame: std.bytes.Bytes = std.mem.replace(mut c.input, std.mem.replace(mut c.held, std.bytes.Bytes.new()))
+    let frame_at: u64 = c.input_at
+    c.input_at = 0
+    c.mux_in = false
+    loop {
+        let b: u8 = c.read_u8()?
+        if b == 0 { break }
+        if out.len() >= NAME_LIMIT { fail Fault.stream("a file name of impossible length") }
+        out.push(b)
+    }
+    let rest: Vec<u8> = c.input.view_range(c.input_at, c.input.len()).to_vec()
+    c.mux_in = true
+    c.input = move frame
+    c.input_at = frame_at
+    if out.is_empty() { c.one_by_one = false; c.demux(rest)? } else { c.held.push_bytes(rest) }
+    out
+}
+
+priv const NAME_LIMIT: u64 = 65536
+
+pub fn Conn.write_name(mut c: Conn, name: [u8]) needs { std.os.Libc } fails { Fault } {
+    if c.protocol > 30 { c.write(name)?; return c.write_u8(0)? }
+    c.close_frame()
+    c.output.push_bytes(name)
+    c.output.push_byte(0)
 }
 
 /// Talks through a socket from now on.
@@ -354,6 +402,11 @@ priv fn Conn.wait(c: Conn, read: bool, write: bool) needs { std.os.Libc } fails 
 
 /// One non-blocking read. `false` when nothing was there.
 priv fn Conn.pull_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
+    if c.one_by_one && !c.held.is_empty() {
+        let waiting: std.bytes.Bytes = std.mem.replace(mut c.held, std.bytes.Bytes.new())
+        c.demux(waiting)?
+        return true
+    }
     if c.eof { return false }
     c.reads += 1
     if c.reads >= 32 { c.reads = 0; c.check_signal()? }
@@ -412,6 +465,7 @@ priv fn Conn.demux(mut c: Conn, raw: [u8]) needs { std.os.Libc } fails { Fault }
                 let body: std.bytes.Bytes = std.mem.replace(mut c.message, std.bytes.Bytes.new())
                 c.receive_message(c.frame_tag, body)?
             }
+            if c.one_by_one { c.held.push_bytes(raw[at..raw.len()]); return }
         }
     }
 }

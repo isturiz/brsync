@@ -113,6 +113,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     let client_receives: bool = o.sender == o.server
     let client_too: bool = c.protocol >= 30 || (o.remove_source && client_receives)
     if o.server || client_too { c.start_mux_out() }
+    if o.awaits_names() { c.expect_names() }
     if !o.server || client_too { c.start_mux_in()? }
     Seeding { kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
 }
@@ -208,28 +209,25 @@ pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix
     o.from_names = .Some(split_names(read_patterns(o.trust(), o.files_from)?, o.from0, !(pulling && o.from0)))
 }
 
-/// A client that receives has the file but not the files: the names go to the server.
+/// Whoever has the list of names isn't always who has the files.
 pub fn send_from_names(mut c: Conn, names: Vec<Vec<u8>>) needs { std.os.Libc } fails { Fault } {
-    // This one version sends them outside the multiplexed stream.
-    if c.protocol == 30 { fail Fault.new(EXIT_PROTOCOL, "--files-from doesn't work with protocol 30") }
-    for n in names { c.write(n)?; c.write_u8(0)? }
-    c.write_u8(0)?
+    for n in names { if !n.is_empty() { c.write_name(n)? } }
+    c.write_name(b"")?
 }
 
 pub fn receive_from_names(mut c: Conn) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Fault } {
-    if c.protocol == 30 { fail Fault.new(EXIT_PROTOCOL, "--files-from doesn't work with protocol 30") }
     let out: Vec<Vec<u8>> = []
     loop {
-        let name: Vec<u8> = []
-        loop {
-            let b: u8 = c.read_u8()?
-            if b == 0 { break }
-            if name.len() >= 65536 { fail Fault.stream("a file name of impossible length") }
-            name.push(b)
-        }
+        let name: Vec<u8> = c.read_name()?
         if name.is_empty() { return out }
         out.push(move name)
     }
+}
+
+/// Whether the names come from the other side. A client's list has no name on the server, and one
+/// on the other side has its name there.
+pub fn Options.awaits_names(o: Options) -> bool {
+    if !o.names_there.is_empty() { o.sender } else { o.server && o.sender && std.bytes.eq(o.files_from, b"-") }
 }
 
 /// One line of the exchange after the file list: a file's number and what is to happen to it.

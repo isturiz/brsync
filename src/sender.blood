@@ -5,7 +5,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
-        else if c.is_server { receive_from_names(mut c)? }
+        else if o.awaits_names() { receive_from_names(mut c)? }
         else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
     let w: Walked = walk_sources(mut c, mut o, paths, names, seeding.kind)?

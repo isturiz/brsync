@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -249,7 +249,7 @@ def copy_dest_replaces(s, d): outdated(s, d)
 
 NAMES = "a.txt\n# comment\n; another\n\nsub/deep/c\n/sub.x\nsub-dash/\n../../climb\nabsent\n"
 
-@scenario("-a --files-from=NAMES", files_from=NAMES)
+@scenario("-a --files-from=NAMES", files_from=NAMES, protocols=True)
 def files_from(s, d): basic(s)
 
 @scenario("-ar --files-from=NAMES", files_from="sub\nvoid\n")
@@ -676,6 +676,36 @@ def copy_as(s, d): basic(s); os.chmod(d, 0o777); write(f"{s}/secret", "s", mode=
 @scenario("-a --copy-as=nobody:daemon", linux=True, root=True, push_only=True)
 def copy_as_group(s, d): basic(s); os.chmod(d, 0o777); write(f"{s}/daemons", "s", mode=0o640); os.chown(f"{s}/daemons", 0, 1)
 
+def awkward(s, d): basic(s); write(f"{s}/two  words/it's", "1"); write(f"{s}/two  words/$HOME;x", "2"); write(f"{s}/st*r", "3"); write(f"{s}/star", "4"); write(f"{s}/-dash", "5")
+
+@scenario("-a -s", protocols=(27, 29, 30, 31))
+def secluded_args(s, d): awkward(s, d)
+
+@scenario(["-a", "--protect-args", "--delete", "--exclude=*'s", "--backup-dir={W}/a b$c"])
+def secluded_options(s, d): awkward(s, d); write(f"{d}/star", "old", T0 - 9); write(f"{d}/x y")
+
+@scenario("-a -s")
+def secluded_wildcards(s, d): awkward(s, d)
+secluded_wildcards.sources = lambda s: [f"{s}/two*/*;x", f"{s}/s[tc]*r*", f"{s}/su?/deep", f"{s}/-d*"]
+secluded_wildcards.local = "expanded"
+
+@scenario("-a --old-args")
+def old_args(s, d): basic(s); write(f"{s}/two words", "2")
+old_args.sources = lambda s: [f"{s}/s*/b", f"{s}/a.txt"]
+old_args.local = "expanded"
+
+@scenario("-a --files-from=:{W}/names --exclude=zz", protocols=True, remote=True, itemize=False)
+def files_from_there(s, d): basic(s); write(f"{s}/../names", "a.txt\n# comment\nsub/deep/\nabsent\n")
+
+@scenario("-a --no-R --from0 --files-from=h:{W}/names", remote=True, itemize=False)
+def files_from_there_flat(s, d): basic(s); write(f"{s}/../names", "a.txt\0#x\0sub/deep/c\0")
+
+@scenario("-a -s --files-from=:{W}/names", remote=True, itemize=False)
+def files_from_there_secluded(s, d): files_from_there(s, d)
+
+@scenario("-a --drop-D -M--drop-D", linux=True)
+def drop_nodes(s, d): basic(s); os.mkfifo(f"{s}/pipe"); os.mkfifo(f"{d}/pipe"); os.mkfifo(f"{s}/new"); os.geteuid() == 0 and os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3))
+
 @scenario("-a --trust-sender")
 def trust_sender(s, d): basic(s)
 
@@ -1080,6 +1110,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     elif direction == "push": target = "h:" + target
     elif direction == "pull": sources = ["h:" + x for x in sources]
     else: remote = [f"--rsync-path={server}"] if server != client else []
+    if direction == "push" and getattr(fn, "local", None): sources = [p for x in sources for p in sorted(glob.glob(x))]
     if "files_from" in sc:
         with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
     argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize and not sc.get("told") else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
@@ -1305,6 +1336,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARI
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 
@@ -1329,7 +1361,7 @@ def main():
                 # Before protocol 29 the two ends list different things, and openrsync always does.
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29
                 want = run(sc, ref, ref, direction, protocol, ctx, itemize)
-                pairs = [("ours->stock", ours, ref), ("stock->ours", ref, ours)] + ([("ours->ours", ours, ours)] if direction == "push" else [])
+                pairs = [("ours->stock", ours, ref), ("stock->ours", ref, ours)] + ([("ours->ours", ours, ours)] if direction == "push" or sc.get("remote") else [])
                 for label, client, server in pairs:
                     got = run(sc, client, server, direction, protocol, ctx, itemize)
                     bad = differences(want, got, itemize)

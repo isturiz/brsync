@@ -89,7 +89,10 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
 {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
     exchange_rules(mut c, mut o, false)?
-    if !c.is_server && !o.files_from.is_empty() { send_from_names(mut c, o.from_names ?? Vec.new())? }
+    if !o.files_from.is_empty() && o.names_there.is_empty() {
+        read_from_names(mut o, true)?
+        send_from_names(mut c, o.from_names ?? Vec.new())?
+    }
     let f = Fields.of(o, seeding.kind)
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
@@ -543,7 +546,8 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
 
     // A symlink, device, pipe or socket: everything about it came with the list.
     let e: Entry = r.list[i]
-    if !(is_link(mode) && o.links) && !(is_device(mode) && o.devices && r.root) && !(is_special(mode) && o.specials) {
+    let nodes: bool = !o.drop_nodes
+    if !(is_link(mode) && o.links) && !(is_device(mode) && o.devices && r.root && nodes) && !(is_special(mode) && o.specials && nodes) {
         if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
         return
     }

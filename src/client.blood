@@ -196,8 +196,10 @@ pub fn run_client(mut o: Options) -> u8
             },
         }
     }
+    settle_quoting(mut o)?
+    find_names_there(mut o, if sending { dest } else { places[0] })?
     // The user it copies as may not be able to read this.
-    if !o.copy_as.is_empty() && !o.files_from.is_empty() { read_from_names(mut o, !sending)? }
+    if o.names_there.is_empty() && !o.copy_as.is_empty() && !o.files_from.is_empty() { read_from_names(mut o, !sending)? }
     let far: Place = if sending { dest.clone() } else { places[0].clone() }
     if far is .Daemon { host, port, .. } {
         let far_paths: Vec<Vec<u8>> = if sending { if dest is .Daemon { path, .. } { [path.clone()] } else { Vec.new() } } else { paths.clone() }
@@ -207,8 +209,11 @@ pub fn run_client(mut o: Options) -> u8
 
     let argv: Vec<Vec<u8>> = []
     let far_paths: Vec<Vec<u8>> = []
+    if !(far is .Shell) { o.secluded = .Some(false) }
     // With --old-args the remote shell gets paths as they are, and splits and expands them.
-    let quoted: bool = far is .Shell && !o.old_args
+    let old_args: u32 = o.old_args ?? 0
+    let quotes_paths: bool = far is .Shell && old_args == 0
+    let quotes_options: bool = far is .Shell && old_args < 2
     if far is .Shell { host, path } {
         let command: Vec<u8> = if !o.shell.is_empty() { o.shell.clone() } else if std.os.env_bytes("RSYNC_RSH") is .Some(e) { e.into_vec() } else { b"ssh".to_vec() }
         argv = split_command(command)
@@ -236,11 +241,12 @@ pub fn run_client(mut o: Options) -> u8
     let args: Vec<Vec<u8>> = o.server_args(sending)
     // --debug is for this side alone, and here this side is both.
     if !(far is .Shell) && !o.debug_words.is_empty() { args.push(std.bytes.of_str("--debug=${std.text.join(o.debug_words, ",")}")) }
-    for a in args { argv.push(if quoted { quote_for_shell(a, false) } else { a.clone() }) }
-    argv.push(b".".to_vec())
-    for p in far_paths {
-        let path: Vec<u8> = if p.is_empty() { b".".to_vec() } else { p.clone() }
-        argv.push(if quoted { quote_for_shell(path, true) } else { path })
+    let hidden: Vec<Vec<u8>> = if o.secluded ?? false { split_secluded(mut args) } else { Vec.new() }
+    for a in args { argv.push(if quotes_options { quote_for_shell(a, false) } else { a.clone() }) }
+    let there: Vec<Vec<u8>> = [b".".to_vec()]
+    for p in far_paths { there.push(if p.is_empty() { b".".to_vec() } else { p.clone() }) }
+    if !hidden.is_empty() { hidden.append_move(move there) } else {
+        for p in there { argv.push(if quotes_paths { quote_for_shell(p, true) } else { p.clone() }) }
     }
 
     // The remote shell runs as whoever started this. Here, the other side copies too.
@@ -257,6 +263,7 @@ pub fn run_client(mut o: Options) -> u8
     if !sending { ask_for(mut o, paths)? }
     o.paths = move paths
     let totals = Totals {}
+    if !hidden.is_empty() { c.write_secluded(hidden)? }
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
     // After a failure the pipes may still be open, and the peer waiting for more.
     c.abandon()
@@ -281,8 +288,69 @@ priv fn deadline_of(o: Options) -> u64 needs { std.sys.Clock } fails { Fault } {
     std.perf.now_ns() + (left * 1_000_000_000 - now.ns % 1_000_000_000).to_u64()
 }
 
+/// `--files-from=host:file` names a file on the other side, and so does `:file`.
+priv fn find_names_there(mut o: Options, far: Place) fails { Fault } {
+    let named: Place = if std.bytes.eq(o.files_from, b"-") { .Local { path: Vec.new() } } else { Place.parse(o.files_from, o.port)? }
+    let theirs: str = if far is .Shell { host, .. } { host.clone() } else if far is .Daemon { host, .. } { host.clone() } else { "" }
+    let (host, path) = match named {
+        .Local { .. } => return,
+        .Shell { host, path } | .Daemon { host, path, .. } => (host.clone(), path.clone()),
+    }
+    if theirs == "" { fail Fault.new(EXIT_SYNTAX, "--files-from can't be remote when the copy is local") }
+    if host != "" && host != theirs { fail Fault.new(EXIT_SYNTAX, "--files-from names another host than the copy") }
+    if path.is_empty() { fail Fault.new(EXIT_SYNTAX, "--files-from has no file name") }
+    o.names_there = move path
+}
+
+/// What the options leave open about quoting, the environment decides.
+priv fn settle_quoting(mut o: Options) needs { std.sys.Env } fails { Fault } {
+    if (o.old_args ?? 0) > 0 && (o.secluded ?? false) { fail Fault.new(EXIT_SYNTAX, "--secluded-args doesn't work with --old-args") }
+    if o.old_args.is_none() && o.secluded.is_none() { o.old_args = .Some(std.num.min(env_number("RSYNC_OLD_ARGS"), 2).to_u32()) }
+    if o.secluded.is_none() && (o.old_args ?? 0) == 0 { o.secluded = .Some(env_number("RSYNC_PROTECT_ARGS") != 0) }
+    // There's no telling what the remote shell makes of a path, so neither what to expect.
+    if (o.old_args ?? 0) > 0 { o.trust_sender = true }
+}
+
+priv fn env_number(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.os.env(name) ?? "") ?? 0 }
+
+/// Leaves the arguments that say what this is about, and answers the ones to send over the
+/// connection, after a stand-in for the program's name.
+pub fn split_secluded(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [b"rsync".to_vec()]
+    let end: u64 = args.find_index({ a => a.len() > 1 && a[0] == '-' && a[1] != '-' }) ?? return Vec.new()
+    for i in end + 1..args.len() { out.push(args[i].clone()) }
+    args.truncate(end + 1)
+    out
+}
+
+pub fn Conn.write_secluded(mut c: Conn, args: Vec<Vec<u8>>) needs { std.os.Libc } fails { Fault } {
+    for a in args { c.write(a)?; c.write("\0")? }
+    c.write("\0")?
+}
+
+/// The rest of a server's arguments, when its client keeps them off the command line.
+pub fn Conn.read_secluded(mut c: Conn) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let arg: Vec<u8> = []
+        loop {
+            let b: u8 = c.read_u8()?
+            if b == 0 { break }
+            if arg.len() >= 1_048_576 { fail Fault.stream("an argument of impossible length") }
+            arg.push(b)
+        }
+        if arg.is_empty() { break }
+        if out.len() >= 1_000_000 { fail Fault.stream("too many arguments") }
+        out.push(move arg)
+    }
+    // The first one is the program's name.
+    if out.is_empty() { out } else { out.slice(1, out.len()) }
+}
+
 /// Notes what a pull is to bring, so that anything else can be refused.
 pub fn ask_for(mut o: Options, paths: Vec<Vec<u8>>) needs { std.os.Libc, Posix } fails { Fault } {
+    // Only the other side knows what the list says.
+    if !o.names_there.is_empty() { return }
     if o.files_from.is_empty() {
         o.wanted = [Source.parse(p, o.relative) for p in paths]
         return
@@ -379,12 +447,18 @@ priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.
 priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
 
 /// Runs the side a client started. Answers the exit status.
-pub fn run_server(mut o: Options, in_fd: i32, out_fd: i32) -> u8
+pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -> u8
     needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Signals }
     fails { Fault }
 {
-    copy_as(o)?
     let c: Conn = Conn.new(in_fd, out_fd)
+    if o.secluded ?? false {
+        let all: Vec<Vec<u8>> = args.clone()
+        all.append_move(c.read_secluded()?)
+        o = Options.parse(all)?
+        o.expand_paths(false)
+    }
+    copy_as(o)?
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
     c.is_server = true
@@ -392,6 +466,13 @@ pub fn run_server(mut o: Options, in_fd: i32, out_fd: i32) -> u8
     set_nonblocking(out_fd)
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
     serve(mut c, mut o, false, "")
+}
+
+/// Replaces the wildcards in paths that no shell has seen. The first path is always ".".
+pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..o.paths.len() { if i == 0 { out.push(o.paths[0].clone()) } else { out.append_move(expand_path(o.paths[i], confined)) } }
+    o.paths = move out
 }
 
 /// The server's part once its options are known. Reports its own failures to the client.

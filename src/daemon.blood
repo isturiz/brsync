@@ -166,8 +166,10 @@ pub fn run_with_daemon(
         }
     }
     let args: Vec<Vec<u8>> = o.server_args(sending)
-    args.push(b".".to_vec())
-    for p in far_paths { args.push(p.clone()) }
+    let hidden: Vec<Vec<u8>> = if o.secluded ?? false { split_secluded(mut args) } else { Vec.new() }
+    let there: Vec<Vec<u8>> = [b".".to_vec()]
+    for p in far_paths { there.push(p.clone()) }
+    if hidden.is_empty() { args.append_move(move there) } else { hidden.append_move(move there) }
     if o.debug.cmd > 0 { c.log.say("sending daemon args: ${command_text(args)}\n") }
     let stop: [u8] = if c.protocol >= 30 { "\0" } else { "\n" }
     for a in args {
@@ -175,6 +177,7 @@ pub fn run_with_daemon(
         c.write(stop)?
     }
     c.write(stop)?
+    if !hidden.is_empty() { c.write_secluded(hidden)? }
     c.flush()?
     copy_as(o)?
     if !sending { ask_for(mut o, [path_in_module(p, as_text(module), o.relative) for p in far_paths])? }
@@ -395,6 +398,12 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     let o: Options = try { Options.parse_from(args, true)? } catch {
         Fault { message, .. } => { refusal = message; Options.new() },
     }
+    if o.secluded ?? false {
+        // Older clients repeat the paths, which are among the rest too.
+        let all: Vec<Vec<u8>> = [a.clone() for a in args if a[0] == '-']
+        all.append_move(c.read_secluded()?)
+        o = try { Options.parse_from(all, true)? } catch { Fault { message, .. } => { refusal = message; Options.new() } }
+    }
     o.server = true
     o.munge_links = munge
     if munge { try { check_munging()? } catch { Fault { message, .. } => { refusal = message } } }
@@ -405,9 +414,8 @@ priv fn serve_connection(config: DaemonConfig) -> u8
         else if o.daemon { refusal = "a daemon doesn't start another" }
     }
     // The first path is ".", as for any server. The others start with the module's name.
-    let paths: Vec<Vec<u8>> = [b".".to_vec()]
-    for i in 1..o.paths.len() { paths.append_move(expand_path(path_in_module(o.paths[i], module.name, o.relative), true)) }
-    o.paths = move paths
+    for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
+    o.expand_paths(true)
     // The module's own rules come before the client's.
     let rules: Vec<Rule> = [r.clone() for r in module.rules.rules]
     rules.append_move(std.mem.take(mut o.filter.rules))
