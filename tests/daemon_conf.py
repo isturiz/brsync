@@ -7,10 +7,19 @@ log says, or what a program of the administrator was told.
 
     tests/daemon_conf.py build/brsync [--rsync PATH] [-k TEXT]
 """
-import argparse, concurrent.futures, glob, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, glob, itertools, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 CASES = []
+# Each daemon has a port that no other gets, below those that systems hand out. One that anybody could take would let
+# another case's daemon answer for one that doesn't start.
+PORTS = itertools.count(random.randint(20000, 28000))
+
+
+def free_port():
+    for port in PORTS:
+        try: socket.create_server(("127.0.0.1", port)).close(); return port
+        except OSError: pass
 
 
 def case(name, conf, *steps, root=None, **more):
@@ -190,7 +199,7 @@ class Trial:
         fill(t.w)
         if c.get("before"): c["before"](t.w)
         before, module = c["conf"]
-        with socket.create_server(("127.0.0.1", 0)) as s: t.port = s.getsockname()[1]
+        t.port = free_port()
         # As root, a daemon becomes nobody, who could write nothing here.
         who = "" if os.geteuid() or c.get("whoever") or "uid =" in module else "uid = 0\ngid = 0\n"
         plain = "" if "use chroot" in module or os.geteuid() == 0 else "use chroot = no\n"
