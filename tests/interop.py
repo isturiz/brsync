@@ -257,7 +257,7 @@ def copy_dangling_link(s, d): write(f"{s}/f"); os.symlink("nope", f"{s}/bad")
 def safe_links(s, d):
     write(f"{s}/d/f"); os.symlink("f", f"{s}/d/in"); os.symlink("../../out", f"{s}/d/out"); os.symlink("/etc/passwd", f"{s}/abs")
 
-@scenario("-a --remove-source-files", itemize=False)
+@scenario("-a --remove-source-files", itemize=False, protocols=True)
 def remove_source(s, d): basic(s)
 remove_source.compare_source = True
 
@@ -370,6 +370,15 @@ def differences(want, got, itemize):
     return out
 
 
+# What openrsync does its own way, or fails at with stock rsync too.
+OPENRSYNC_DIFFERS = {
+    "delete_excluded": "breaks the protocol, against stock rsync as well", "protect_and_hide": "ignores the side of a rule",
+    "patterns": "**/ doesn't match at the root", "existing": "creates directories", "backup_suffix": "backs up with mode 0",
+    "backup_dir": "deletes the backups", "backup": "changes directory times", "relative": "has no /./",
+    "one_level": "changes directory times", "remove_source": "leaves directories' links",
+}
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default="rsync"); ap.add_argument("-k", default="")
     ap.add_argument("--protocols", default="27,28,29,30,31"); ap.add_argument("-v", action="store_true")
@@ -382,6 +391,7 @@ def main():
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
+        if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         for protocol in [int(p) for p in ctx.protocols.split(",")] if sc["protocols"] and stock else [None]:
             for direction in ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.

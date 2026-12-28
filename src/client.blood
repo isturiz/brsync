@@ -210,6 +210,8 @@ pub fn run_client(mut o: Options) -> u8
     o.paths = move paths
     let totals = Totals {}
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
+    // After a failure the pipes may still be open, and the peer waiting for more.
+    c.abandon()
     let status: u8 = peer.wait()
     match result {
         .Ok(code) => if code == 0 { status } else { code },
@@ -233,8 +235,8 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     c.itemize = o.itemize
     c.bwlimit = o.bwlimit
     let start: u64 = std.sys.Clock.now()
+    o.sender = sending
     let seeding: Seeding = handshake(mut c, o, greeted)?
-    if o.remove_source && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--remove-source-files needs protocol 30 or later") }
     if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
     c.hang_up()?
     summarize(c, o, sending, totals, std.sys.Clock.now() - start)

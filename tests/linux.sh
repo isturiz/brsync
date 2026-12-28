@@ -8,4 +8,7 @@ exec docker run --rm -v "$PWD:/src:ro" -v brsync-cache:/root/.cache brsync-dev s
     set -e
     cp -r /src/src /src/tests /src/package.blood /work/
     blood build brsync.main -o build/brsync >&2
-    exec python3 tests/interop.py build/brsync "$@"' sh "$@"
+    python3 tests/interop.py build/brsync "$@"
+    # Again without the powers of root, which hide mistakes with permissions.
+    useradd -m tester
+    exec su tester -c "python3 tests/interop.py build/brsync $*"' sh "$@"

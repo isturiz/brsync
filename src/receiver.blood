@@ -287,7 +287,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
 
 /// Tells the sender that entry `i` is safely here, for `--remove-source-files`.
 priv fn confirm(mut c: Conn, o: Options, i: u64) needs { std.os.Libc } fails { Fault } {
-    if !o.remove_source || o.dry_run || c.protocol < 30 { return }
+    if !o.remove_source || o.dry_run { return }
     let body = std.bytes.Bytes.new()
     put_i32(mut body, i.to_i32())
     c.write_message(MSG_SUCCESS, body)?
@@ -306,6 +306,13 @@ priv fn Receiver.settle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     }
 }
 
+priv fn change_owner(dir: std.os.BorrowedDirFd, leaf: [u8], e: Entry, flags: u32) needs { Posix } fails { std.os.Errno } {
+    if flags & (ITEM_OWNER | ITEM_GROUP) == 0 { return }
+    set_owner(dir, leaf,
+        if flags & ITEM_OWNER != 0 { e.uid } else { std.u32.MAX },
+        if flags & ITEM_GROUP != 0 { e.gid } else { std.u32.MAX })?
+}
+
 /// Applies what `flags` says differs. The owner goes first, because changing it can clear bits
 /// of the mode, and the time last.
 priv fn Receiver.set_attributes(r: Receiver, o: Options, dir: std.os.BorrowedDirFd, leaf: [u8], i: u64, flags: u32)
@@ -314,9 +321,7 @@ priv fn Receiver.set_attributes(r: Receiver, o: Options, dir: std.os.BorrowedDir
     let e: Entry = r.list[i]
     let perms: bool = flags & ITEM_PERMS != 0
     if flags & (ITEM_OWNER | ITEM_GROUP) != 0 {
-        set_owner(dir, leaf,
-            if flags & ITEM_OWNER != 0 { e.uid } else { std.u32.MAX },
-            if flags & ITEM_GROUP != 0 { e.gid } else { std.u32.MAX })?
+        change_owner(dir, leaf, e, flags)?
         if o.perms && !is_link(e.mode) { perms = true }
     }
     if perms { set_mode(dir, leaf, e.mode)? }
@@ -355,7 +360,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             try {
                 let dir = tree.parent(path)?
                 let leaf: Vec<u8> = if e.is_root() { b".".to_vec() } else { leaf_of(path).to_vec() }
-                if flags & (ITEM_OWNER | ITEM_GROUP) != 0 { r.set_attributes(o, dir, leaf, i, flags & (ITEM_OWNER | ITEM_GROUP))? }
+                change_owner(dir, leaf, e, flags)?
                 if open_mode != m.mode & 0o7777 { set_mode(dir, leaf, open_mode)? }
             } catch {
                 std.os.Errno { code } => c.complain("can't set permissions on \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
@@ -369,9 +374,9 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             make_dirs(mut tree, parent_of(path), r.mask)?
             let dir = tree.parent(path)?
             dir.mkdir_at_bytes(leaf_of(path), wanted | 0o700)?
-            // mkdir obeys the umask; this doesn't.
+            change_owner(dir, leaf_of(path), e, let_owner(r, o, e))?
+            // mkdir obeys the umask; this doesn't. The final mode has to wait until it's full.
             set_mode(dir, leaf_of(path), wanted | 0o700)?
-            if let_owner(r, o, e) != 0 { r.set_attributes(o, dir, leaf_of(path), i, let_owner(r, o, e))? }
         } catch {
             std.os.Errno { code } => {
                 c.complain("can't create directory \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?

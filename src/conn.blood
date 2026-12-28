@@ -393,8 +393,13 @@ pub fn Conn.hang_up(mut c: Conn) needs { std.os.Libc } fails { Fault } {
         c.input_at = 0
         if !c.pull_some()? { c.wait(true, false)? }
     }
-    if c.out_fd != c.in_fd { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
-    std.os.close(std.os.from_raw(c.in_fd)) ?? ()
+    c.abandon()
+}
+
+/// Closes both directions, whatever is still in them.
+pub fn Conn.abandon(mut c: Conn) needs { std.os.Libc } {
+    if c.out_fd >= 0 && c.out_fd != c.in_fd { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
+    if c.in_fd >= 0 { std.os.close(std.os.from_raw(c.in_fd)) ?? () }
     c.out_fd = -1
     c.in_fd = -1
 }

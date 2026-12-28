@@ -59,8 +59,12 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     } else {
         seed = c.read_i32()?
     }
-    if o.server || c.protocol >= 30 { c.start_mux_out() }
-    if !o.server || c.protocol >= 30 { c.start_mux_in()? }
+    // Servers always multiplex. Clients do from protocol 30 on, and before that only to confirm
+    // files that the sender is to remove.
+    let client_receives: bool = o.sender == o.server
+    let client_too: bool = c.protocol >= 30 || (o.remove_source && client_receives)
+    if o.server || client_too { c.start_mux_out() }
+    if !o.server || client_too { c.start_mux_in()? }
     Seeding { kind: digest_kind(c.protocol), seed, seed_first }
 }
 
