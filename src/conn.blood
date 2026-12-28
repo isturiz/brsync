@@ -352,7 +352,7 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
 priv fn deletion_line(name: [u8], dir: bool, itemize: bool) -> std.bytes.Bytes {
     let line = std.bytes.Bytes.new()
     line.push_str(if itemize { "*deleting   " } else { "deleting " })
-    line.push_bytes(name)
+    line.push_str(shown(name))
     line.push_str(if dir { "/\n" } else { "\n" })
     line
 }

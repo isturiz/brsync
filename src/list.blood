@@ -243,7 +243,7 @@ priv fn send_entry(
     if f.gid && flags & X_SAME_GID == 0 { c.write_number(e.gid.to_i32())? }
     if rdev {
         if c.protocol < 28 {
-            c.write_i32(((e.major << 8) | (e.minor & 0xff)).to_i32())?
+            c.write_i32(((e.minor & 0xff) | ((e.major & 0xfff) << 8) | ((e.minor & 0xf_ff00) << 12)).to_i32())?
         } else {
             if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())?; last.major = e.major }
             if !modern && flags & X_MINOR_8_OLD != 0 { c.write_u8(e.minor.to_u8())? }
@@ -388,8 +388,8 @@ priv fn receive_entry(
         if c.protocol < 28 {
             if flags & X_SAME_RDEV_OLD == 0 {
                 let rdev: u32 = c.read_i32()?.to_u32()
-                e.major = (rdev >> 8) & 0xffff
-                e.minor = rdev & 0xff
+                e.major = (rdev >> 8) & 0xfff
+                e.minor = (rdev & 0xff) | ((rdev >> 12) & 0xf_ff00)
             }
         } else {
             if flags & X_SAME_MAJOR == 0 { last.major = c.read_number()?.to_u32() }

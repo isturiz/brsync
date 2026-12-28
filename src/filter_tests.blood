@@ -26,6 +26,7 @@ test "a bare name matches at any depth, an anchored one only at the root" {
     assert hits("foo", "a/b/foo", false) && hits("foo", "foo", false)
     assert !hits("/foo", "a/foo", false) && hits("/foo", "foo", false)
     assert hits("b/foo", "a/b/foo", false) && !hits("b/foo", "ab/foo", false)
+    assert hits("**/x/**", "x/y", false) && hits("**/x/**", "a/x/y", false) && !hits("**/x/**", "ax/y", false)
     assert !hits("foo/", "foo", false) && hits("foo/", "a/foo", true)
     assert hits("foo/***", "foo", true) && hits("foo/***", "a/foo/x/y", false) && !hits("foo/***", "foo", false)
 }

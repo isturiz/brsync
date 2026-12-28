@@ -39,3 +39,10 @@ test "names that are not UTF-8 are listed" {
         assert names.len() == 1 && names[0].name == [0xffu8, 0x41u8]
     }
 }
+
+test "names can't write to the terminal" {
+    assert shown(b"plain name") == "plain name"
+    assert shown("日本") == "日本"
+    assert shown([97u8, 10u8, 27u8, 0xffu8]) == "a\\#012\\#033\\#377"
+    assert shown(b"x\\#012") == "x\\#134#012"
+}

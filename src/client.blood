@@ -16,7 +16,7 @@ pub fn Place.parse(arg: [u8], port: u16) -> Place fails { Fault } {
     if arg.len() > scheme.len() && std.bytes.eq(arg[0..scheme.len()], scheme) {
         let rest: [u8] = arg[scheme.len()..arg.len()]
         let slash: u64 = std.bytes.find_byte(rest, 0, rest.len(), '/')
-        let host: str = shown(rest[0..slash])
+        let host: str = as_text(rest[0..slash])
         let path: Vec<u8> = if slash < rest.len() { rest[slash + 1..rest.len()].to_vec() } else { Vec.new() }
         // The port follows the last colon, unless that one is inside an IPv6 address.
         let colon: u64 = host.len()
@@ -32,7 +32,7 @@ pub fn Place.parse(arg: [u8], port: u16) -> Place fails { Fault } {
     if arg.len() > 0 && arg[0] == '[' { at = std.bytes.find_byte(arg, 0, arg.len(), ']') }
     while at < arg.len() && arg[at] != ':' && arg[at] != '/' { at += 1 }
     if at >= arg.len() || arg[at] == '/' { return .Local { path: arg.to_vec() } }
-    let host: str = shown(arg[0..at])
+    let host: str = as_text(arg[0..at])
     if at + 1 < arg.len() && arg[at + 1] == ':' { return .Daemon { host, port, path: arg[at + 2..arg.len()].to_vec() } }
     .Shell { host, path: arg[at + 1..arg.len()].to_vec() }
 }

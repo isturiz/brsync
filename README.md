@@ -4,22 +4,17 @@ rsync, written in [Blood](https://github.com/anomalyco/blood). It speaks the
 rsync wire protocol, so the other end can be a stock `rsync`.
 
 > [!WARNING]
-> **Work in progress: it can't transfer files yet.** Blood itself is early
-> pre-alpha, and its ownership checker still accepts some unsafe programs.
-> Don't point this at data you can't lose.
+> **Early days.** Blood itself is pre-alpha, and its ownership checker still
+> accepts some unsafe programs. Don't point this at data you can't lose.
 
 ## Status
 
-- [x] MD4 and MD5, streaming
-- [x] Wire encoding, multiplexed connection
-- [ ] File list, filters
-- [ ] Push and pull over a remote shell
-- [ ] Delta transfer, compression (`-z`)
-- [ ] `--delete`
-- [ ] Interoperability tests against rsync 3.x and openrsync
+- [x] Push, pull and local copies, over any remote shell
+- [x] Delta transfer, compression (`-z`), checksums (`-c`)
+- [x] `--delete`, filters, backups, hard links, devices, owners by name
+- [x] Protocols 27 to 31, with rsync 3.5 and openrsync at the other end
 - [ ] `rsync://` daemons
-
-The target is protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync accept.
+- [ ] ACLs, extended attributes, incremental recursion
 
 ## Build
 
@@ -27,8 +22,12 @@ Needs Blood 0.0.25 and Clang 16 or newer, on macOS (Apple silicon) or Linux.
 
 ```sh
 blood test
-blood build brsync.main -o brsync
+blood build brsync.main -o build/brsync
 ```
+
+`tests/interop.py build/brsync` runs every scenario with stock rsync at both
+ends, then puts brsync at one end or both, and compares files, exit status
+and `-i` output. `tests/linux.sh` does it all in a container.
 
 ## Origins
 

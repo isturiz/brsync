@@ -186,11 +186,8 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
 priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], m: Meta, index: u64) needs { std.os.Libc, Posix } fails { Fault } {
     let e = Entry.new(path.to_vec(), m)
     e.root = index
-    if is_link(m.mode) {
-        if !o.links {
-            if o.verbose > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
-            return
-        }
+    // What the options leave out is listed all the same: the receiver skips it and says so.
+    if is_link(m.mode) && o.links {
         try { e.target = read_link(tree.parent(path)?, leaf_of(path))? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
@@ -198,15 +195,7 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
                 return
             },
         }
-        if o.safe_links && is_unsafe_link(path, e.target) {
-            if o.verbose > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
-            return
-        }
-    } else if !is_dir(m.mode) && !is_reg(m.mode) {
-        if (is_device(m.mode) && !o.devices) || (is_special(m.mode) && !o.specials) {
-            if o.verbose > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
-            return
-        }
+    } else if is_device(m.mode) || is_special(m.mode) {
         e.size = 0
     }
     if o.hard_links && !is_dir(m.mode) && m.nlink > 1 {

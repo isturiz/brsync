@@ -166,6 +166,8 @@ priv fn Rule.matches_name(r: Rule, path: [u8]) -> bool {
     if !r.has_slash && !r.has_deep { return wild_match(r.pattern, leaf_of(path)) }
     // Free to start at any component.
     if wild_match(r.pattern, path) { return true }
+    // "**/x" also matches an x at the root.
+    if starts_with(r.pattern, b"**/") && wild_match(r.pattern, join_bytes(b"/", path)) { return true }
     for at in 0..path.len() {
         if path[at] == '/' && wild_match(r.pattern, path[at + 1..path.len()]) { return true }
     }

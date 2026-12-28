@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Checks brsync against a stock rsync.
+
+Every scenario runs first with the stock rsync at both ends. Then brsync takes one end, or both,
+and has to leave the same files, exit with the same status and list the same changes.
+
+    tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
+"""
+import argparse, hashlib, os, random, shutil, stat, subprocess, sys, tempfile, time
+
+T0 = 1_600_000_000
+SCENARIOS = []
+
+
+def scenario(args, protocols=False, itemize=True, **kw):
+    def add(fn):
+        SCENARIOS.append(dict(name=fn.__name__, setup=fn, args=args.split() if isinstance(args, str) else args,
+                              protocols=protocols, itemize=itemize, **kw))
+        return fn
+    return add
+
+
+def write(path, data=b"", mtime=T0, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.chmod(path, mode)
+    os.utime(path, (mtime, mtime))
+
+
+def noise(n, seed=1):
+    return random.Random(seed).randbytes(n)
+
+
+def text(n, seed=1):
+    r = random.Random(seed)
+    words = [bytes(r.choices(b"abcdefghijklmnop", k=r.randint(2, 9))) for _ in range(500)]
+    out = bytearray()
+    while len(out) < n:
+        out += r.choice(words) + b" "
+    return bytes(out[:n])
+
+
+def settle(root):
+    """Gives symlinks and directories a fixed time, deepest first."""
+    for d, dirs, files in os.walk(root, topdown=False):
+        for n in dirs + files:
+            if os.path.islink(f"{d}/{n}"): os.utime(f"{d}/{n}", (T0 + 33, T0 + 33), follow_symlinks=False)
+        os.utime(d, (T0 + 77, T0 + 77))
+
+
+def basic(s):
+    write(f"{s}/a.txt", "hello\n")
+    write(f"{s}/empty")
+    write(f"{s}/script", "#!/bin/sh\n", mode=0o755)
+    write(f"{s}/sub/b", "bee\n", T0 + 5, 0o600)
+    write(f"{s}/sub/deep/c", "sea\n", T0 + 9)
+    write(f"{s}/sub.x/dot", "dot\n")
+    write(f"{s}/sub-dash/d", "dash\n")
+    os.makedirs(f"{s}/void")
+    os.symlink("a.txt", f"{s}/link")
+    os.symlink("nowhere/at/all", f"{s}/dangling")
+    write(f"{s}/big", text(300_000))
+
+
+# ---- scenarios: each fills src and dst
+
+@scenario("-a", protocols=True)
+def archive_into_nothing(s, d): basic(s)
+
+@scenario("-a", protocols=True)
+def archive_again(s, d):
+    basic(s); shutil.rmtree(d); shutil.copytree(s, d, symlinks=True); settle(d)
+
+@scenario("-a --no-whole-file", protocols=True)
+def delta(s, d):
+    old = text(700_000, 2)
+    write(f"{s}/f", old[:1000] + b"inserted" + old[1000:400_000] + old[410_000:] + b"tail", T0 + 1)
+    write(f"{d}/f", old)
+    write(f"{s}/same-size", noise(50_000, 3), T0 + 1); write(f"{d}/same-size", noise(50_000, 4))
+    write(f"{s}/shrunk", old[:5000], T0 + 1); write(f"{d}/shrunk", old[:90_000])
+    write(f"{s}/grown", old[:90_000], T0 + 1); write(f"{d}/grown", old[:5000])
+    write(f"{s}/emptied", b"", T0 + 1); write(f"{d}/emptied", b"full")
+    write(f"{s}/filled", b"full", T0 + 1); write(f"{d}/filled", b"")
+
+@scenario("-az --no-whole-file", protocols=True)
+def compressed_delta(s, d):
+    delta(s, d)
+    write(f"{s}/zeros", bytes(2_000_000)); write(f"{s}/noise", noise(400_000, 9))
+    base = text(3_000_000, 5)
+    write(f"{s}/runs", b"".join(base[i:i + 100_000] + noise(50, i) for i in range(0, 3_000_000, 100_000)), T0 + 3)
+    write(f"{d}/runs", base)
+
+@scenario("-az", protocols=True)
+def compressed_new(s, d):
+    basic(s); write(f"{s}/t", text(2_500_000, 6)); write(f"{s}/n", noise(300_000, 6))
+
+@scenario("-a --delete", protocols=True)
+def delete(s, d):
+    basic(s); basic(d)
+    write(f"{d}/extra"); write(f"{d}/sub/extra"); write(f"{d}/gone/x/y"); os.symlink("x", f"{d}/void/l")
+
+@scenario("-a --delete-before")
+def delete_before(s, d): delete(s, d)
+
+@scenario("-a --delete-after")
+def delete_after(s, d): delete(s, d)
+
+@scenario("-a --delete --exclude=*.keep --exclude=/top/", protocols=True)
+def delete_spares_excluded(s, d):
+    basic(s); basic(d)
+    write(f"{d}/x.keep"); write(f"{d}/old/y.keep"); write(f"{d}/old/z"); write(f"{d}/top/t"); write(f"{d}/sub/top/t")
+
+@scenario("-a --delete-excluded --exclude=*.keep")
+def delete_excluded(s, d):
+    delete_spares_excluded(s, d); write(f"{s}/new.keep")
+
+@scenario(["-a", "--delete", "--filter=P saved", "--filter=H hidden"])
+def protect_and_hide(s, d):
+    write(f"{s}/f"); write(f"{s}/hidden"); write(f"{d}/saved"); write(f"{d}/hidden"); write(f"{d}/other")
+
+@scenario("-a --delete --max-delete=2", itemize=False, only_status_and_count=True)
+def max_delete(s, d):
+    write(f"{s}/f")
+    for i in range(5): write(f"{d}/x{i}")
+
+@scenario(["-a", "--include=*/", "--include=*.c", "--exclude=*"], protocols=True)
+def only_some(s, d):
+    for n in ("a.c", "a.h", "d/b.c", "d/b.h", "d/e/c.c"): write(f"{s}/{n}", n)
+
+@scenario(["-a", "--exclude=/a", "--exclude=b/c", "--exclude=**/x/**", "--exclude=[0-9]*.t?t", "--exclude=q/***"])
+def patterns(s, d):
+    for n in ("a", "d/a", "b/c", "e/b/c", "e/x/y/z", "x/y", "1.txt", "n1.txt", "2.tet", "q/r/s", "w/q/t"): write(f"{s}/{n}", n)
+
+@scenario("-ac --no-whole-file", protocols=True)
+def checksum(s, d):
+    write(f"{s}/quiet", b"aaaa"); write(f"{d}/quiet", b"aaab")
+    write(f"{s}/touched", b"same", T0 + 50); write(f"{d}/touched", b"same")
+    write(f"{s}/new", noise(70_000)); os.symlink("x", f"{s}/l"); os.makedirs(f"{s}/dir")
+
+@scenario("-au")
+def update(s, d):
+    for n, ds, dd in (("older", 0, 10), ("newer", 10, 0), ("same", 0, 0)):
+        write(f"{s}/{n}", "source", T0 + ds); write(f"{d}/{n}", "target", T0 + dd)
+
+@scenario("-a --existing")
+def existing(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1); os.makedirs(f"{d}/sub")
+
+@scenario("-a --ignore-existing")
+def ignore_existing(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1); write(f"{d}/sub/b", "old", T0 - 1)
+
+@scenario("-a --size-only")
+def size_only(s, d): write(f"{s}/f", "aaa", T0 + 9); write(f"{d}/f", "bbb"); write(f"{s}/g", "aaaa"); write(f"{d}/g", "b")
+
+@scenario("-aI")
+def ignore_times(s, d): write(f"{s}/f", "aaa"); write(f"{d}/f", "bbb")
+
+@scenario("-rl", check_times=False)
+def without_times_or_modes(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1, 0o640); write(f"{d}/script", "old", T0 - 1, 0o600)
+
+@scenario("-rlt")
+def without_modes(s, d): without_times_or_modes(s, d)
+
+@scenario("-an", protocols=True)
+def dry_run(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1)
+
+@scenario("-an --delete")
+def dry_run_delete(s, d): delete(s, d)
+
+# Which name of a group comes first depends, in stock rsync too, on how it walked the tree, so the
+# lists can't be compared. The links can.
+@scenario("-aH", protocols=True, itemize=False)
+def hard_links(s, d):
+    write(f"{s}/one", "1"); os.link(f"{s}/one", f"{s}/two"); os.makedirs(f"{s}/d"); os.link(f"{s}/one", f"{s}/d/three")
+    write(f"{s}/z1", text(90_000)); os.link(f"{s}/z1", f"{s}/z2"); write(f"{s}/alone")
+    write(f"{d}/two", "old"); write(f"{d}/z1", text(90_000)); write(f"{d}/z2", "other")
+
+@scenario("-a")
+def types_change(s, d):
+    write(f"{s}/f2d/x", "x"); write(f"{d}/f2d", "file")
+    write(f"{s}/d2f", "file"); os.makedirs(f"{d}/d2f")
+    os.symlink("t", f"{s}/f2l"); write(f"{d}/f2l", "file")
+    write(f"{s}/l2f", "file"); os.symlink("t", f"{d}/l2f")
+    write(f"{s}/l2d/in", "in"); os.makedirs(f"{d}/elsewhere"); os.symlink("elsewhere", f"{d}/l2d")
+    os.symlink("new", f"{s}/l2l"); os.symlink("old", f"{d}/l2l")
+
+@scenario("-a --delete")
+def full_directory_becomes_file(s, d): write(f"{s}/x", "file"); write(f"{d}/x/y/z", "deep")
+
+@scenario("-a")
+def full_directory_blocks_file(s, d): write(f"{s}/x", "file"); write(f"{d}/x/y/z", "deep")
+
+@scenario("-ab")
+def backup(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 1); write(f"{d}/sub/b", "old", T0 - 1)
+
+@scenario("-ab --suffix=.bak --delete")
+def backup_suffix(s, d): backup(s, d); write(f"{d}/extra", "x")
+
+@scenario("-a --backup-dir=kept", itemize=False)
+def backup_dir(s, d): backup(s, d)
+
+@scenario("-a --inplace --no-whole-file", protocols=True)
+def inplace(s, d): delta(s, d)
+
+@scenario("-aS")
+def sparse(s, d):
+    write(f"{s}/holes", b"start" + bytes(3_000_000) + b"end"); write(f"{s}/all-zero", bytes(500_000)); write(f"{s}/tail", b"x" * 5000 + bytes(100_000))
+
+@scenario("-a --max-size=1K --min-size=3")
+def size_limits(s, d):
+    for n in (0, 2, 3, 1024, 1025): write(f"{s}/{n}", b"x" * n)
+
+@scenario("-aR")
+def relative(s, d): basic(s)
+relative.sources = lambda s: [f"{s}/./sub/deep/c", f"{s}/./sub.x"]
+
+@scenario("-a")
+def without_slash(s, d): basic(s)
+without_slash.sources = lambda s: [s]
+
+@scenario("-a")
+def several_sources(s, d): write(f"{s}/1/a", "1a"); write(f"{s}/1/both", "first"); write(f"{s}/2/b", "2b"); write(f"{s}/2/both", "second"); write(f"{s}/f", "f")
+several_sources.sources = lambda s: [f"{s}/1/", f"{s}/2/", f"{s}/f"]
+
+@scenario("-a")
+def file_to_new_name(s, d): write(f"{s}/f", "f")
+file_to_new_name.sources = lambda s: [f"{s}/f"]
+file_to_new_name.target = lambda d: f"{d}/renamed"
+
+@scenario("-a --no-whole-file")
+def file_over_file(s, d): write(f"{s}/f", text(90_000)); write(f"{d}/other", text(80_000), T0 - 5)
+file_over_file.sources = lambda s: [f"{s}/f"]
+file_over_file.target = lambda d: f"{d}/other"
+
+@scenario("-a")
+def file_into_directory(s, d): write(f"{s}/f", "f")
+file_into_directory.sources = lambda s: [f"{s}/f"]
+
+@scenario("-t", itemize=False)
+def directory_without_recursion(s, d): basic(s)
+directory_without_recursion.sources = lambda s: [s, f"{s}/a.txt"]
+
+@scenario("-dt")
+def one_level(s, d): basic(s)
+
+@scenario("-aO")
+def omit_dir_times(s, d): basic(s)
+omit_dir_times.no_dir_times = True
+
+@scenario("-aL")
+def copy_links(s, d): basic(s); os.unlink(f"{s}/dangling"); os.symlink("sub", f"{s}/dirlink")
+
+@scenario("-aL", itemize=False)
+def copy_dangling_link(s, d): write(f"{s}/f"); os.symlink("nope", f"{s}/bad")
+
+@scenario("-a --safe-links")
+def safe_links(s, d):
+    write(f"{s}/d/f"); os.symlink("f", f"{s}/d/in"); os.symlink("../../out", f"{s}/d/out"); os.symlink("/etc/passwd", f"{s}/abs")
+
+@scenario("-a --remove-source-files", itemize=False)
+def remove_source(s, d): basic(s)
+remove_source.compare_source = True
+
+@scenario("-a", itemize=False)
+def missing_source(s, d): write(f"{s}/f")
+missing_source.sources = lambda s: [f"{s}/f", f"{s}/absent"]
+
+@scenario("-a", protocols=True)
+def odd_names(s, d):
+    for n in ("with space", "tab\there", "-dash", "ünï", "日本", "quote'\"", "star*", "back\\slash", "$HOME", "x" * 200, ".hidden", "~", "a.b", "a-b", "a b"):
+        write(f"{s}/{n}", n); write(f"{s}/dir {n[:20]}/{n}", n)
+    write(f"{s}/new\nline", "n")
+    if sys.platform != "darwin":
+        write(os.fsencode(s).decode("utf-8", "surrogateescape") + "/bad\udcff\udcfe", b"raw")
+
+@scenario("-a", protocols=True, itemize=False)
+def many_files(s, d):
+    for i in range(3000): write(f"{s}/{i % 37}/{i % 11}/f{i}", str(i), T0 + i)
+
+@scenario("-a --no-whole-file")
+def big_file(s, d):
+    data = bytearray(noise(30_000_000, 11)); write(f"{d}/f", bytes(data), T0 - 9)
+    for at in range(0, len(data), 1_700_001): data[at] ^= 255
+    write(f"{s}/f", bytes(data[:20_000_000] + b"!" + data[20_000_000:]))
+
+@scenario("-a -B 1000 --no-whole-file")
+def fixed_block_size(s, d): delta(s, d)
+
+@scenario("-a")
+def modes(s, d):
+    for m in (0o400, 0o444, 0o604, 0o711, 0o755, 0o777): write(f"{s}/{m:o}", "x", mode=m)
+    for m in (0o500, 0o555, 0o700, 0o711): write(f"{s}/d{m:o}/f", "x")
+    for m in (0o500, 0o555, 0o700, 0o711): os.chmod(f"{s}/d{m:o}", m)
+    write(f"{d}/755", "x", mode=0o600); write(f"{d}/d555/old", "x"); os.chmod(f"{d}/d555", 0o555)
+
+@scenario("-a", root=True, protocols=True)
+def owners(s, d):
+    for u, g in ((0, 0), (1, 1), (12345, 54321), (33, 0)):
+        write(f"{s}/{u}.{g}", "x"); os.chown(f"{s}/{u}.{g}", u, g); os.symlink("x", f"{s}/l{u}"); os.lchown(f"{s}/l{u}", u, g)
+    write(f"{s}/setuid", "x"); os.chown(f"{s}/setuid", 1, 1); os.chmod(f"{s}/setuid", 0o6755)
+    write(f"{d}/1.1", "x"); os.chown(f"{d}/1.1", 7, 7)
+
+@scenario("-a --numeric-ids", root=True)
+def numeric_ids(s, d): owners(s, d)
+
+@scenario("-a", root=True, protocols=True)
+def devices(s, d):
+    os.mknod(f"{s}/null", stat.S_IFCHR | 0o666, os.makedev(1, 3)); os.mknod(f"{s}/zero", stat.S_IFCHR | 0o600, os.makedev(1, 5))
+    os.mknod(f"{s}/block", stat.S_IFBLK | 0o600, os.makedev(259, 70_000)); os.mkfifo(f"{s}/pipe"); write(f"{s}/f")
+    os.mknod(f"{d}/zero", stat.S_IFCHR | 0o600, os.makedev(1, 7))
+    for n in ("null", "zero", "block", "pipe"): os.utime(f"{s}/{n}", (T0, T0))
+
+
+# ---- running
+
+def snapshot(root, opts):
+    out, inodes = {}, {}
+    for base, dirs, files in os.walk(os.fsencode(root)):
+        for n in [b"."] * (base == os.fsencode(root)) + dirs + files:
+            p = os.path.join(base, n); st = os.lstat(p); kind = stat.S_IFMT(st.st_mode)
+            rec = [oct(st.st_mode), st.st_uid, st.st_gid]
+            times = opts.get("check_times", True) and not (stat.S_ISDIR(st.st_mode) and opts.get("no_dir_times"))
+            if times and not (sys.platform == "darwin" and stat.S_ISFIFO(st.st_mode)): rec.append(int(st.st_mtime) if st.st_mtime < T0 + 10_000_000 else "now")
+            if stat.S_ISREG(st.st_mode):
+                h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
+                rec += [st.st_size, h]
+                if st.st_nlink > 1: rec.append(("links", inodes.setdefault(st.st_ino, os.path.relpath(p, os.fsencode(root)))))
+            if stat.S_ISLNK(st.st_mode): rec.append(os.readlink(p))
+            if kind in (stat.S_IFCHR, stat.S_IFBLK): rec.append(st.st_rdev)
+            out[os.path.relpath(p, os.fsencode(root))] = tuple(rec)
+    return out
+
+
+def run(sc, client, server, direction, protocol, ctx, itemize):
+    work = os.path.join(ctx.tmp, "w"); subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL); shutil.rmtree(work, ignore_errors=True)
+    s, d = f"{work}/src", f"{work}/dst"; os.makedirs(s); os.makedirs(d)
+    sc["setup"](s, d)
+    # Directories made read-only on purpose keep their mode; only times are fixed.
+    settle(s); settle(d)
+    fn = sc["setup"]
+    sources = getattr(fn, "sources", lambda s: [s + "/"])(s); target = getattr(fn, "target", lambda d: d + "/")(d)
+    remote = [f"--rsync-path={server}", "-e", ctx.rsh]
+    if direction == "push": target = "h:" + target
+    elif direction == "pull": sources = ["h:" + x for x in sources]
+    else: remote = [f"--rsync-path={server}"] if server != client else []
+    argv = [client] + sc["args"] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        status, out, err = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        status, out, err = "HANG", e.stdout or b"", e.stderr or b""
+    opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False))
+    result = dict(status=status, files=snapshot(d, opts), out=sorted(l for l in out.split(b"\n") if l), err=err, argv=argv)
+    if getattr(fn, "compare_source", False): result["source"] = snapshot(s, dict(opts, check_times=False))
+    if sc.get("only_status_and_count"): result["files"] = len(result["files"])
+    return result
+
+
+def differences(want, got, itemize):
+    out = []
+    if want["status"] != got["status"]: out.append(f"exit status {got['status']}, not {want['status']}")
+    for part in ("files", "source"):
+        a, b = want.get(part), got.get(part)
+        if a == b: continue
+        if not isinstance(a, dict): out.append(f"{part}: {b}, not {a}"); continue
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) != b.get(k): out.append(f"{part}: {k!r}\n      want {a.get(k)}\n      got  {b.get(k)}")
+    if itemize and want["out"] != got["out"]:
+        out += [f"list: missing {l!r}" for l in want["out"] if l not in got["out"]] + [f"list: extra   {l!r}" for l in got["out"] if l not in want["out"]]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default="rsync"); ap.add_argument("-k", default="")
+    ap.add_argument("--protocols", default="27,28,29,30,31"); ap.add_argument("-v", action="store_true")
+    ctx = ap.parse_args(); ours = os.path.abspath(ctx.brsync); ref = shutil.which(ctx.rsync)
+    ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-interop."))
+    ctx.rsh = os.path.join(ctx.tmp, "rsh")
+    with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\n[ "$1" = -l ] && shift 2\nshift\nexec sh -c "$*"\n')
+    os.chmod(ctx.rsh, 0o755); os.umask(0o022)
+    stock = b"openrsync" not in subprocess.run([ref, "--version"], stdout=subprocess.PIPE).stdout
+    passed = failed = 0; start = time.time()
+    for sc in SCENARIOS:
+        if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
+        for protocol in [int(p) for p in ctx.protocols.split(",")] if sc["protocols"] and stock else [None]:
+            for direction in ("push", "pull"):
+                # Before protocol 29 the two ends list different things, and openrsync always does.
+                itemize = sc["itemize"] and stock and (protocol or 31) >= 29
+                want = run(sc, ref, ref, direction, protocol, ctx, itemize)
+                pairs = [("ours->stock", ours, ref), ("stock->ours", ref, ours)] + ([("ours->ours", ours, ours)] if direction == "push" else [])
+                for label, client, server in pairs:
+                    got = run(sc, client, server, direction, protocol, ctx, itemize)
+                    bad = differences(want, got, itemize)
+                    if not bad: passed += 1; continue
+                    failed += 1
+                    print(f"FAIL {sc['name']} {direction} {label} protocol={protocol or 'newest'}")
+                    for b in bad[:6]: print("   ", b)
+                    if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
+                    if ctx.v: print("    ran:", " ".join(got["argv"]))
+    subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)
+    print(f"{passed} passed, {failed} failed in {time.time() - start:.0f} s")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

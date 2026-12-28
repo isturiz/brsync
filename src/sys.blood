@@ -179,8 +179,30 @@ pub fn join_path(dir: [u8], name: [u8]) -> Vec<u8> {
     out
 }
 
-/// Names are bytes; terminals want text.
-pub fn shown(name: [u8]) -> str { std.text.from_utf8_lossy(name) }
+/// A name as text for a terminal. Control characters and bytes that aren't UTF-8 become `\#ooo`,
+/// in octal, so that a file can't move the cursor or forge a line of output.
+pub fn shown(name: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let at: u64 = 0
+    while at < name.len() {
+        let b: u8 = name[at]
+        let len: u64 = if b < 0x80 { 1 } else if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+        let end: u64 = std.num.min(at + len, name.len())
+        let valid: bool = (try std.bytes.validate_utf8(name[at..end])).is_ok()
+        let looks_escaped: bool = b == '\\' && at + 4 < name.len() && name[at + 1] == '#' && is_digit(name[at + 2]) && is_digit(name[at + 3]) && is_digit(name[at + 4])
+        if valid && (b >= 0x20 || b == 9) && b != 0x7f && !looks_escaped {
+            out.push_bytes(name[at..end])
+            at = end
+        } else {
+            out.push_str("\\#")
+            for shift in [6u8, 3, 0] { out.push_byte(48 + ((b >> shift) & 7)) }
+            at += 1
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
 /// A directory and the chain of open descriptors down to the last place visited.
 ///

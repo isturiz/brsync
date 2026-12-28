@@ -71,6 +71,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if !(o.delete is .Never) {
         for e in r.list { if !e.skipped { let _ = r.names.insert(e.name.clone(), true) } }
     }
+    if o.delete is .Default { o.delete = if c.protocol < 30 { .Before } else { .During } }
     if o.delete is .Before { r.delete_everywhere(mut c, o, mut tree)? }
     r.exchange_files(mut c, o, mut tree, mut totals)?
     if !c.is_server {
@@ -182,11 +183,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         match r.receive_file(mut c, o, mut tree, i, mut totals)? {
             .Good => {
                 if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group) }
-                if o.remove_source && c.protocol >= 30 {
-                    let body = std.bytes.Bytes.new()
-                    put_i32(mut body, item.ndx)
-                    c.write_message(MSG_SUCCESS, body)?
-                }
+                confirm(mut c, o, i)?
             },
             .Failed => {},
             .Damaged => {
@@ -258,7 +255,13 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
 
     // A symlink, device, pipe or socket: everything about it came with the list.
     let e: Entry = r.list[i]
-    if !is_link(mode) && !is_device(mode) && !is_special(mode) { return }
+    if !(is_link(mode) && o.links) && !(is_device(mode) && o.devices) && !(is_special(mode) && o.specials) {
+        return c.inform("skipping non-regular file \"${shown(path)}\"")?
+    }
+    if is_link(mode) && o.safe_links && is_unsafe_link(path, e.target) {
+        if o.verbose > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
+        return
+    }
     let same: bool = false
     if there is .Some(m) && (m.mode & S_IFMT) == (mode & S_IFMT) {
         same = if is_link(mode) {
@@ -271,11 +274,23 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         let m: Meta = there ?? return
         r.settle(mut c, o, mut tree, i, path, m)?
     } else {
-        let flags: u32 = ITEM_LOCAL | (if there.is_some() { ITEM_CHANGE } else { ITEM_NEW })
+        let flags: u32 = ITEM_LOCAL | ITEM_NEW
+        if there is .Some(m) && (m.mode & S_IFMT) == (mode & S_IFMT) {
+            flags = ITEM_LOCAL | ITEM_CHANGE | r.differences(o, r.list[i], m)
+        }
         r.announce(mut c, o, i, flags, Vec.new())?
         if !o.dry_run && !r.place_special(mut c, o, mut tree, i, path, there)? { return }
     }
+    confirm(mut c, o, i)?
     if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+}
+
+/// Tells the sender that entry `i` is safely here, for `--remove-source-files`.
+priv fn confirm(mut c: Conn, o: Options, i: u64) needs { std.os.Libc } fails { Fault } {
+    if !o.remove_source || o.dry_run || c.protocol < 30 { return }
+    let body = std.bytes.Bytes.new()
+    put_i32(mut body, i.to_i32())
+    c.write_message(MSG_SUCCESS, body)?
 }
 
 /// Fixes the attributes of a file whose contents are right.
@@ -346,7 +361,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
                 std.os.Errno { code } => c.complain("can't set permissions on \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
             }
         }
-        if !(o.delete is .Never) && o.delete is .During && content { r.delete_in(mut c, o, mut tree, i)? }
+        if o.delete is .During && content { r.delete_in(mut c, o, mut tree, i)? }
     } else {
         r.announce(mut c, o, i, ITEM_LOCAL | ITEM_NEW, Vec.new())?
         if o.dry_run { return }
@@ -441,6 +456,7 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
             }
             if r.is_current(o, mut tree, i, path, m, c.protocol) {
                 r.settle(mut c, o, mut tree, i, path, m)?
+                confirm(mut c, o, i)?
                 if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
                 return
             }
@@ -716,11 +732,14 @@ priv fn Receiver.clear_way(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
     if o.dry_run { return true }
     if is_dir(m.mode) {
         let all: bool = o.force || !(o.delete is .Never)
-        let gone: bool = if all { r.remove(mut c, o, mut tree, path, m)? } else {
+        let gone: bool = if all { r.remove(mut c, o, mut tree, path, m, false)? } else {
             try { tree.parent(path)?.unlink_at_bytes(leaf_of(path), std.os.AT_REMOVEDIR)?; true } catch { std.os.Errno { .. } => false }
         }
         tree.forget()
-        if !gone { c.complain("could not make way for \"${shown(path)}\": the directory there isn't empty")? }
+        if !gone {
+            if !all { c.inform("cannot delete non-empty directory: ${shown(path)}")? }
+            c.complain("could not make way for \"${shown(path)}\"")?
+        }
         return gone
     }
     if o.backup { return r.back_up(mut c, o, mut tree, path)? }
@@ -769,7 +788,9 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
         let dir = tree.parent(to)?
         source.borrow_dir().link_at_bytes(leaf_of(from), dir, temp, 0)?
         dir.rename_at_bytes(temp, dir, leaf_of(to))?
+        confirm(mut c, o, i)?
     } catch {
+        Fault { code, message } => fail Fault { code, message },
         std.os.Errno { code } => c.complain("can't link \"${shown(to)}\" to \"${shown(from)}\": ${std.os.Errno { code }.message()} ($code)")?,
     }
 }
@@ -798,12 +819,13 @@ priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
         if r.names.contains(path) { continue }
         let m: Meta = (try { tree.stat(path)? } catch { std.os.Errno { .. } => .None }) ?? continue
         if o.filter.excludes(path, is_dir(m.mode), .Receiving) { continue }
-        let _ = r.remove(mut c, o, mut tree, path, m)?
+        let _ = r.remove(mut c, o, mut tree, path, m, true)?
     }
 }
 
-/// Deletes `path` and, for a directory, what's in it. `false` if something had to stay.
-priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc } fails { Fault } {
+/// Deletes `path` and, for a directory, what's in it. `false` if something had to stay. Something
+/// that only makes room for its successor isn't `listed`.
+priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, path: Vec<u8>, m: Meta, listed: bool) -> bool needs { std.os.Libc } fails { Fault } {
     let empty: bool = true
     if is_dir(m.mode) {
         let names: Vec<DirItem> = try { list_names(tree.dir(path)?)? } catch {
@@ -817,10 +839,10 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
             let below: Vec<u8> = join_path(path, item.name)
             let inner: Meta = (try { tree.stat(below)? } catch { std.os.Errno { .. } => .None }) ?? continue
             if o.filter.excludes(below, is_dir(inner.mode), .Receiving) { empty = false; continue }
-            if !r.remove(mut c, o, mut tree, below, inner)? { empty = false }
+            if !r.remove(mut c, o, mut tree, below, inner, true)? { empty = false }
         }
         if !empty {
-            if !r.delete_refused { warn(mut c, "can't delete non-empty directory: ${shown(path)}")? }
+            if !r.delete_refused { c.inform("cannot delete non-empty directory: ${shown(path)}")? }
             return false
         }
     }
@@ -845,7 +867,7 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         }
     }
     r.removed += 1
-    if o.verbose > 0 || o.itemize { c.report_deletion(path, is_dir(m.mode))? }
+    if listed && (o.verbose > 0 || o.itemize) { c.report_deletion(path, is_dir(m.mode))? }
     true
 }
 
@@ -886,8 +908,8 @@ priv fn list_entry(mut c: Conn, e: Entry) needs { std.os.Libc, std.sys.Clock } f
     line.push_byte(' ')
     line.push_str(local_time(e.mtime))
     line.push_byte(' ')
-    line.push_bytes(e.name)
-    if is_link(e.mode) { line.push_str(" -> "); line.push_bytes(e.target) }
+    line.push_str(shown(e.name))
+    if is_link(e.mode) { line.push_str(" -> "); line.push_str(shown(e.target)) }
     line.push_byte('\n')
     if !c.quiet { write_fully(1, line) }
 }

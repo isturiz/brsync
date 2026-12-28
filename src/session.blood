@@ -198,12 +198,12 @@ pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs 
     if !wanted { return }
     let line = std.bytes.Bytes.new()
     if o.itemize { line.push_str(item_code(e, item.flags, o, arrow)); line.push_byte(' ') }
-    line.push_bytes(e.name)
+    line.push_str(shown(e.name))
     if is_dir(e.mode) { line.push_byte('/') }
-    if is_link(e.mode) { line.push_str(" -> "); line.push_bytes(e.target) }
+    if is_link(e.mode) { line.push_str(" -> "); line.push_str(shown(e.target)) }
     if item.flags & ITEM_NAME_FOLLOWS != 0 && !item.other_name.is_empty() {
         line.push_str(" => ")
-        line.push_bytes(item.other_name)
+        line.push_str(shown(item.other_name))
     }
     line.push_byte('\n')
     write_fully(1, line)
