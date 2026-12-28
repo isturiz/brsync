@@ -25,6 +25,8 @@ pub struct Entry {
     pub content: bool
     /// Named by the user, not found by descending.
     pub top: bool
+    /// Only on the way to something else. With --no-implied-dirs its attributes don't count.
+    pub implied: bool
     /// Which source argument it came from. Only the sender knows.
     pub root: u64
     /// Dropped as a duplicate. It keeps its number.
@@ -36,7 +38,7 @@ pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
         name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, uid: m.uid, gid: m.gid,
         major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
         minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
-        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, root: 0,
+        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, root: 0,
         skipped: false,
     }
 }
@@ -179,7 +181,7 @@ priv fn send_entry(
     let flags: u32 = 0
     if is_dir(e.mode) {
         if modern {
-            if !e.content { flags = X_NO_CONTENT } else if e.top { flags = X_TOP_DIR }
+            if e.implied { flags = X_TOP_DIR | X_NO_CONTENT } else if !e.content { flags = X_NO_CONTENT } else if e.top { flags = X_TOP_DIR }
         } else if e.top && e.content {
             flags = X_TOP_DIR
         }
@@ -426,7 +428,8 @@ priv fn receive_entry(
         for i in 0..f.digest { e.digest[i] = d[i] }
     }
     if is_dir(e.mode) {
-        e.top = flags & X_TOP_DIR != 0
+        e.implied = modern && flags & X_TOP_DIR != 0 && flags & X_NO_CONTENT != 0
+        e.top = flags & X_TOP_DIR != 0 && !e.implied
         e.content = if modern { flags & X_NO_CONTENT == 0 } else { e.top }
     }
     e

@@ -205,6 +205,32 @@ def inplace(s, d): delta(s, d)
 @scenario("-rlt --inplace")
 def inplace_without_modes(s, d): without_times_or_modes(s, d)
 
+@scenario("-aR --no-implied-dirs", check_times=False)
+def relative_without_implied(s, d): basic(s); os.chmod(f"{s}/sub", 0o700)
+relative_without_implied.sources = lambda s: [f"{s}/./sub/deep/c"]
+
+@scenario("-a")
+def new_destination(s, d): basic(s)
+new_destination.target = lambda d: f"{d}/new/"
+
+@scenario("-a --mkpath --fsync")
+def mkpath(s, d): write(f"{s}/f", "f")
+mkpath.sources = lambda s: [f"{s}/f"]
+mkpath.target = lambda d: f"{d}/new/path/name"
+
+@scenario("-a --modify-window=2")
+def modify_window(s, d):
+    for n, apart in (("same", 0), ("near", 2), ("far", 3)): write(f"{s}/{n}", "aaa", T0 + apart); write(f"{d}/{n}", "bbb")
+
+@scenario("-az --no-whole-file --compress-choice=zlib --checksum-choice=md5")
+def chosen_zlib_md5(s, d): compressed_delta(s, d)
+
+@scenario("-acz --no-whole-file --compress-choice=zlibx --checksum-choice=xxh64")
+def chosen_zlibx_xxh64(s, d): compressed_delta(s, d)
+
+@scenario("-az --no-whole-file --compress-choice=zstd --checksum-choice=md4")
+def chosen_zstd_md4(s, d): compressed_delta(s, d)
+
 @scenario("-aS")
 def sparse(s, d):
     write(f"{s}/holes", b"start" + bytes(3_000_000) + b"end"); write(f"{s}/all-zero", bytes(500_000)); write(f"{s}/tail", b"x" * 5000 + bytes(100_000))
@@ -487,6 +513,8 @@ def differences(want, got, itemize):
 
 # What openrsync does its own way, or fails at with stock rsync too.
 OPENRSYNC_DIFFERS = {
+    "relative_without_implied": "has no /./", "mkpath": "has no such option", "modify_window": "has no such option",
+    "chosen_zlib_md5": "doesn't negotiate", "chosen_zlibx_xxh64": "doesn't negotiate", "chosen_zstd_md4": "doesn't negotiate",
     "delete_excluded": "breaks the protocol, against stock rsync as well", "protect_and_hide": "ignores the side of a rule",
     "patterns": "**/ doesn't match at the root", "existing": "creates directories", "backup_suffix": "backs up with mode 0",
     "backup_dir": "deletes the backups", "backup": "changes directory times", "relative": "has no /./",

@@ -139,7 +139,8 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
     defer Tree.close(move tree)
     tree.follow = o.copy_links
     let .Some(meta) = tree.stat(s.name)? else { fail std.os.Errno { code: std.os.ENOENT } }
-    if o.relative && !std.bytes.eq(s.name, b".") {
+    // Older receivers make the directories they miss. Newer ones want to be told.
+    if o.relative && (o.implied_dirs || c.protocol >= 30) && !std.bytes.eq(s.name, b".") {
         // The directories on the way, without their contents.
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
@@ -147,6 +148,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
             if tree.stat(above)? is .Some(m) {
                 let e = Entry.new(move above, m)
                 e.root = index
+                e.implied = true
                 w.list.push(move e)
             }
         }

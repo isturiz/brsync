@@ -191,7 +191,8 @@ pub fn run_client(mut o: Options) -> u8
 
     let argv: Vec<Vec<u8>> = []
     let far_paths: Vec<Vec<u8>> = []
-    let through_shell: bool = far is .Shell
+    // With --old-args the remote shell gets paths as they are, and splits and expands them.
+    let quoted: bool = far is .Shell && !o.old_args
     if far is .Shell { host, path } {
         let command: Vec<u8> = if !o.shell.is_empty() { o.shell.clone() } else if std.os.env_bytes("RSYNC_RSH") is .Some(e) { e.into_vec() } else { b"ssh".to_vec() }
         argv = split_command(command)
@@ -214,11 +215,11 @@ pub fn run_client(mut o: Options) -> u8
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
         if dest is .Local { path } { far_paths.push(path.clone()) }
     }
-    for a in o.server_args(sending) { argv.push(if through_shell { quote_for_shell(a, false) } else { a.clone() }) }
+    for a in o.server_args(sending) { argv.push(if quoted { quote_for_shell(a, false) } else { a.clone() }) }
     argv.push(b".".to_vec())
     for p in far_paths {
         let path: Vec<u8> = if p.is_empty() { b".".to_vec() } else { p.clone() }
-        argv.push(if through_shell { quote_for_shell(path, true) } else { path })
+        argv.push(if quoted { quote_for_shell(path, true) } else { path })
     }
 
     let peer: Peer = start_peer(argv)?

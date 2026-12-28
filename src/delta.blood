@@ -62,6 +62,8 @@ pub struct Seeding {
     pub seed: i32
     /// MD5 block checksums start with the seed instead of ending with it.
     pub seed_first: bool
+    /// Up to protocol 29, MD4 of a whole file starts with the seed.
+    pub seeded_files: bool = false
     pub zip: Zip = .Off
 }
 
@@ -80,10 +82,10 @@ pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 16] {
     h.digest()
 }
 
-/// A digest of a whole file's contents. MD4 takes the seed first; MD5 has none.
+/// A digest of a whole file's contents.
 pub fn Seeding.file_hasher(s: Seeding) -> Hasher {
     let h = Hasher.new(s.kind)
-    if s.kind is .Md4 {
+    if s.seeded_files {
         let seed = std.bytes.Bytes.with_capacity(4)
         put_i32(mut seed, s.seed)
         h.update(seed)

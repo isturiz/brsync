@@ -45,6 +45,15 @@ pub struct Options {
     pub one_file_system: bool
     pub compress: bool
     pub compress_level: u8
+    /// Chosen by the user instead of negotiated.
+    pub zip_choice: Option<Zip>
+    pub sum_choice: Option<HashKind>
+    pub fsync: bool
+    pub mkpath: bool
+    pub implied_dirs: bool
+    pub old_args: bool
+    /// Times this many seconds apart count as equal.
+    pub modify_window: i64
     pub delete: DeleteWhen
     pub delete_excluded: bool
     pub max_delete: Option<u64>
@@ -97,6 +106,8 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
+        zip_choice: .None, sum_choice: .None, fsync: false, mkpath: false, implied_dirs: true,
+        old_args: false, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, stats: false, progress: false,
@@ -122,6 +133,7 @@ What to copy
   -r, --recursive          descend into directories
   -d, --dirs               copy directories without descending
   -R, --relative           keep the whole source path
+      --no-implied-dirs    without the attributes of the directories on the way
   -l, --links              copy symlinks as symlinks
   -L, --copy-links         copy what symlinks point to
       --safe-links         skip symlinks that point outside the tree
@@ -147,6 +159,7 @@ What counts as changed
   -I, --ignore-times       don't skip files with the same size and time
       --size-only          skip files with the same size
   -u, --update             skip files that are newer at the destination
+      --modify-window=N    times up to N seconds apart are the same
       --existing           don't create files
       --ignore-existing    don't update files
 
@@ -162,12 +175,16 @@ At the destination
       --inplace            write over files instead of replacing them
       --partial            keep partly transferred files
   -S, --sparse             turn runs of zeros into holes
+      --mkpath             create the destination's parent directories
+      --fsync              write every file to the disk before going on
       --remove-source-files  delete the source of each file that arrived
   -n, --dry-run            only say what would happen
 
 How to transfer
   -z, --compress           compress file data
-      --compress-level=N   from 1 to 9
+      --compress-choice=X  zstd, zlibx or zlib, instead of the best both ends have
+      --compress-level=N   from 1 to 9, for zlib and zlibx
+      --checksum-choice=X  xxh64, md5 or md4
   -W, --whole-file         don't look for differences inside files
   -B, --block-size=SIZE    fix the block size
       --bwlimit=RATE       KiB per second
@@ -239,9 +256,10 @@ priv fn takes_value(name: str) -> bool {
     match name {
         "exclude" | "include" | "exclude-from" | "include-from" | "filter" | "max-size"
             | "min-size" | "max-delete" | "backup-dir" | "suffix" | "compress-level" | "zl"
-            | "block-size" | "bwlimit" | "timeout" | "contimeout" | "rsh" | "rsync-path"
+            | "block-size" | "bwlimit" | "timeout" | "rsh" | "rsync-path"
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
-            | "checksum-seed" | "log-format" | "out-format" => true,
+            | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
+            | "modify-window" | "info" | "debug" => true,
         _ => false,
     }
 }
@@ -284,7 +302,13 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "partial" => o.partial = on,
         "sparse" => o.sparse = on,
         "one-file-system" => o.one_file_system = on,
-        "compress" | "old-compress" => o.compress = on,
+        "compress" => o.compress = on,
+        "old-compress" => { o.compress = on; o.zip_choice = .Some(.Zlib) },
+        "new-compress" => { o.compress = on; o.zip_choice = .Some(.Zlibx) },
+        "fsync" => o.fsync = on,
+        "mkpath" => o.mkpath = on,
+        "implied-dirs" => o.implied_dirs = on,
+        "old-args" => o.old_args = on,
         "delete" => o.delete = if on { .Default } else { .Never },
         "del" | "delete-during" => o.delete = if on { .During } else { .Never },
         "delete-before" => o.delete = if on { .Before } else { .Never },
@@ -309,8 +333,8 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "help" => o.help = on,
         "version" => o.version = on,
         // Defaults of ours, or hints that change nothing on the wire.
-        "implied-dirs" | "inc-recursive" | "i-r" | "motd" | "blocking-io" | "old-args"
-            | "secluded-args" | "protect-args" | "fsync" | "msgs2stderr" => {},
+        "inc-recursive" | "i-r" => return !on,
+        "blocking-io" | "msgs2stderr" => {},
         _ => return false,
     }
     true
@@ -345,7 +369,27 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             let plain: bool = value.len() > 0 && value[value.len() - 1] >= '0' && value[value.len() - 1] <= '9'
             std.num.max(parse_size(if plain { "${text}K" } else { text })?, 512)
         },
-        "timeout" | "contimeout" => if name == "timeout" { o.timeout = number(name, text)? },
+        "timeout" => o.timeout = number(name, text)?,
+        "modify-window" => o.modify_window = number(name, text)?.to_i64(),
+        "compress-choice" | "zc" => {
+            o.compress = true
+            o.zip_choice = match text {
+                "auto" => .None,
+                "zlib" => .Some(.Zlib),
+                "zlibx" => .Some(.Zlibx),
+                "zstd" => .Some(.Zstd),
+                _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown compression: $text (there are zstd, zlibx and zlib)"),
+            }
+        },
+        "checksum-choice" | "cc" => o.sum_choice = match text {
+            "auto" => .None,
+            "xxh64" | "xxhash" => .Some(.Xxh64),
+            "md5" => .Some(.Md5),
+            "md4" => .Some(.Md4),
+            _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown checksum: $text (there are xxh64, md5 and md4)"),
+        },
+        // They tune what a client prints. A server has nothing to print.
+        "info" | "debug" => if !o.server { fail Fault.new(EXIT_SYNTAX, "--$name isn't supported") },
         "rsh" => o.shell = value.to_vec(),
         "rsync-path" => o.remote_path = value.to_vec(),
         "remote-option" => o.remote_args.push(value.to_vec()),
@@ -377,7 +421,7 @@ priv fn long_of(c: u8) -> str {
         'O' => "omit-dir-times", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
-        'B' => "block-size", 'T' => "temp-dir", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
+        'B' => "block-size", '@' => "modify-window", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
         _ => "",
     }
 }
@@ -429,7 +473,7 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
             let c: u8 = arg[at]
             at += 1
             if c == 'P' { o.partial = true; o.progress = true; continue }
-            if c == '4' || c == '6' || c == 's' { continue }
+            if c == 's' { fail Fault.new(EXIT_UNSUPPORTED, "--secluded-args (-s) isn't supported") }
             let name: str = long_of(c)
             if name == "" { fail Fault.new(EXIT_SYNTAX, "unknown option: -${as_text([c])}") }
             if !takes_value(name) { let _ = o.set_flag(name, true); continue }
@@ -501,7 +545,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
         (o.inplace, "--inplace"), (o.safe_links, "--safe-links"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
-        (sending && o.itemize, "--log-format=%i"),
+        (sending && o.itemize, "--log-format=%i"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
+        (!o.implied_dirs, "--no-implied-dirs"),
     ] {
         if on { out.push(std.bytes.of_str(text)) }
     }
@@ -529,6 +574,13 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.block_size > 0 { out.push(std.bytes.of_str("-B${o.block_size}")) }
     if o.timeout > 0 { out.push(std.bytes.of_str("--timeout=${o.timeout}")) }
     if o.bwlimit > 0 { out.push(std.bytes.of_str("--bwlimit=${o.bwlimit / 1024}")) }
+    if o.zip_choice is .Some(z) {
+        out.push(std.bytes.of_str(match z { .Zlib => "--old-compress", .Zlibx => "--new-compress", _ => "--compress-choice=zstd" }))
+    }
+    if o.sum_choice is .Some(k) {
+        out.push(std.bytes.of_str(match k { .Xxh64 => "--checksum-choice=xxh64", .Md5 => "--checksum-choice=md5", .Md4 => "--checksum-choice=md4" }))
+    }
+    if sending && o.modify_window > 0 { out.push(std.bytes.of_str("--modify-window=${o.modify_window}")) }
     if o.compress && o.compress_level != 6 { out.push(std.bytes.of_str("--compress-level=${o.compress_level}")) }
     if o.checksum_seed != 0 { out.push(std.bytes.of_str("--checksum-seed=${o.checksum_seed}")) }
     for extra in o.remote_args { out.push(extra.clone()) }

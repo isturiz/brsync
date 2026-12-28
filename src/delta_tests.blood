@@ -43,7 +43,7 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) ->
     defer std.os.close(move new_fd)?
     let wire_fd: std.os.Fd = std.os.open_bytes(wire, O_WRONLY | create_new_flags(), 0o600)?
     defer std.os.close(move wire_fd)?
-    let seeding = Seeding { kind: if protocol == 31 { .Xxh64 } else { digest_kind(protocol) }, seed: 1234567, seed_first: protocol >= 30 }
+    let seeding = Seeding { kind: if protocol == 31 { .Xxh64 } else { digest_kind(protocol) }, seed: 1234567, seed_first: protocol >= 30, seeded_files: protocol < 30 }
 
     let ask = Conn.new(-1, wire_fd.borrow().raw_fd())
     let basis = FileWindow.new(old_fd.borrow().raw_fd(), old.len())

@@ -11,6 +11,8 @@ pub struct Receiver {
     groups: Vec<u32>
     /// The one file goes to this name instead of its own.
     rename_to: Option<Vec<u8>>
+    /// This run created the destination.
+    fresh: bool
     /// A dry run into a directory that isn't there.
     nowhere: bool
     whole_file: bool
@@ -69,7 +71,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     let count: u64 = list.len()
     let r = Receiver {
         list, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
-        rename_to: .None, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
+        rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, backup_root: Vec.new(), removed: 0, delete_refused: false, salt: random_number()?,
     }
@@ -147,6 +149,21 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         },
     }
     let folder: Vec<u8> = dest.to_vec()
+    if there.is_none() && o.mkpath && !o.dry_run {
+        try {
+            // From the current directory, or from the root for an absolute path.
+            let from: Tree = Tree.open(if dest.len() > 0 && dest[0] == '/' { b"/".to_vec() } else { b".".to_vec() })?
+            defer Tree.close(move from)
+            from.follow = !o.confined
+            let made: u64 = make_dirs(mut from, parent_of(bare), r.mask)?
+            if made > 0 && (o.verbose > 0 || o.itemize) {
+                c.inform("created $made ${if made == 1 { "directory" } else { "directories" }} for ${shown(parent_of(bare))}")?
+            }
+        } catch {
+            std.os.Errno { code } => fail Fault.os(EXIT_FILE_SELECT, "can't create the path to ${shown(dest)}", std.os.Errno { code }),
+            Fault { code, message } => fail Fault { code, message },
+        }
+    }
     if there is .Some(m) {
         if !is_dir(m.mode) {
             if many || ends_in_slash {
@@ -173,7 +190,8 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         } catch {
             e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(dest)}", e),
         }
-        if o.verbose > 0 { c.inform("created directory ${shown(dest)}")? }
+        if o.verbose > 0 || o.itemize { c.inform("created directory ${shown(bare)}")? }
+        r.fresh = true
     }
     if r.rename_to.is_some() && folder.is_empty() { folder = if dest.len() > 0 && dest[0] == '/' { b"/".to_vec() } else { b".".to_vec() } }
     if !o.backup_dir.is_empty() {
@@ -251,13 +269,15 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
 /// Whether this process can hand files to group `gid`.
 priv fn Receiver.may_give(r: Receiver, gid: u32) -> bool { r.root || r.groups.contains(gid) }
 
+priv fn same_time(o: Options, a: i64, b: i64) -> bool { a <= b + o.modify_window && b <= a + o.modify_window }
+
 priv fn keeps_time(o: Options, mode: u32) -> bool { o.times && !(is_dir(mode) && o.omit_dir_times) }
 
 /// What differs between an entry and the file that is there.
 priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 {
     let flags: u32 = 0
     if is_reg(e.mode) && e.size != m.size { flags = flags | ITEM_SIZE }
-    if keeps_time(o, e.mode) && e.mtime != m.mtime { flags = flags | ITEM_TIME }
+    if keeps_time(o, e.mode) && !same_time(o, e.mtime, m.mtime) { flags = flags | ITEM_TIME }
     if o.perms && !is_link(e.mode) && (e.mode ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
     if o.group && e.gid != m.gid && r.may_give(e.gid) { flags = flags | ITEM_GROUP }
@@ -285,6 +305,8 @@ priv fn Receiver.look(r: Receiver, mut c: Conn, mut tree: Tree, path: [u8]) -> R
 priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64)
     needs { std.os.Libc, Posix, std.sys.Clock } fails { Fault }
 {
+    // Without its attributes, it's made when something goes inside.
+    if r.list[i].implied && !o.implied_dirs { return }
     let path: Vec<u8> = r.path(i)
     let mode: u32 = r.list[i].mode
     if o.list_only { return list_entry(mut c, r.list[i])? }
@@ -405,7 +427,8 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     let content: bool = e.content
     if there is .Some(m) {
         let flags: u32 = r.differences(o, e, m)
-        if flags != 0 { r.announce(mut c, o, i, flags, Vec.new())? }
+        let told: u32 = if r.fresh && e.is_root() { ITEM_LOCAL | ITEM_NEW } else { flags }
+        if told != 0 { r.announce(mut c, o, i, told, Vec.new())? }
         if !o.dry_run {
             // Work inside needs the owner's permissions, whatever the final ones are.
             let open_mode: u32 = wanted | (if r.root { 0 } else { 0o700 })
@@ -423,7 +446,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         r.announce(mut c, o, i, ITEM_LOCAL | ITEM_NEW, Vec.new())?
         if o.dry_run { return }
         try {
-            make_dirs(mut tree, parent_of(path), r.mask)?
+            let _ = make_dirs(mut tree, parent_of(path), r.mask)?
             let dir = tree.parent(path)?
             dir.mkdir_at_bytes(leaf_of(path), wanted | 0o700)?
             change_owner(dir, leaf_of(path), e, let_owner(r, o, e))?
@@ -444,12 +467,13 @@ priv fn let_owner(r: Receiver, o: Options, e: Entry) -> u32 {
     (if o.owner && r.root { ITEM_OWNER } else { 0 }) | (if o.group && r.may_give(e.gid) { ITEM_GROUP } else { 0 })
 }
 
-/// Creates the directories above an entry that came without them.
-priv fn make_dirs(mut tree: Tree, path: [u8], mask: u32) needs { std.os.Libc } fails { std.os.Errno } {
-    if path.is_empty() || tree.stat(path)?.is_some() { return }
-    make_dirs(mut tree, parent_of(path), mask)?
+/// Creates the directories above an entry that came without them. Answers how many.
+priv fn make_dirs(mut tree: Tree, path: [u8], mask: u32) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if path.is_empty() || tree.stat(path)?.is_some() { return 0 }
+    let above: u64 = make_dirs(mut tree, parent_of(path), mask)?
     let dir = tree.parent(path)?
     dir.mkdir_at_bytes(leaf_of(path), 0o777 & ~mask)?
+    above + 1
 }
 
 /// Makes a symlink, device, pipe or socket under a temporary name and moves it into place.
@@ -463,7 +487,7 @@ priv fn Receiver.place_special(
     let temp: Vec<u8> = r.temp_name(path)
     let e: Entry = r.list[i]
     try {
-        make_dirs(mut tree, parent_of(path), r.mask)?
+        let _ = make_dirs(mut tree, parent_of(path), r.mask)?
         let dir = tree.parent(path)?
         if is_link(e.mode) { make_link(dir, temp, e.target)? } else { make_node(dir, temp, e.mode, make_dev(e.major, e.minor))? }
         let flags: u32 = let_owner(r, o, e) | (if keeps_time(o, e.mode) { ITEM_TIME } else { 0 })
@@ -508,7 +532,7 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     if o.min_size is .Some(least) && size.to_u64() < least { return }
     if there is .Some(m) {
         if is_reg(m.mode) {
-            if o.update && m.mtime > r.list[i].mtime {
+            if o.update && m.mtime > r.list[i].mtime + o.modify_window {
                 if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
                 return
             }
@@ -543,7 +567,7 @@ priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, pat
         }
     }
     if o.size_only { return true }
-    !o.ignore_times && m.mtime == e.mtime
+    !o.ignore_times && same_time(o, m.mtime, e.mtime)
 }
 
 /// Asks for the contents of entry `i`, describing the version that's here.
@@ -643,7 +667,7 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
             let _ = std.os.Libc.fstat(basis_raw, mut size_of_old)?
             basis_size = std.sys.stat_size(size_of_old).to_u64()
         }
-        make_dirs(mut tree, parent_of(path), r.mask)?
+        let _ = make_dirs(mut tree, parent_of(path), r.mask)?
         let flags: i32 = if o.inplace { create_flag() | std.os.o_nofollow() } else { create_new_flags() }
         out_raw = std.os.into_raw(tree.parent(path)?.open_at_bytes(temp, O_WRONLY | flags | cloexec_flag(), 0o600)?)
     } catch { std.os.Errno { code } => { trouble = code } }
@@ -756,6 +780,7 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
     // After the owner: changing it can clear bits of the mode.
     set_open_mode(fd, r.final_mode(o, e, there))?
     if keeps_time(o, e.mode) { set_open_mtime(fd, e.mtime, e.nsec)? }
+    if o.fsync { let _ = std.os.Libc.fsync(fd)? }
     if o.inplace { return }
     if o.backup && there.is_some() { let _ = r.back_up(mut c, o, mut tree, path)? }
     let dir = tree.parent(path)?
@@ -778,7 +803,7 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
         }
         let other = Tree.open(r.backup_root)?
         defer Tree.close(move other)
-        make_dirs(mut other, parent_of(path), r.mask)?
+        let _ = make_dirs(mut other, parent_of(path), r.mask)?
         tree.parent(path)?.rename_at_bytes(leaf_of(path), other.parent(path)?, name)?
         true
     } catch {
@@ -843,7 +868,7 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
     }
     let temp: Vec<u8> = r.temp_name(to)
     try {
-        make_dirs(mut tree, parent_of(to), r.mask)?
+        let _ = make_dirs(mut tree, parent_of(to), r.mask)?
         // Two directories at once, and a tree lends one: the second gets its own.
         let source: std.os.DirFd = tree.parent(from)?.open_dir_at_bytes(b".")?
         defer std.os.DirFd.close_quiet(move source)

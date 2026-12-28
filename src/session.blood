@@ -43,8 +43,9 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         c.protocol = std.num.min(o.protocol, theirs)
     }
     let seed_first: bool = false
-    let kind: HashKind = digest_kind(c.protocol)
-    let zip: Zip = if o.compress { .Zlib } else { .Off }
+    // A choice of the user reaches the server as an option, so there's nothing to agree on.
+    let kind: HashKind = o.sum_choice ?? digest_kind(c.protocol)
+    let zip: Zip = if o.compress { o.zip_choice ?? .Zlib } else { .Off }
     if c.protocol >= 30 {
         let flags: i32 = 0
         if o.server {
@@ -61,16 +62,17 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         seed_first = flags & CF_SEED_FIRST != 0
         c.varint_flags = flags & CF_VARINT != 0
         if c.varint_flags {
-            write_names(mut c, CHECKSUMS)?
-            if o.compress { write_names(mut c, COMPRESSIONS)? }
+            let ask_zip: bool = o.compress && o.zip_choice.is_none()
+            if o.sum_choice.is_none() { write_names(mut c, CHECKSUMS)? }
+            if ask_zip { write_names(mut c, COMPRESSIONS)? }
             c.flush()?
-            kind = match choose(CHECKSUMS, read_names(mut c)?, o.server) {
+            if o.sum_choice.is_none() { kind = match choose(CHECKSUMS, read_names(mut c)?, o.server) {
                 "xxh64" => .Xxh64,
                 "md5" => .Md5,
                 "md4" => .Md4,
                 _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no checksum in common"),
-            }
-            if o.compress {
+            } }
+            if ask_zip {
                 zip = match choose(COMPRESSIONS, read_names(mut c)?, o.server) {
                     "zstd" => .Zstd,
                     "zlibx" => .Zlibx,
@@ -94,7 +96,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     let client_too: bool = c.protocol >= 30 || (o.remove_source && client_receives)
     if o.server || client_too { c.start_mux_out() }
     if !o.server || client_too { c.start_mux_in()? }
-    Seeding { kind, seed, seed_first, zip }
+    Seeding { kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
 }
 
 priv fn write_names(mut c: Conn, names: str) needs { std.os.Libc } fails { Fault } {
