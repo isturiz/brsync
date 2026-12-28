@@ -21,6 +21,8 @@ pub struct Deflater {
     priv head: Vec<u64>
     priv prev: Vec<u64>
     priv chain: u64
+    /// Pass everything through as it is, for data that wouldn't shrink.
+    pub plain: bool
     priv acc: u64
     priv acc_bits: u32
     /// Literals as themselves; matches as length and distance above bit 16.
@@ -36,6 +38,7 @@ pub fn Deflater.new(level: u8) -> Deflater {
         head: std.Vec.filled(1u64 << HASH_BITS, 0u64),
         prev: std.Vec.filled(HISTORY, 0u64),
         chain: chains[std.num.min(level.to_u64(), 9)],
+        plain: false,
         acc: 0,
         acc_bits: 0,
         symbols: Vec.new(),
@@ -95,6 +98,7 @@ priv fn Deflater.index(mut d: Deflater, from: u64, to: u64) {
 
 /// Compresses `data` into `d.out`. The last bits wait for more data or a flush.
 pub fn Deflater.push(mut d: Deflater, data: [u8]) {
+    if d.plain { return d.store(data) }
     let at: u64 = 0
     while at < data.len() {
         let end: u64 = std.num.min(at + BLOCK_IN, data.len())
@@ -102,6 +106,21 @@ pub fn Deflater.push(mut d: Deflater, data: [u8]) {
         d.find_matches(from)
         d.write_block()
         at = end
+    }
+}
+
+/// Blocks that aren't compressed. They don't become history, so a stream is plain from its start
+/// to its end or not at all.
+priv fn Deflater.store(mut d: Deflater, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let len: u64 = std.num.min(data.len() - at, 65535)
+        d.bits(0, 3)
+        if d.acc_bits > 0 { d.bits(0, 8 - d.acc_bits) }
+        d.bits(len.to_u32(), 16)
+        d.bits(0xffff - len.to_u32(), 16)
+        d.out.push_bytes(data[at..at + len])
+        at += len
     }
 }
 

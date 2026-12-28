@@ -2,6 +2,8 @@
 namespace brsync
 
 priv const GREETING: str = "@RSYNCD: "
+priv const EARLY_INPUT: str = "#early_input="
+priv const EARLY_MAX: u64 = 5120
 
 /// Longest line either side has a reason to send before the binary part.
 priv const LINE_MAX: u64 = 4096
@@ -34,6 +36,7 @@ priv fn greet(mut c: Conn, protocol: i32) needs { std.os.Libc } fails { Fault } 
     let theirs: u64 = std.num.parse_u64(rest[0..end]) ?? 0
     if theirs < PROTOCOL_MIN.to_u64() { fail Fault.new(EXIT_PROTOCOL, "the other side speaks a protocol too old: $line") }
     c.protocol = std.num.min(protocol.to_u64(), theirs).to_i32()
+    c.their_protocol = std.num.min(theirs, 255).to_i32()
 }
 
 /// The answer to a daemon's challenge: a digest of the password and it, in base64.
@@ -79,7 +82,7 @@ pub fn parse_socket_options(text: str) -> Vec<SocketOption> fails { Fault } {
     out
 }
 
-priv fn connect(host: str, port: u16, o: Options) -> i32 needs { std.os.Libc, std.sys.Dns } fails { Fault } {
+priv fn connect(host: str, port: u16, o: Options) -> (i32, str) needs { std.os.Libc, std.sys.Dns } fails { Fault } {
     let name: str = if host.len() > 2 && host.byte(0) == '[' { host[1..host.len() - 1].clone() } else { host.clone() }
     let found: Vec<str> = try { std.sys.Dns.resolve(name)? } catch { e => fail Fault.new(EXIT_SOCKET, "can't find $name: $e") }
     let last: i32 = std.os.ECONNREFUSED
@@ -90,7 +93,7 @@ priv fn connect(host: str, port: u16, o: Options) -> i32 needs { std.os.Libc, st
         try {
             let fd: std.os.Fd = std.os.tcp_connect_addr(addr, patience)?
             for s in o.socket_options { std.os.set_option(fd, s.level, s.name, s.value) ?? () }
-            return std.os.into_raw(fd)
+            return (std.os.into_raw(fd), text.clone())
         } catch { std.os.Errno { code } => { last = code } }
     }
     if o.connect_timeout > 0 && last == std.os.ETIMEDOUT { fail Fault.new(EXIT_CONNECT_TIMEOUT, "$name port $port didn't answer in time") }
@@ -128,16 +131,28 @@ pub fn run_with_daemon(
     let user: str = std.os.env("USER") ?? std.os.env("LOGNAME") ?? "nobody"
     for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
     if at > 1 { user = address[0..at - 1].clone() }
-    let fd: i32 = connect(address[at..address.len()], port, o)?
-    let c = Conn.new(fd, fd)
-    c.deadline = deadline
+    let c = Conn.new(-1, -1)
     c.log.setup(o)
+    let host: str = address[at..address.len()].clone()
+    if o.debug.connect > 0 { c.log.say("opening tcp connection to $host port $port\n") }
+    let (fd, where) = connect(host, port, o)?
+    if o.debug.connect > 1 { c.log.say("Connected to $host ($where)\n") }
+    c.use_socket(fd)
+    c.deadline = deadline
     set_nonblocking(fd)
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
     greet(mut c, o.protocol)?
 
+    if !o.early_input.is_empty() {
+        let data: Vec<u8> = try { read_file(o.early_input)? } catch { e => fail Fault.os(EXIT_START, "can't read ${shown(o.early_input)}", e) }
+        if data.len() > EARLY_MAX { fail Fault.new(EXIT_START, "${shown(o.early_input)} has more than $EARLY_MAX bytes") }
+        if !data.is_empty() {
+            c.write("$EARLY_INPUT${data.len()}\n")?
+            c.write(data)?
+        }
+    }
     let first: Vec<u8> = far_paths[0].clone()
     let module: [u8] = first[0..std.bytes.find_byte(first, 0, first.len(), '/')]
     c.write(module)?
@@ -161,6 +176,7 @@ pub fn run_with_daemon(
     let args: Vec<Vec<u8>> = o.server_args(sending)
     args.push(b".".to_vec())
     for p in far_paths { args.push(p.clone()) }
+    if o.debug.cmd > 0 { c.log.say("sending daemon args: ${command_text(args)}\n") }
     let stop: [u8] = if c.protocol >= 30 { "\0" } else { "\n" }
     for a in args {
         c.write(a)?
@@ -328,6 +344,13 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     c.timeout_ms = 60_000
     greet(mut c, PROTOCOL_MAX)?
     let wanted: str = c.read_line()?
+    if wanted.starts_with(EARLY_INPUT) {
+        // It's for a script that runs early, and there isn't one.
+        let len: u64 = std.num.parse_u64(wanted[EARLY_INPUT.len()..wanted.len()]) ?? 0
+        if len == 0 || len > EARLY_MAX { return refuse(mut c, "invalid early_input length")? }
+        let _ = c.take(len)?
+        wanted = c.read_line()?
+    }
     if !config.motd.is_empty() {
         let motd: Vec<u8> = read_file(config.motd) ?? Vec.new<u8>()
         if !motd.is_empty() { c.write(motd)?; c.write("\n")? }

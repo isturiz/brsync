@@ -74,6 +74,18 @@ pub fn quote_for_shell(arg: [u8], is_path: bool) -> Vec<u8> {
     out
 }
 
+/// A command for people to read, with quotes around what a shell might take apart.
+pub fn command_text(argv: Vec<Vec<u8>>) -> str {
+    let plain: [u8] = b"-_./:=+,@%^~"
+    let words: Vec<str> = []
+    for arg in argv {
+        let safe: bool = !arg.is_empty()
+        for b in arg { if !std.text.is_ascii_alnum(b) && std.bytes.find_byte(plain, 0, 9, b) == 9 { safe = false } }
+        words.push(if safe { shown(arg) } else { "\"${shown(arg)}\"" })
+    }
+    "${std.text.join(words, " ")}  (${argv.len()} args)"
+}
+
 /// A process on the other end of the connection.
 pub struct Peer { pid: i32, pub in_fd: i32, pub out_fd: i32 }
 
@@ -219,7 +231,10 @@ pub fn run_client(mut o: Options) -> u8
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
         if dest is .Local { path } { far_paths.push(path.clone()) }
     }
-    for a in o.server_args(sending) { argv.push(if quoted { quote_for_shell(a, false) } else { a.clone() }) }
+    let args: Vec<Vec<u8>> = o.server_args(sending)
+    // --debug is for this side alone, and here this side is both.
+    if !(far is .Shell) && !o.debug_words.is_empty() { args.push(std.bytes.of_str("--debug=${std.text.join(o.debug_words, ",")}")) }
+    for a in args { argv.push(if quoted { quote_for_shell(a, false) } else { a.clone() }) }
     argv.push(b".".to_vec())
     for p in far_paths {
         let path: Vec<u8> = if p.is_empty() { b".".to_vec() } else { p.clone() }
@@ -230,6 +245,7 @@ pub fn run_client(mut o: Options) -> u8
     let c: Conn = Conn.new(peer.in_fd, peer.out_fd)
     c.deadline = deadline
     c.log.setup(o)
+    if far is .Shell && o.debug.cmd > 0 { c.log.say("opening connection using: ${command_text(argv)}\n") }
     // Only now: a child would inherit that these signals don't end it.
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
@@ -287,6 +303,9 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
     c.quiet = o.quiet
     c.info = o.info
+    c.debug = o.debug
+    c.max_alloc = o.max_alloc
+    c.log.hold = o.hold_output
     c.bwlimit = o.bwlimit
     c.progress.on = o.info.progress > 0
     c.progress.whole = o.info.progress > 1
@@ -295,18 +314,20 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     o.sender = sending
     try {
         let seeding: Seeding = handshake(mut c, o, greeted)?
+        if o.skips_compression() && seeding.zip is .Zstd { warn(mut c, "--skip-compress has no effect with zstd: use --compress-choice=zlibx")? }
         c.log.keep(if sending { "building file list" } else { "receiving file list" })
         if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
         c.hang_up()?
     } catch {
         Fault { code, message } => {
             c.log.keep("brsync: $message")
+            c.log.release()
             fail Fault { code, message }
         },
     }
     // The other side did the deleting, and may have said how much.
     if sending { totals.deleted = c.peer_deleted ?? c.heard_deleted }
-    summarize(c, o, totals, std.sys.Clock.now() - start)
+    summarize(mut c, o, totals, std.sys.Clock.now() - start)
     exit_code(c)
 }
 
@@ -321,7 +342,7 @@ pub fn bytes_text(x: u64, human: bool) -> str {
     "${x / scale}.${pad2(hundredths)}${units[at]}"
 }
 
-priv fn summarize(c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.os.Libc } {
+priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.os.Libc } {
     let out: str = c.progress.ending()
     if o.info.stats > 1 {
         out.push("\nNumber of files: ${t.kinds.text()}\n")
@@ -347,6 +368,7 @@ priv fn summarize(c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.os.L
         c.log.keep("sent ${c.bytes_out} bytes  received ${c.bytes_in} bytes  total size ${t.size}")
     }
     if out != "" { c.log.say(out) }
+    c.log.release()
 }
 
 priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
@@ -380,6 +402,8 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
         if paths.is_empty() { paths.push(b".".to_vec()) }
         c.bwlimit = o.bwlimit
         c.info = o.info
+        c.debug = o.debug
+        c.max_alloc = o.max_alloc
         c.log.setup(o)
         let seeding: Seeding = handshake(mut c, o, greeted)?
         if refusal != "" { fail Fault.new(EXIT_SYNTAX, refusal) }

@@ -59,9 +59,10 @@ pub fn TokenWriter.new(zip: Zip, level: u8) -> TokenWriter {
     t
 }
 
-/// Call before each file.
-pub fn TokenWriter.begin(mut t: TokenWriter) {
-    if !t.zlib.is_empty() { t.zlib[0].reset() }
+/// Call before each file. One that is `packed` already isn't compressed again, which only zlib
+/// allows: with zstd all files share a stream.
+pub fn TokenWriter.begin(mut t: TokenWriter, packed: bool) {
+    if !t.zlib.is_empty() { t.zlib[0].reset(); t.zlib[0].plain = packed }
     t.run_start = 0
     t.run_len = 0
     t.run_end = 0

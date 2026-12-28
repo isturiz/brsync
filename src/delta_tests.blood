@@ -56,6 +56,7 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) ->
     let answer = Conn.new(-1, wire_fd.borrow().raw_fd())
     let writer = TokenWriter.new(zip, 6)
     let source = FileWindow.new(new_fd.borrow().raw_fd(), new.len())
+    writer.begin(false)
     let stats = send_delta(mut answer, mut source, sums, seeding, mut writer, forward, .Off)?
     answer.flush()?
     let reply: Vec<u8> = std.sys.Fs.read(wire)?

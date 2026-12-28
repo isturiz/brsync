@@ -11,6 +11,8 @@ pub const EXIT_FILE_IO: u8 = 11
 pub const EXIT_STREAM: u8 = 12
 pub const EXIT_IPC: u8 = 14
 pub const EXIT_SIGNAL: u8 = 20
+/// `--max-alloc` was reached.
+pub const EXIT_MEMORY: u8 = 22
 pub const EXIT_PARTIAL: u8 = 23
 pub const EXIT_VANISHED: u8 = 24
 pub const EXIT_DEL_LIMIT: u8 = 25

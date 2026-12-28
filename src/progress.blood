@@ -41,7 +41,7 @@ pub fn Conn.show_progress(mut c: Conn, file_done: u64, file_size: u64, last: boo
         if !whole { c.progress.started = 0 }
         line.push(" (xfr#${c.progress.files}, to-chk=${c.progress.left}/${c.progress.total_files})${if whole { "" } else { "\n" }}")
     }
-    write_fully(c.log.out_fd, line)
+    c.log.put(line)
 }
 
 /// Ends the line that `--info=progress2` keeps redrawing.

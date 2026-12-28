@@ -1,6 +1,15 @@
 /// What is told, in what form, and where: `--info`, `--out-format`, `--log-file` and the like.
 namespace brsync
 
+/// `name2` as a subject in lower case and a level, which is 1 when it isn't given.
+priv fn subject_of(word: str) -> (str, u8) {
+    let digits: u64 = word.len()
+    while digits > 0 && word.byte(digits - 1) >= '0' && word.byte(digits - 1) <= '9' { digits -= 1 }
+    let level: u8 = if digits == word.len() { 1 } else { std.num.min(std.num.parse_u64(word[digits..word.len()]) ?? 9, 9).to_u8() }
+    let subject: str = word[0..digits].clone()
+    (std.text.ascii_lower_str(subject), level)
+}
+
 /// How much to say about each subject. Zero is nothing.
 @derive(Copy, Eq, Show)
 pub struct Info {
@@ -27,11 +36,7 @@ pub fn Info.of(verbose: u32) -> Info {
 pub fn Info.change(mut i: Info, text: str) fails { Fault } {
     for part in text.split(",") {
         let word: str = part.clone()
-        let digits: u64 = word.len()
-        while digits > 0 && word.byte(digits - 1) >= '0' && word.byte(digits - 1) <= '9' { digits -= 1 }
-        let level: u8 = if digits == word.len() { 1 } else { std.num.min(std.num.parse_u64(word[digits..word.len()]) ?? 9, 9).to_u8() }
-        let subject: str = word[0..digits].clone()
-        let lower: str = std.text.ascii_lower_str(subject).clone()
+        let (lower, level) = subject_of(word)
         match lower {
             "backup" => i.backup = level,
             "del" => i.del = level,
@@ -87,10 +92,80 @@ NONE       none of them
 -v means DEL,NAME,STATS,SYMSAFE and -vv adds BACKUP,NAME2,REMOVE,SKIP.
 """
 
+/// How much to say about what goes on inside, as `--debug` takes it.
+@derive(Copy, Eq, Show)
+pub struct Debug {
+    pub backup: u8 = 0
+    pub cmd: u8 = 0
+    pub connect: u8 = 0
+    pub del: u8 = 0
+    pub filter: u8 = 0
+    pub fuzzy: u8 = 0
+    pub nstr: u8 = 0
+    pub proto: u8 = 0
+}
+
+/// What `-vv` and more turn on, as in stock rsync.
+pub fn Debug.of(verbose: u32) -> Debug {
+    let d = Debug {}
+    if verbose >= 2 { d.cmd = 1; d.connect = 1; d.del = 1; d.filter = 1 }
+    if verbose >= 3 { d.backup = 1; d.connect = 2; d.del = 2; d.filter = 2; d.fuzzy = 1 }
+    if verbose >= 4 { d.proto = 1 }
+    d
+}
+
+pub fn Debug.change(mut d: Debug, text: str) fails { Fault } {
+    for part in text.split(",") {
+        let word: str = part.clone()
+        let (lower, level) = subject_of(word)
+        match lower {
+            "backup" => d.backup = level,
+            "cmd" => d.cmd = level,
+            "connect" => d.connect = level,
+            "del" => d.del = level,
+            "filter" => d.filter = level,
+            "fuzzy" => d.fuzzy = level,
+            "nstr" => d.nstr = level,
+            "proto" => d.proto = level,
+            // They tell about the insides of stock rsync, which brsync doesn't share.
+            "acl" | "bind" | "chdir" | "deltasum" | "dup" | "exit" | "flist" | "genr" | "hash" | "hlink" | "iconv" | "io"
+                | "own" | "recv" | "send" | "time" => {},
+            "all" => d = Debug { backup: level, cmd: level, connect: level, del: level, filter: level, fuzzy: level, nstr: level, proto: level },
+            "none" => d = Debug {},
+            _ => fail Fault.new(EXIT_SYNTAX, "Unknown --debug item: \"$word\""),
+        }
+    }
+}
+
+pub const DEBUG_HELP: str = """
+Use OPT or OPT1 for level 1 output, OPT2 for level 2, etc.; OPT0 silences.
+
+BACKUP     where the old version of a file goes
+CMD        the command that starts the other side
+CONNECT    connections to a daemon (2 says to which address)
+DEL        2) each directory that's looked through for files to delete
+FILTER     which rule hides, shows or protects a file
+FUZZY      the file that --fuzzy starts from
+NSTR       the checksum and the compression agreed on
+PROTO      the protocol of each side
+
+ACL, BIND, CHDIR, DELTASUM, DUP, EXIT, FLIST, GENR, HASH, HLINK, ICONV, IO, OWN,
+RECV, SEND and TIME are accepted, but they're about the insides of stock rsync
+and brsync has nothing to say there.
+ALL        all of them
+NONE       none of them
+
+-vv means CMD,CONNECT,DEL,FILTER, -vvv adds BACKUP,CONNECT2,DEL2,FUZZY and -vvvv
+adds PROTO. It isn't passed on to the other side: use -M--debug=... for that.
+"""
+
 pub struct Logger {
     /// Standard output, or standard error for `--stderr=all`.
     pub out_fd: i32
     pub file_fd: i32
+    /// `--outbuf=B`: keep the output until there's this much, or it's over.
+    pub hold: bool
+    held: std.bytes.Bytes
     pub out_format: str
     pub file_format: str
     /// `-8`: only escape control characters.
@@ -107,7 +182,7 @@ pub struct Logger {
 
 pub fn Logger.new() -> Logger {
     Logger {
-        out_fd: 1, file_fd: -1, out_format: "%n%L", file_format: "%i %n%L", raw_names: false,
+        out_fd: 1, file_fd: -1, hold: false, held: std.bytes.Bytes.new(), out_format: "%n%L", file_format: "%i %n%L", raw_names: false,
         roots: Vec.new(), base: 0, zone: 0, pid: 0, keeps_deletions: true,
     }
 }
@@ -172,9 +247,22 @@ pub fn Logger.keep(l: Logger, text: [u8]) needs { std.os.Libc } {
     write_fully(l.file_fd, out)
 }
 
-/// Prints for the user, and keeps it.
-pub fn Logger.say(l: Logger, text: [u8]) needs { std.os.Libc } {
-    write_fully(l.out_fd, text)
+/// Prints for the user.
+pub fn Logger.put(mut l: Logger, text: [u8]) needs { std.os.Libc } {
+    if !l.hold { return write_fully(l.out_fd, text) }
+    l.held.push_bytes(text)
+    if l.held.len() >= 4096 { l.release() }
+}
+
+/// Prints what `hold` kept back.
+pub fn Logger.release(mut l: Logger) needs { std.os.Libc } {
+    write_fully(l.out_fd, l.held)
+    l.held.clear()
+}
+
+/// Prints for the user, and adds it to the log file.
+pub fn Logger.say(mut l: Logger, text: [u8]) needs { std.os.Libc } {
+    l.put(text)
     l.keep(text)
 }
 

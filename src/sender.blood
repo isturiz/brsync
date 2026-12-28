@@ -87,6 +87,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             if asks { w.extras.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
             write_sum_head(mut c, sums)?
             let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
+            out.begin(is_packed(e.name, o.packed))
             let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace, append)?
             if source.damaged {
                 c.io_error = c.io_error | IOERR_GENERAL

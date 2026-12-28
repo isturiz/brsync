@@ -137,7 +137,19 @@ pub struct Options {
     /// What `--info` asked for, in order, and the part of it the other side has to know.
     priv info_words: Vec<str>
     priv info_asked: Vec<(str, u8)>
-    pub info_help: bool
+    /// What `--info=help` or `--debug=help` is to print.
+    pub help_on: str
+    pub debug: Debug
+    /// What `--debug` asked for, for this side alone.
+    pub debug_words: Vec<str>
+    pub hold_output: bool
+    /// `--skip-compress`, if it was given.
+    pub packed: Vec<Vec<u8>>
+    priv packed_text: Option<Vec<u8>>
+    /// The most that something the other side sends may take up, and how the user wrote it.
+    pub max_alloc: u64
+    priv max_alloc_text: str
+    pub early_input: Vec<u8>
     pub out_format: Option<str>
     pub log_file: Vec<u8>
     pub log_file_format: Option<str>
@@ -201,7 +213,7 @@ pub fn Options.new() -> Options {
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
-        info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), info_help: false, out_format: .None, log_file: Vec.new(), log_file_format: .None,
+        info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), help_on: "", debug: Debug {}, debug_words: Vec.new(), hold_output: false, packed: Vec.new(), packed_text: .None, max_alloc: 1 << 30, max_alloc_text: "", early_input: Vec.new(), out_format: .None, log_file: Vec.new(), log_file_format: .None,
         raw_names: false, all_to_stderr: false, family: .None, connect_timeout: 0, socket_options: Vec.new(), stop_after: 0, stop_at: "",
         human: false, list_only: false, remove_source: false, server: false, sender: false,
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
@@ -309,6 +321,8 @@ How to transfer
   -W, --whole-file         don't look for differences inside files
   -y, --fuzzy              start from a similar file when there's none by that name
   -B, --block-size=SIZE    fix the block size
+      --skip-compress=LIST suffixes of files that zlib is to leave as they are: gz/mp[34]
+      --max-alloc=SIZE     the most memory to give something the other side sends
       --bwlimit=RATE       KiB per second
       --timeout=SECONDS    give up when nothing arrives
       --contimeout=SECONDS give up when a daemon doesn't answer
@@ -321,6 +335,7 @@ How to transfer
       --sockopts=OPTIONS   set options such as SO_SNDBUF=65536 on a daemon connection
   -4, --ipv4               only connect over IPv4
   -6, --ipv6               only connect over IPv6
+      --early-input=FILE   send FILE to the daemon's early exec script
       --password-file=FILE read the daemon password from FILE
 
 Output
@@ -329,10 +344,11 @@ Output
   -i, --itemize-changes    say what changed in each file; -ii lists the others too
       --out-format=FORMAT  what to say of each file, with %i %n %L %f %l %o and others
       --info=SUBJECTS      choose what to tell; see --info=help
+      --debug=SUBJECTS     tell why and how; see --debug=help
       --log-file=FILE      keep a record of what's done
       --log-file-format=FORMAT  what it says of each file
       --stderr=MODE        errors, client or all: what goes to standard error
-      --outbuf=MODE        N or L: lines are never held back
+      --outbuf=MODE        N or L: print each line at once; B: in blocks
   -8, --8-bit-output       don't escape names that aren't UTF-8
   -h, --human-readable     sizes with units
   -P                       same as --partial --progress
@@ -397,7 +413,7 @@ priv fn takes_value(name: str) -> bool {
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
             | "partial-dir" | "temp-dir" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
-            | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
+            | "skip-compress" | "max-alloc" | "early-input" | "compress-threads" | "zt" | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
 }
@@ -510,7 +526,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         match name {
             // "-" is the connection. Anything else would be a file of the daemon's machine.
             "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" | "log-file" =>
+            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" | "log-file" | "early-input" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -574,21 +590,27 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             "md4" => .Some(.Md4),
             _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown checksum: $text (there are xxh64, md5 and md4)"),
         },
-        "info" => if text == "help" { o.info_help = true } else { o.info_words.push(text) },
-        // It tunes what a client prints. A server has nothing to print.
-        "debug" => if !o.server { fail Fault.new(EXIT_SYNTAX, "--debug isn't supported") },
+        "info" => if text == "help" { o.help_on = INFO_HELP } else { o.info_words.push(text) },
+        "debug" => if text == "help" { o.help_on = DEBUG_HELP } else { o.debug_words.push(text) },
         "log-file" => o.log_file = value.to_vec(),
         "log-file-format" => { check_format(text)?; o.log_file_format = .Some(text) },
         "outbuf" => match std.text.ascii_lower_str(text) {
-            "n" | "none" | "l" | "line" => {},
-            "b" | "block" | "f" | "full" => fail Fault.new(EXIT_UNSUPPORTED, "--outbuf=$text isn't supported: lines are never held back"),
-            _ => fail Fault.new(EXIT_SYNTAX, "--outbuf takes N or L, not \"$text\""),
+            // Output leaves in whole lines anyway.
+            "n" | "none" | "l" | "line" => o.hold_output = false,
+            "b" | "block" | "f" | "full" => o.hold_output = true,
+            _ => fail Fault.new(EXIT_SYNTAX, "--outbuf takes N, L or B, not \"$text\""),
         },
         "stderr" => match text {
             "errors" | "e" | "client" | "c" => o.all_to_stderr = false,
             "all" | "a" => o.all_to_stderr = true,
             _ => fail Fault.new(EXIT_SYNTAX, "--stderr takes errors, client or all, not \"$text\""),
         },
+        "skip-compress" => { o.packed = parse_suffixes(value); o.packed_text = .Some(value.to_vec()) },
+        "compress-threads" | "zt" => if number(name, text)? > 1 {
+            fail Fault.new(EXIT_UNSUPPORTED, "--$name=$text isn't supported: files are compressed in one thread")
+        },
+        "max-alloc" => o.limit_memory(text)?,
+        "early-input" => o.early_input = value.to_vec(),
         "contimeout" => o.connect_timeout = number(name, text)?,
         "sockopts" => o.socket_options = parse_socket_options(text)?,
         "stop-after" | "time-limit" => {
@@ -625,6 +647,18 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         _ => {},
     }
 }
+
+/// `--max-alloc`: zero is no limit.
+pub fn Options.limit_memory(mut o: Options, text: str) fails { Fault } {
+    let size: u64 = parse_size(text)?
+    if size != 0 && size < 1 << 20 { fail Fault.new(EXIT_SYNTAX, "--max-alloc=$text is too small: 1M is the least, and 0 is no limit") }
+    o.max_alloc = if size == 0 { std.u64.MAX } else { size }
+    o.max_alloc_text = text.clone()
+}
+
+pub fn Options.skips_compression(o: Options) -> bool { !o.packed.is_empty() }
+
+pub fn Options.limits_memory(o: Options) -> bool { o.max_alloc_text != "" }
 
 /// A map only makes sense when owners are kept, so it turns that on.
 priv fn Options.map_ids(mut o: Options, kind: IdKind, map: str) fails { Fault } {
@@ -778,7 +812,9 @@ priv fn Options.settle_info(mut o: Options) fails { Fault } {
     o.info = implied
     for words in o.info_words { o.info.change(words)? }
     o.info_asked = o.info.unlike(implied)
-    if o.quiet { o.info = Info { nonreg: 0 } }
+    o.debug = Debug.of(o.verbose)
+    for words in o.debug_words { o.debug.change(words)? }
+    if o.quiet { o.info = Info { nonreg: 0 }; o.debug = Debug {} }
 }
 
 /// Whether files may be reached through symlinks on the sending side.
@@ -868,6 +904,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
             out.push(dir.clone())
         }
     } else {
+        if o.packed_text is .Some(list) { out.push(join_bytes(b"--skip-compress=", list)) }
         if !(o.delete is .Never) { out.push(b"--delete".to_vec()) }
         // The names follow over the connection.
         if !o.files_from.is_empty() { out.push(b"--files-from=-".to_vec()); out.push(b"--from0".to_vec()) }
@@ -890,6 +927,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if sending && o.modify_window > 0 { out.push(std.bytes.of_str("--modify-window=${o.modify_window}")) }
     if o.compress && o.compress_level != 6 { out.push(std.bytes.of_str("--compress-level=${o.compress_level}")) }
     if o.checksum_seed != 0 { out.push(std.bytes.of_str("--checksum-seed=${o.checksum_seed}")) }
+    // The other side has this limit already, and an old one may not know the option.
+    if o.max_alloc != 1 << 30 { out.push(std.bytes.of_str("--max-alloc=${o.max_alloc_text}")) }
     let words: Vec<str> = []
     for (subject, level) in o.info_asked {
         let there: bool = match subject {

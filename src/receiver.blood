@@ -817,7 +817,10 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
             .Nowhere => {
                 flags = flags | ITEM_NEW
                 if o.fuzzy && !r.whole_file {
-                    if r.find_similar(mut tree, path, size, r.list[i].mtime) is .Some(name) { r.basis_of.insert(i, .Similar { name }) }
+                    if r.find_similar(mut tree, path, size, r.list[i].mtime) is .Some(name) {
+                        if c.debug.fuzzy > 0 { c.inform("fuzzy basis selected for ${shown(path)}: ${shown(name)}")? }
+                        r.basis_of.insert(i, .Similar { name })
+                    }
                 }
             },
         }
@@ -1344,6 +1347,7 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
             return false
         },
     }
+    if c.debug.backup > 0 { c.inform("make_backup: RENAME ${shown(path)} successful.")? }
     if o.info.backup > 0 {
         let where: Vec<u8> = if r.backup_root.is_empty() { path.clone() } else { join_path(r.backup_root, path) }
         c.inform("backed up ${shown(path)} to ${shown(where)}${shown(o.suffix)}")?
@@ -1447,14 +1451,17 @@ priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
         return
     }
     let dir: Vec<u8> = r.list[i].name.clone()
+    if c.debug.del > 1 { c.inform("delete_in_dir(${shown(dir)})")? }
     let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => return }
     names.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.bytes.cmp(b.name, a.name) }
     r.filter.enter(mut tree, dir)?
     for item in names {
         let path: Vec<u8> = join_path(dir, item.name)
-        if r.names.contains(path) { continue }
+        // The rules don't matter for what stays, but whoever debugs them wants to hear.
+        let stays: bool = r.names.contains(path)
+        if stays && c.debug.filter == 0 { continue }
         let m: Meta = (try { tree.stat(path)? } catch { std.os.Errno { .. } => .None }) ?? continue
-        if r.filter.excludes(path, is_dir(m.mode), .Receiving) { continue }
+        if c.filtered(r.filter, path, is_dir(m.mode), .Receiving)? || stays { continue }
         let _ = r.remove(mut c, o, mut tree, path, m, true)?
     }
 }
@@ -1475,7 +1482,7 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         for item in names {
             let below: Vec<u8> = join_path(path, item.name)
             let inner: Meta = (try { tree.stat(below)? } catch { std.os.Errno { .. } => .None }) ?? continue
-            if r.filter.excludes(below, is_dir(inner.mode), .Doomed) { empty = false; continue }
+            if c.filtered(r.filter, below, is_dir(inner.mode), .Doomed)? { empty = false; continue }
             if !r.remove(mut c, o, mut tree, below, inner, true)? { empty = false }
         }
         if !empty {

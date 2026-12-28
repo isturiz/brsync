@@ -1,0 +1,37 @@
+/// `--skip-compress`: files that are compressed already, which only cost time to compress again.
+namespace brsync
+
+/// Reads `gz/mp[34]/7z`: suffixes without their dot, where brackets hold a choice of letters and
+/// nothing else is special. Answers them as patterns for `wild_match`.
+pub fn parse_suffixes(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let one: Vec<u8> = []
+    for i in 0..=text.len() {
+        if i == text.len() || text[i] == '/' {
+            if !one.is_empty() { out.push(std.mem.take(mut one)) }
+            continue
+        }
+        if text[i] == '*' || text[i] == '?' || text[i] == '\\' { one.push('\\') }
+        one.push(std.text.ascii_lower(text[i]))
+    }
+    out
+}
+
+/// Whether what follows some dot of the name is one of `suffixes`, in either case.
+pub fn is_packed(name: [u8], suffixes: Vec<Vec<u8>>) -> bool {
+    if suffixes.is_empty() { return false }
+    let leaf: Vec<u8> = [std.text.ascii_lower(b) for b in leaf_of(name)]
+    for at in 1..leaf.len() {
+        if leaf[at] != '.' { continue }
+        for s in suffixes { if wild_match(s, leaf[at + 1..leaf.len()]) { return true } }
+    }
+    false
+}
+
+test "suffixes that aren't worth compressing" {
+    let list: Vec<Vec<u8>> = parse_suffixes(b"gz/mp[34]//tar.xz/c*")
+    assert list.len() == 4
+    for name in ["a.gz", "d.d/x.mp3", "x.MP4", "b.tar.xz", "x.1.gz", "f.c*"] { assert is_packed(std.bytes.of_str(name), list) }
+    for name in ["gz", ".gz", "a.gzz", "x.mp5", "b.xz", "d.gz/x", "f.cc", "a.gz.txt"] { assert !is_packed(std.bytes.of_str(name), list) }
+    assert !is_packed(b"a.gz", parse_suffixes(b""))
+}

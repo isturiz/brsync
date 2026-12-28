@@ -770,6 +770,41 @@ def told_unsafe(s, d): basic(s); os.unlink(f"{s}/dangling"); write(f"{s}/../out"
 @told("-a --safe-links --info=name")
 def told_ignored_links(s, d): basic(s); os.symlink("/etc/hosts", f"{s}/unsafe")
 
+def screened(s, d):
+    for f in ("a.o", "b.txt", "d/c.o", "d/obj/z", "d/k", "keep/m.o", "v/p.q"): write(f"{s}/{f}", f)
+    write(f"{s}/v/.r", "- *.q\n+ p.txt\n- /k\n"); write(f"{s}/d/.r", "- c.o\n+ k\n"); os.symlink("b.txt", f"{s}/ln.o"); os.mkfifo(f"{s}/ff.o")
+    shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True, copy_function=lambda a, b: stat.S_ISFIFO(os.lstat(a).st_mode) or shutil.copy2(a, b, follow_symlinks=False), ignore=lambda b, n: ["ff.o"])
+    write(f"{d}/gone/q.o"); write(f"{d}/gone/r"); write(f"{d}/a2.o")
+
+DEBUG_FILTER = ["-a", "--delete", "--debug=filter", "-M--debug=filter"]
+
+@told(DEBUG_FILTER + ["--filter=+ /keep/*.o", "--filter=- *.o", "--filter=P /gone/r", "--filter=- /d/obj/", "--filter=H b.*"])
+def told_rules(s, d): screened(s, d)
+
+@told(DEBUG_FILTER + ["--filter=S *.txt", "--filter=R *.o", "--filter=: .r", "--filter=-! */"])
+def told_rules_per_directory(s, d): screened(s, d)
+
+@told(DEBUG_FILTER + ["-C"])
+def told_rules_of_cvs(s, d): screened(s, d)
+
+@told(DEBUG_FILTER + ["--exclude-from=NAMES"], files_from="*.o\n# a comment\n/d/k\nd/obj/***\n")
+def told_rules_from_file(s, d): screened(s, d)
+
+@told("-avv --delete --exclude=*.o --exclude=**/obj")
+def told_rules_with_names(s, d): screened(s, d)
+
+@told("-aq --debug=filter --exclude=*.o")
+def untold_rules(s, d): screened(s, d)
+
+@told("-a --debug=nosuch")
+def unknown_debug_subject(s, d): basic(s)
+
+@told("-a --debug=hash,time2,filter0,none")
+def told_no_insides(s, d): basic(s)
+
+@told("-a --debug=fuzzy -M--debug=fuzzy --fuzzy --no-whole-file")
+def told_fuzzy(s, d): write(f"{s}/data-1.txt", text(50_000)); write(f"{d}/data-0.txt", text(49_000), T0 - 5)
+
 @told("-rlt")
 def told_special(s, d): basic(s); os.mkfifo(f"{s}/pipe")
 
@@ -840,6 +875,44 @@ def connect_timeout_without_daemon(s, d): basic(s)
 def unknown_subject(s, d): basic(s)
 
 
+PACKED = ["-az", "--skip-compress=gz/mp[34]/txt"]
+
+@scenario(PACKED + ["--zc=zlibx"])
+def skip_compress(s, d): packed(s, d)
+
+@scenario(PACKED + ["--zc=zlib"])
+def skip_compress_zlib(s, d): packed(s, d)
+
+@scenario(PACKED)
+def skip_compress_without_effect(s, d): packed(s, d)
+
+def packed(s, d):
+    delta(s, d)
+    for i, n in enumerate(("a.gz", "b.MP4", "c.txt", "d.dat", "empty.gz")): write(f"{s}/{n}", b"" if n.startswith("e") else noise(150_000, i) + text(200_000))
+    write(f"{d}/a.gz", noise(150_000, 0) + text(120_000) + b"!" * 5000, T0 - 5)
+
+@scenario("-az --zc=zlibx --compress-threads=1")
+def one_thread(s, d): basic(s)
+
+@scenario("-a --max-alloc=2M")
+def memory_limit(s, d): basic(s)
+
+@scenario("-a --max-alloc=0")
+def memory_unlimited(s, d): basic(s)
+
+@scenario("-a --max-alloc=1000")
+def memory_limit_too_low(s, d): basic(s)
+
+@scenario("-a --no-whole-file -B 64 --max-alloc=1M")
+def memory_limit_reached(s, d): write(f"{s}/f", noise(12_000_000)); write(f"{d}/f", noise(12_000_000, 2), T0 - 9)
+
+@told("-av --outbuf=B")
+def output_in_blocks(s, d): outdated(s, d)
+
+@told("-av --outbuf=x")
+def output_somehow(s, d): basic(s)
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -898,6 +971,8 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False), no_link_times=getattr(fn, "no_link_times", False))
     result = dict(status=status, files=snapshot(d, opts), out=sorted(l for l in out.split(b"\n") if l), err=err, argv=argv)
     if sc.get("told"): result["out"] = plain_lines(result["out"])
+    # With incremental recursion stock rsync may look at a directory twice.
+    result["out"] = [l for i, l in enumerate(result["out"]) if not l.startswith(b"[generator]") or l != result["out"][i - 1]]
     if os.path.exists(f"{work}/log"):
         with open(f"{work}/log", "rb") as f: lines = f.read().splitlines()
         stamp = re.compile(rb"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\d+\] ")
@@ -1000,6 +1075,7 @@ def daemon_checks(ours, ref, ctx):
                         check(f"{sc['name']} {direction} {who} protocol={protocol}", not bad, "\n    ".join(bad[:5]) + got["err"][:300].decode(errors="replace"))
         w = f"{ctx.tmp}/w"; shutil.rmtree(w, ignore_errors=True); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); write(f"{ctx.tmp}/out/secret", "s")
         os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
+        write(f"{ctx.tmp}/early", "hello\nworld"); write(f"{ctx.tmp}/early-big", "x" * 5121)
         def go(program, *args, password="tiger", stdin=None):
             p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=20, env=dict(os.environ, RSYNC_PASSWORD=password))
             return p.returncode, p.stdout
@@ -1016,7 +1092,7 @@ def daemon_checks(ours, ref, ctx):
                 code, out = go(client, f"{url}/"); check(f"module list {who}", code == 0 and b"locked" in out and b"open" in out, (code, out))
                 code, out = go(client, f"{url}/nothing/"); check(f"unknown module {who}", code == 5, (code, out))
                 code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
-                for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0)):
+                for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0), (f"--early-input={ctx.tmp}/early", 0), (f"--early-input={ctx.tmp}/early-big", 5), (f"--early-input={ctx.tmp}/none", 5)):
                     code, out = go(client, "-a", option, f"{url}/open/f", f"{ctx.tmp}/got"); check(f"{option} {who}", code == expected, (code, out))
         # Ours never follows a symlink out of a module, in any part of a path.
         url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
@@ -1072,6 +1148,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 

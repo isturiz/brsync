@@ -229,7 +229,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     let root: bool = std.bytes.eq(s.name, b".")
     if o.filter.needs_root() { o.filter.start(absolute_path(s.base, o.confined)?, root, o.confined) }
     o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
-    if !root && o.filter.excludes(s.name, is_dir(meta.mode), .Sending) { return }
+    if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
     if is_dir(meta.mode) && !o.recursive && !o.dirs {
         c.inform("skipping directory ${shown(s.name)}")?
         return
@@ -277,7 +277,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
                 }
                 continue
             }
-            if o.filter.excludes(path, is_dir(m.mode), .Sending) { continue }
+            if c.filtered(o.filter, path, is_dir(m.mode), .Sending)? { continue }
             let into: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == meta.dev)
             let at: u64 = w.list.len()
             w.add(mut c, o, mut tree, path, m, index, kind)?

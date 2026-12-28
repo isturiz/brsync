@@ -14,7 +14,8 @@ priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool ne
     let old = sample_data(block * 200, seed)
     let want: Vec<u8> = []
     let c = Conn.new(-1, -1)
-    w.begin()
+    // Every third file goes through as it is.
+    w.begin(seed % 3 == 1)
     let x: u64 = seed + 7
     let at: u64 = 0
     for _ in 0u64..60 {

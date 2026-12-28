@@ -62,3 +62,17 @@ test "rules survive the wire" {
         assert f.rules[0].to_wire(31) is .Some(back) && back == std.bytes.of_str(text)
     }
 }
+
+test "the reason for a verdict" {
+    let f = Filter.new()
+    f.add_rule(b"+ /keep/*.o")?
+    f.add_lines(false, b"secret-*\n")
+    f.add_rule(b"- *.o")?
+    f.add_rule(b"- d/***")?
+    assert (f.reason(b"keep/a.o", false, .Sending) ?? "") == "[sender] showing file keep/a.o because of pattern /keep/*.o"
+    assert (f.reason(b"x/a.o", false, .Receiving) ?? "") == "[generator] protecting file x/a.o because of pattern *.o"
+    assert (f.reason(b"d", true, .Sending) ?? "") == "[sender] hiding directory d because of pattern d/***"
+    // What a file holds isn't for whoever reads the messages.
+    assert (f.reason(b"secret-1", false, .Sending) ?? "") == "[sender] hiding file secret-1 because of pattern <rule from a file read earlier>"
+    assert f.reason(b"other", false, .Sending).is_none()
+}

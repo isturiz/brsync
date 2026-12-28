@@ -15,6 +15,10 @@ pub enum Side {
     Doomed,
 }
 
+/// Where a rule comes from, for `--debug=filter`.
+@derive(Copy, Eq, Show)
+pub enum Origin { Given, File, Cvs }
+
 pub struct Rule {
     pub include: bool
     /// Without the leading slash of an anchored rule or the trailing one of a directory rule.
@@ -40,6 +44,7 @@ pub struct Rule {
     pub strip: Vec<u8>
     /// Or how the transfer's root is called from a directory above, for the same reason.
     pub lead: Vec<u8>
+    pub origin: Origin
     priv has_slash: bool
     priv has_deep: bool
 }
@@ -75,7 +80,7 @@ pub fn Rule.new(include: bool, text: [u8]) -> Rule {
     Rule {
         include, pattern, anchored, dir_only, whole_tree,
         negated: false, for_sender: true, for_receiver: true, perishable: false, lenient: false, absolute: false,
-        merge: .None, implied: false, strip: Vec.new(), lead: Vec.new(), has_slash: slash, has_deep: deep,
+        merge: .None, implied: false, strip: Vec.new(), lead: Vec.new(), origin: .Given, has_slash: slash, has_deep: deep,
     }
 }
 
@@ -104,7 +109,10 @@ pub fn Filter.add_lines(mut f: Filter, include: bool, data: [u8]) {
     while at < data.len() {
         let start: u64 = at
         let end: u64 = std.bytes.next_line(data, mut at)
-        if end > start && data[start] != '#' && data[start] != ';' { f.add_pattern(include, data[start..end]) }
+        if end == start || data[start] == '#' || data[start] == ';' { continue }
+        let before: u64 = f.rules.len()
+        f.add_pattern(include, data[start..end])
+        if f.rules.len() > before { f.rules[before].origin = .File }
     }
 }
 
@@ -121,11 +129,18 @@ pub fn Rule.to_wire(r: Rule, protocol: i32) -> Option<Vec<u8>> {
     }
     if r.perishable && protocol >= 30 { out.push('p') }
     out.push(' ')
+    out.push_bytes(r.text())
+    .Some(out)
+}
+
+/// The pattern as it was written.
+priv fn Rule.text(r: Rule) -> Vec<u8> {
+    let out: Vec<u8> = []
     if r.anchored { out.push('/') }
     out.push_bytes(r.pattern)
     if r.whole_tree { out.push_bytes(b"/***") }
     if r.dir_only { out.push('/') }
-    .Some(out)
+    out
 }
 
 /// `path` is relative to the root of the transfer. With merge files, the directory it's in has to
@@ -142,6 +157,30 @@ pub fn Filter.verdict(f: Filter, path: [u8], dir: bool, side: Side) -> Verdict {
         }
     }
     .Unmatched
+}
+
+/// Why `verdict` says what it does, or `.None` when no rule has a say. What a file says stays
+/// out of it: whoever sees the messages may not be allowed to read the file.
+pub fn Filter.reason(f: Filter, path: [u8], dir: bool, side: Side) -> Option<str> {
+    for r in f.rules {
+        let found: Verdict = .Unmatched
+        let rule: str = if r.origin is .File || r.merge.is_some() { "<rule from a file read earlier>" } else { shown(r.text()) }
+        if r.merge is .Some(k) {
+            if !r.applies_to(side) { continue }
+            found = f.scopes.verdict(k, path, dir, side)
+            rule.push(" [per-dir ${shown(f.merges[k].file)}]")
+        } else {
+            found = r.verdict(path, dir, side, f.scopes.root)
+            if r.origin is .Cvs { rule.push(" [global CVS]") }
+        }
+        if found is .Unmatched { continue }
+        let what: str = match side {
+            .Sending => if found is .Excluded { "[sender] hiding" } else { "[sender] showing" },
+            _ => if found is .Excluded { "[generator] protecting" } else { "[generator] risking" },
+        }
+        return .Some("$what ${if dir { "directory" } else { "file" }} ${shown(path)} because of pattern $rule")
+    }
+    .None
 }
 
 pub fn Rule.applies_to(r: Rule, side: Side) -> bool {
@@ -180,6 +219,12 @@ pub fn Filter.needs_root(f: Filter) -> bool {
 
 pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {
     f.verdict(path, dir, side) is .Excluded
+}
+
+/// `excludes`, and says so if the user wants to know.
+pub fn Conn.filtered(mut c: Conn, f: Filter, path: [u8], dir: bool, side: Side) -> bool needs { std.os.Libc } fails { Fault } {
+    if c.debug.filter > 0 && f.reason(path, dir, side) is .Some(line) { c.inform(line)? }
+    f.excludes(path, dir, side)
 }
 
 /// Whether a directory above `path` is excluded, and with it everything inside.

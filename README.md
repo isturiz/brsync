@@ -22,7 +22,9 @@ that brsync doesn't have is an error, never ignored.
 
 - Push, pull and local copies, over ssh or any other remote shell
 - Delta transfer, with XXH64, MD5 or MD4 checksums
-- Compression (`-z`) with zstd or zlib
+- Compression (`-z`) with zstd or zlib, in one thread. With zlib,
+  `--skip-compress` leaves out files that are compressed already, which stock
+  rsync 3.5 accepts without doing it
 - Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
 - Changing permissions and owners on the way (`--chmod`, `--chown`,
   `--usermap`, `--groupmap`)
@@ -34,7 +36,7 @@ that brsync doesn't have is an error, never ignored.
 - Interrupted copies that go on: `--partial-dir`, `--append`
 - Extended attributes (`-X`), and ACLs on Linux (`-A`)
 - Lists and records that say what you ask for: `--info`, `--out-format`,
-  `--log-file`, `--stats`
+  `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
 - An end at a set time: `--stop-at`, `--stop-after`
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
@@ -69,7 +71,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 120 of them |
+| Long options, without the `--no-` forms | 143 | 124 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |

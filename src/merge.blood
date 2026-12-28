@@ -164,6 +164,7 @@ pub fn Filter.add_cvs(mut f: Filter, own: Vec<Vec<u8>>, perishable: bool) {
         let rule = Rule.new(false, p)
         rule.perishable = perishable
         rule.lenient = true
+        rule.origin = .Cvs
         f.rules.push(move rule)
     }
 }
@@ -186,7 +187,7 @@ priv fn Filter.read_now(mut f: Filter, path: [u8], m: Merge, depth: u32) needs {
         let label = Fault.new(EXIT_SYNTAX, "in ${shown(path)}, line $number")
         match (try { parse_line(line, m)? } catch { Fault { code, message } => fail Fault.new(code, "$message (${label.message})") }) {
             .Clear => f.rules.clear(),
-            .One { rule } => f.rules.push(move rule),
+            .One { rule } => { rule.origin = .File; f.rules.push(move rule) },
             .Cvs => f.add_cvs(Vec.new(), true),
             .Each { merge } => f.add_merge(move merge),
             .Now { merge } => {

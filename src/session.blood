@@ -43,6 +43,12 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
             fail Fault.new(EXIT_PROTOCOL, "the other side speaks protocol $theirs, too old: $PROTOCOL_MIN is the oldest supported")
         }
         c.protocol = std.num.min(o.protocol, theirs)
+        c.their_protocol = theirs
+    }
+    if c.debug.proto > 0 {
+        let line: str = "(${if o.server { "Server" } else { "Client" }}) Protocol versions: remote=${c.their_protocol}, negotiated=${c.protocol}"
+        // Nothing a server says can travel yet.
+        if o.server { std.os.write_stderr("$line\n") } else { c.inform(line)? }
     }
     let seed_first: bool = false
     // A choice of the user reaches the server as an option, so there's nothing to agree on.
@@ -82,6 +88,14 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
                     _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no compression in common"),
                 }
             }
+        }
+    }
+    if c.debug.nstr > 0 && !o.server {
+        let how: str = if c.varint_flags { " negotiated" } else { "" }
+        c.inform("Client${if o.sum_choice.is_none() { how } else { "" }} checksum: ${match kind { .Xxh64 => "xxh64", .Md5 => "md5", .Md4 => "md4" }}")?
+        if !(zip is .Off) {
+            let name: str = match zip { .Zstd => "zstd", .Zlibx => "zlibx (level ${o.compress_level})", _ => "zlib (level ${o.compress_level})" }
+            c.inform("Client${if o.zip_choice.is_none() { how } else { "" }} compress: $name")?
         }
     }
     let seed: i32 = o.checksum_seed
@@ -326,7 +340,7 @@ pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs 
     if wanted {
         let line: std.bytes.Bytes = c.log.fill(c.log.out_format, e, code, op, other)
         line.push_byte('\n')
-        write_fully(c.log.out_fd, line)
+        c.log.put(line)
     }
     if kept && c.log.file_format != "" { c.log.keep(c.log.fill(c.log.file_format, e, code, op, other)) }
 }

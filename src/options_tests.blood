@@ -62,6 +62,6 @@ test "the format decides whether changes are itemized" {
         assert parsed("-a --out-format=%-20i%n a b")?.itemize
         assert parsed("-avq --info=name2 a b")?.info == Info { nonreg: 0 }
         assert parsed("-a --stats --info=stats0 a b")?.info.stats == 0
-        for bad in ["--out-format=%C", "--outbuf=B", "--stderr=x", "--stop-after=0", "--info=x", "--debug=all"] { assert (try parsed("-a $bad a b")).is_err() }
+        for bad in ["--out-format=%C", "--outbuf=X", "--stderr=x", "--stop-after=0", "--info=x", "--debug=x", "--max-alloc=100", "--compress-threads=8"] { assert (try parsed("-a $bad a b")).is_err() }
     }
 }

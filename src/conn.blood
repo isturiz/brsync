@@ -81,6 +81,11 @@ pub struct Conn {
     pub progress: Progress
     pub log: Logger
     pub info: Info
+    pub debug: Debug
+    /// What the other side speaks, however old we have to be for it.
+    pub their_protocol: i32
+    /// The most that something the other side sends may take up here: `--max-alloc`.
+    pub max_alloc: u64
     /// When to give up, on the monotonic clock, or zero.
     pub deadline: u64
     /// What the other side deleted: what it says at the end, and what it said as it went.
@@ -127,6 +132,9 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         progress: Progress {},
         log: Logger.new(),
         info: Info {},
+        debug: Debug {},
+        their_protocol: 0,
+        max_alloc: 1 << 30,
         deadline: 0,
         peer_deleted: .None,
         heard_deleted: Kinds {},
@@ -154,6 +162,12 @@ pub fn Conn.start_mux_in(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     c.input.clear()
     c.input_at = 0
     c.demux(ahead)?
+}
+
+/// Talks through a socket from now on.
+pub fn Conn.use_socket(mut c: Conn, fd: i32) {
+    c.in_fd = fd
+    c.out_fd = fd
 }
 
 pub fn Conn.start_mux_out(mut c: Conn) { c.mux_out = true }
@@ -427,7 +441,7 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
 /// The other side only says whether it was a directory: its `mode` has the type and nothing else.
 priv fn Conn.tell_deletion(mut c: Conn, name: [u8], mode: u32) needs { std.os.Libc } {
     c.heard_deleted.add(mode)
-    if !c.quiet && c.info.del > 0 { write_fully(c.log.out_fd, c.log.deletion(c.log.out_format, name, mode)) }
+    if !c.quiet && c.info.del > 0 { c.log.put(c.log.deletion(c.log.out_format, name, mode)) }
     if c.log.file_fd >= 0 && c.log.keeps_deletions { c.log.keep(c.log.deletion(c.log.file_format, name, mode)) }
 }
 
@@ -493,9 +507,15 @@ pub fn write_fully(fd: i32, data: [u8]) needs { std.os.Libc } {
     }
 }
 
+/// Fails when the other side wants more memory at once than the user allows.
+pub fn Conn.admit(c: Conn, bytes: u64) fails { Fault } {
+    if bytes > c.max_alloc { fail Fault.new(EXIT_MEMORY, "the other side sends something of ${grouped(bytes)} bytes, over the limit of --max-alloc") }
+}
+
 /// Waits until `n` bytes of data can be read.
 priv fn Conn.need(mut c: Conn, n: u64) needs { std.os.Libc } fails { Fault } {
     if c.input.len() - c.input_at >= n { return }
+    c.admit(n)?
     if c.input_at == c.input.len() {
         c.input.clear()
         c.input_at = 0

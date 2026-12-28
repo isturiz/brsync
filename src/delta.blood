@@ -163,6 +163,7 @@ pub fn read_sum_head(mut c: Conn, digest_len: u64) -> Sums needs { std.os.Libc }
 pub fn read_sums(mut c: Conn, digest_len: u64, bare: bool) -> Sums needs { std.os.Libc } fails { Fault } {
     let s = read_sum_head(mut c, digest_len)?
     if bare { return s }
+    c.admit(s.count * (4 + s.strong_len))?
     for _ in 0..s.count {
         s.weak.push(c.read_i32()?.to_u32())
         s.strong.push_bytes(c.take(s.strong_len)?)
@@ -260,7 +261,6 @@ priv const LITERAL_HIGH: u64 = 262144
 pub fn send_delta(
     mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, mut out: TokenWriter, forward_only: bool, append: Append,
 ) -> DeltaStats needs { std.os.Libc } fails { Fault } {
-    out.begin()
     if !(append is .Off) { return send_rest(mut c, mut w, s.file_len(), seeding, mut out, append is .Verify)? }
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}

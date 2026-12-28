@@ -81,3 +81,11 @@ test "socket options" {
     assert got.len() == 3 && got[0].value == 1 && got[1].value == 65536 && got[2].value == 0
     for bad in ["NOPE", "SO_SNDBUF", "SO_SNDBUF=big"] { assert (try parse_socket_options(bad)).is_err() }
 }
+
+test "debug words" {
+    let d: Debug = Debug.of(2)
+    d.change("filter0,FUZZY2,hash3")?
+    assert d == Debug { cmd: 1, connect: 1, del: 1, fuzzy: 2 }
+    assert Debug.of(1) == Debug {}
+    assert (try d.change("nosuch")).is_err()
+}
