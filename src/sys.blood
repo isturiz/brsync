@@ -16,6 +16,7 @@ pub shareable extern service Posix {
     fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
     fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
     fn setgroups(count: std.ffi.CSize, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
     fn umask(mode: u32) -> u32 = "umask";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";

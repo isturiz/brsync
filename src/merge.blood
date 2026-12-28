@@ -1,0 +1,387 @@
+/// Filter rules kept in files: one read at once (`. file`), or one in every directory on the way
+/// (`: file`), whose rules hold for that directory and the ones below it.
+namespace brsync
+
+/// A `.` or `:` rule: which file, and what its modifiers say about the rules in it.
+pub struct Merge {
+    pub file: Vec<u8>
+    /// Given with a leading slash: look in the directories above the transfer, too.
+    pub from_root: bool
+    /// The file has nothing but patterns, to include or to exclude.
+    pub only: Option<bool>
+    pub inherit: bool
+    pub words: bool
+    pub hide_file: bool
+    pub cvs: bool
+    pub negated: bool
+    pub absolute: bool
+    pub perishable: bool
+    pub for_sender: bool
+    pub for_receiver: bool
+    pub sided: bool
+}
+
+/// No file and no modifiers: what a rule on the command line starts from.
+pub fn Merge.plain() -> Merge {
+    Merge {
+        file: Vec.new(), from_root: false, only: .None, inherit: true, words: false, hide_file: false, cvs: false,
+        negated: false, absolute: false, perishable: false, for_sender: true, for_receiver: true, sided: false,
+    }
+}
+
+pub enum Line {
+    Clear,
+    One { rule: Rule },
+    /// `-C`: the patterns CVS ignores.
+    Cvs,
+    /// A file to read now.
+    Now { merge: Merge },
+    /// A file to look for in every directory.
+    Each { merge: Merge },
+}
+
+/// Reads one rule. `within` is the merge rule whose file it's in.
+pub fn parse_line(text: [u8], within: Merge) -> Line fails { Fault } {
+    let unknown = Fault.new(EXIT_SYNTAX, "Unknown filter rule: ${shown(text)}")
+    if within.only is .Some(include) {
+        // Still, a lone "!" clears, and a marked pattern says what it is.
+        if std.bytes.eq(text, b"!") { return .Clear }
+        let marked: bool = starts_with(text, b"- ") || starts_with(text, b"+ ")
+        let rule = Rule.new(if marked { text[0] == '+' } else { include }, if marked { text[2..text.len()] } else { text })
+        rule.take_from(within)
+        return .One { rule }
+    }
+    if std.bytes.eq(text, b"!") || std.bytes.eq(text, b"clear") { return .Clear }
+    let kind: u8 = 0
+    let at: u64 = 0
+    let words: Vec<(str, u8)> = [
+        ("exclude", '-'), ("include", '+'), ("protect", 'P'), ("risk", 'R'), ("hide", 'H'), ("show", 'S'),
+        ("merge", '.'), ("dir-merge", ':'),
+    ]
+    for (word, letter) in words { if kind == 0 && starts_with(text, word) { kind = letter; at = word.len() } }
+    if kind == 0 && text.len() > 0 { kind = text[0]; at = 1 }
+    let include: bool = kind == '+' || kind == 'S' || kind == 'R'
+    let is_file: bool = kind == '.' || kind == ':'
+    if !include && !is_file && kind != '-' && kind != 'P' && kind != 'H' { fail unknown }
+    let m: Merge = within.clone()
+    if is_file { m = Merge.plain() }
+    if kind == 'P' || kind == 'R' { m.for_sender = false; m.for_receiver = true; m.sided = true }
+    if kind == 'H' || kind == 'S' { m.for_sender = true; m.for_receiver = false; m.sided = true }
+    if (kind == 'P' || kind == 'R' || kind == 'H' || kind == 'S') && within.sided { fail Fault.new(EXIT_SYNTAX, "a filter file with a side has a rule with another: ${shown(text)}") }
+    if at < text.len() && text[at] == ',' { at += 1 }
+    let cvs: bool = false
+    let sided: bool = false
+    while at < text.len() && text[at] != ' ' && text[at] != '_' {
+        match text[at] {
+            '!' => m.negated = true,
+            '/' => m.absolute = true,
+            'p' => m.perishable = true,
+            's' => { if !sided { m.for_receiver = false }; m.for_sender = true; sided = true; m.sided = true },
+            'r' => { if !sided { m.for_sender = false }; m.for_receiver = true; sided = true; m.sided = true },
+            'C' => cvs = true,
+            '-' if is_file => m.only = .Some(false),
+            '+' if is_file => m.only = .Some(true),
+            'n' if kind == ':' => m.inherit = false,
+            'w' if is_file => m.words = true,
+            'e' if is_file => m.hide_file = true,
+            _ => fail Fault.new(EXIT_SYNTAX, "unsupported modifier in filter rule: ${shown(text)}"),
+        }
+        at += 1
+    }
+    if sided && within.sided { fail Fault.new(EXIT_SYNTAX, "a filter file with a side has a rule with another: ${shown(text)}") }
+    let rest: [u8] = text[std.num.min(at + 1, text.len())..text.len()]
+    if cvs && !is_file {
+        if kind != '-' || !rest.is_empty() { fail unknown }
+        return .Cvs
+    }
+    if cvs { m.cvs = true; m.only = .Some(false); m.words = true; m.inherit = false }
+    if rest.is_empty() && !cvs { fail Fault.new(EXIT_SYNTAX, "unexpected end of filter rule: ${shown(text)}") }
+    if !is_file {
+        let rule = Rule.new(include, rest)
+        rule.take_from(m)
+        return .One { rule }
+    }
+    m.file = if rest.is_empty() { b".cvsignore".to_vec() } else { rest.to_vec() }
+    if kind == '.' { return .Now { merge: move m } }
+    if m.file[0] == '/' { m.from_root = true; m.file = m.file[1..m.file.len()].to_vec() }
+    if m.file.is_empty() || std.bytes.find_byte(m.file, 0, m.file.len(), '/') < m.file.len() {
+        fail Fault.new(EXIT_SYNTAX, "a per-directory filter file has to be a plain name: ${shown(text)}")
+    }
+    .Each { merge: move m }
+}
+
+priv fn Rule.take_from(mut r: Rule, m: Merge) {
+    r.negated = m.negated
+    r.absolute = m.absolute
+    r.perishable = m.perishable
+    r.for_sender = m.for_sender
+    r.for_receiver = m.for_receiver
+}
+
+/// The `:` rule as the other side reads it.
+pub fn Merge.to_wire(m: Merge, protocol: i32) -> Option<Vec<u8>> {
+    if protocol < 29 { return .None }
+    let out: Vec<u8> = [':']
+    if m.cvs {
+        out.push('C')
+    } else {
+        if !m.inherit { out.push('n') }
+        if m.words { out.push('w') }
+        if m.only is .Some(include) { out.push(if include { '+' } else { '-' }) }
+    }
+    if m.hide_file { out.push('e') }
+    if m.absolute { out.push('/') }
+    if m.negated { out.push('!') }
+    if m.sided && !m.for_receiver { out.push('s') }
+    if m.sided && !m.for_sender { out.push('r') }
+    if m.perishable && protocol >= 30 { out.push('p') }
+    out.push(' ')
+    if m.from_root { out.push('/') }
+    out.push_bytes(m.file)
+    .Some(out)
+}
+
+pub fn Filter.add_merge(mut f: Filter, move m: Merge) {
+    let stand_in = Rule.new(false, m.file)
+    stand_in.for_sender = m.for_sender
+    stand_in.for_receiver = m.for_receiver
+    stand_in.merge = .Some(f.merges.len())
+    f.rules.push(move stand_in)
+    if m.hide_file {
+        let hidden = Rule.new(false, m.file)
+        hidden.implied = true
+        f.rules.push(move hidden)
+    }
+    f.merges.push(move m)
+}
+
+/// What CVS ignores, then the user's own additions.
+pub fn Filter.add_cvs(mut f: Filter, own: Vec<Vec<u8>>, perishable: bool) {
+    let known: str = "RCS SCCS CVS CVS.adm RCSLOG cvslog.* tags TAGS .make.state .nse_depinfo *~ #* .#* ,* _$$* *$$ *.old *.bak *.BAK *.orig *.rej .del-* *.a *.olb *.o *.obj *.so *.exe *.Z *.elc *.ln core .svn/ .git/ .hg/ .bzr/"
+    let patterns: Vec<Vec<u8>> = [std.bytes.of_str(w) for w in known.split(" ")]
+    for w in own { patterns.push(w.clone()) }
+    for p in patterns {
+        let rule = Rule.new(false, p)
+        rule.perishable = perishable
+        rule.from_cvs = true
+        f.rules.push(move rule)
+    }
+}
+
+/// Reads a rule that may name a file to read now, as `--filter` takes it.
+pub fn Filter.add_filter(mut f: Filter, text: [u8]) needs { std.os.Libc } fails { Fault } {
+    match parse_line(text, Merge.plain())? {
+        .Now { merge } => {
+            let file: Vec<u8> = merge.file.clone()
+            f.read_now(file, merge, 0)?
+        },
+        _ => f.add_rule(text)?,
+    }
+}
+
+priv fn Filter.read_now(mut f: Filter, path: [u8], m: Merge, depth: u32) needs { std.os.Libc } fails { Fault } {
+    if depth > 16 { fail Fault.new(EXIT_SYNTAX, "filter files that merge each other: ${shown(path)}") }
+    let data: Vec<u8> = read_patterns(path)?
+    for (line, number) in rule_lines(data, m.words) {
+        let label = Fault.new(EXIT_SYNTAX, "in ${shown(path)}, line $number")
+        match (try { parse_line(line, m)? } catch { Fault { code, message } => fail Fault.new(code, "$message (${label.message})") }) {
+            .Clear => f.rules.clear(),
+            .One { rule } => f.rules.push(move rule),
+            .Cvs => f.add_cvs(Vec.new(), true),
+            .Each { merge } => f.add_merge(move merge),
+            .Now { merge } => {
+                let file: Vec<u8> = merge.file.clone()
+                f.read_now(file, merge, depth + 1)?
+            },
+        }
+    }
+}
+
+/// The rules of a file with their line numbers. Words have no comments.
+priv fn rule_lines(data: [u8], words: bool) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = []
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < data.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(data, mut at)
+        number += 1
+        if !words {
+            if end > start && data[start] != '#' && data[start] != ';' { out.push((data[start..end].to_vec(), number)) }
+            continue
+        }
+        let from: u64 = start
+        for i in start..=end {
+            if i == end || data[i] == ' ' || data[i] == '\t' {
+                if i > from { out.push((data[from..i].to_vec(), number)) }
+                from = i + 1
+            }
+        }
+    }
+    out
+}
+
+/// The per-directory rules in force in each directory entered so far.
+pub struct Scopes {
+    /// Absolute path of the transfer's root.
+    pub root: Vec<u8>
+    /// Whether the root is itself part of the transfer, and not only what holds it.
+    listed: bool
+    confined: bool
+    /// Which of `sets` each directory uses. Most share the one of their parent.
+    by_dir: Map<Vec<u8>, u64>
+    /// For each merge rule, the rules it stands for.
+    sets: Vec<Vec<Vec<Rule>>>
+}
+
+pub fn Scopes.new() -> Scopes {
+    Scopes { root: b"/".to_vec(), listed: true, confined: false, by_dir: Map.new(), sets: Vec.new() }
+}
+
+pub fn Scopes.verdict(s: Scopes, merge: u64, path: [u8], dir: bool, side: Side) -> Verdict {
+    let parent: [u8] = parent_of(path)
+    let here: [u8] = b"."
+    let set: u64 = s.by_dir.lookup((if parent.is_empty() { here } else { parent }).to_vec()) ?? return .Unmatched
+    for r in s.sets[set][merge] {
+        let found: Verdict = r.verdict(path, dir, side, s.root)
+        if !(found is .Unmatched) { return found }
+    }
+    .Unmatched
+}
+
+/// Starts over for a transfer rooted at `root`, an absolute path, unless it's the same one.
+pub fn Filter.start(mut f: Filter, move root: Vec<u8>, listed: bool, confined: bool) {
+    if f.scopes.root == root && f.scopes.listed == listed && !f.scopes.sets.is_empty() { return }
+    f.scopes = Scopes { root, listed, confined, by_dir: Map.new(), sets: Vec.new() }
+}
+
+/// Reads the filter files of `dir` and of everything above it that wasn't read yet.
+pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Libc } fails { Fault } {
+    if f.merges.is_empty() || f.scopes.by_dir.contains(dir.to_vec()) { return }
+    let is_root: bool = std.bytes.eq(dir, b".")
+    let above: Vec<Vec<Rule>> = []
+    let parent_set: Option<u64> = .None
+    if is_root {
+        for m in f.merges { above.push(if m.from_root { f.rules_above(m)? } else { Vec.new() }) }
+    } else {
+        let parent: [u8] = parent_of(dir)
+        let name: Vec<u8> = if parent.is_empty() { b".".to_vec() } else { parent.to_vec() }
+        f.enter(mut tree, name)?
+        parent_set = f.scopes.by_dir.lookup(name)
+        above = f.scopes.sets[parent_set ?? 0].clone()
+    }
+    let changed: bool = is_root
+    let set: Vec<Vec<Rule>> = []
+    for k in 0..f.merges.len() {
+        let m: Merge = f.merges[k].clone()
+        let own: Vec<Rule> = []
+        let cleared: bool = !m.inherit && !is_root
+        if cleared && !above[k].is_empty() { changed = true }
+        // A root that only holds what is copied keeps its plain files to itself.
+        let data: Option<Vec<u8>> = if is_root && !f.scopes.listed && !m.from_root { .None } else { read_in_tree(mut tree, join_path(dir, m.file))? }
+        if data is .Some(d) {
+            let label: Vec<u8> = join_path(join_path(f.scopes.root, dir), m.file)
+            let place: Vec<u8> = if is_root { Vec.new() } else { dir.to_vec() }
+            if f.read_rules(d, m, label, place, Vec.new(), mut own)? { cleared = true }
+            changed = true
+        }
+        if !cleared { for r in above[k] { own.push(r.clone()) } }
+        set.push(move own)
+    }
+    if !changed && parent_set is .Some(same) {
+        f.scopes.by_dir.insert(dir.to_vec(), same)
+        return
+    }
+    f.scopes.by_dir.insert(dir.to_vec(), f.scopes.sets.len())
+    f.scopes.sets.push(move set)
+}
+
+/// Reads per-directory rules. `true` when they start by clearing the inherited ones.
+priv fn Filter.read_rules(f: Filter, data: [u8], m: Merge, label: [u8], strip: Vec<u8>, lead: Vec<u8>, mut out: Vec<Rule>) -> bool fails { Fault } {
+    let cleared: bool = false
+    for (line, number) in rule_lines(data, m.words) {
+        let place: str = "<rule from ${shown(label)} line $number>"
+        match (try { parse_line(line, m)? } catch { Fault { .. } => fail Fault.new(EXIT_SYNTAX, "Unknown filter rule: $place") }) {
+            .Clear => { out.clear(); cleared = true },
+            .One { rule } => {
+                rule.strip = strip.clone()
+                rule.lead = lead.clone()
+                if f.sender_only && !m.sided && rule.for_sender { rule.for_receiver = false }
+                out.push(move rule)
+            },
+            _ => fail Fault.new(EXIT_SYNTAX, "a filter file can't name another one in a directory: $place"),
+        }
+    }
+    cleared
+}
+
+/// The rules `m` finds in the directories above the transfer's root, nearest first.
+priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc } fails { Fault } {
+    let out: Vec<Rule> = []
+    let root: Vec<u8> = f.scopes.root.clone()
+    let at: u64 = root.len()
+    while at > 0 {
+        at -= 1
+        if root[at] != '/' || at + 1 == root.len() { continue }
+        let dir: Vec<u8> = if at == 0 { b"/".to_vec() } else { root[0..at].to_vec() }
+        let path: Vec<u8> = join_path(dir, m.file)
+        let data: Option<Vec<u8>> = if f.scopes.confined { read_in_module(path[1..path.len()])? } else { read_if_there(path)? }
+        if data is .Some(d) {
+            let own: Vec<Rule> = []
+            let cleared: bool = f.read_rules(d, m, path, Vec.new(), root[at + 1..root.len()].to_vec(), mut own)?
+            for r in own { out.push(r.clone()) }
+            if cleared { return out }
+        }
+        if !m.inherit { return out }
+    }
+    out
+}
+
+/// Rule files have no reason to be bigger.
+priv const RULES_MAX: u64 = 16777216
+
+priv fn read_if_there(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    try {
+        let fd: std.os.Fd = std.os.open_bytes(path, O_RDONLY | cloexec_flag() | nonblock_flag(), 0)?
+        defer std.os.close(move fd) ?? ()
+        read_rule_file(fd, path)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.EACCES { return .None }
+            fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", std.os.Errno { code })
+        },
+        Fault { code, message } => fail Fault { code, message },
+    }
+}
+
+/// A rule file below a tree's root. Symlinks on the way are refused, as for any other file.
+priv fn read_in_tree(mut tree: Tree, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    try {
+        let dir = tree.parent(path)?
+        let fd: std.os.Fd = dir.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag() | nonblock_flag(), 0)?
+        defer std.os.close(move fd) ?? ()
+        read_rule_file(fd, path)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP || code == std.os.EACCES { return .None }
+            fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", std.os.Errno { code })
+        },
+        Fault { code, message } => fail Fault { code, message },
+    }
+}
+
+priv fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    let module: Tree = try { Tree.open(b".")? } catch { std.os.Errno { .. } => return .None }
+    defer Tree.close(move module)
+    read_in_tree(mut module, path)?
+}
+
+priv fn read_rule_file(fd: std.os.Fd, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno, Fault } {
+    let m = Meta.from_stat(fd.fstat()?)
+    if !is_reg(m.mode) { return .None }
+    let out = std.bytes.Bytes.new()
+    while out.read_from_fd(fd, 65536)? > 0 {
+        if out.len() > RULES_MAX { fail Fault.new(EXIT_FILE_IO, "too big for a filter file: ${shown(path)}") }
+    }
+    .Some(out.into_vec())
+}

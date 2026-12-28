@@ -1,0 +1,54 @@
+namespace brsync
+
+priv fn wire_of(text: str) -> str fails { Fault } {
+    let f = Filter.new()
+    f.add_rule(text)?
+    let t: Option<Vec<u8>> = if f.rules[0].merge is .Some(k) { f.merges[k].to_wire(31) } else { f.rules[0].to_wire(31) }
+    if t is .Some(b) { as_text(b) } else { "" }
+}
+
+test "merge rules are written as stock rsync writes them" {
+    for text in [": /.rsync-filter", ":n- .r", ":w .r", ":s .r", ":C .cvsignore", ":n-p .r"] { assert wire_of(text)? == text }
+    assert wire_of(":C")? == ":C .cvsignore"
+    assert wire_of("dir-merge,s .r")? == ":s .r"
+    for bad in [":x .r", ":", ": a/b", "zzz", "-C x", ". file", "- "] { assert (try wire_of(bad)).is_err() }
+}
+
+test "a directory's rules go before the ones it inherits" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("t/d/e")?)?
+        std.sys.Fs.make_dir_all(tmp.join("t/far")?)?
+        std.sys.write_text(tmp.join("up")?, "- /t/d/top\n- high\n")?
+        std.sys.write_text(tmp.join("t/up")?, "# note\n- b\n")?
+        std.sys.write_text(tmp.join("t/d/up")?, "+ b\n- /c\n")?
+        std.sys.write_text(tmp.join("t/d/e/up")?, "!\n- a\n")?
+        let root: str = tmp.join("t")?
+        let tree = Tree.open(root)?
+        defer Tree.close(move tree)
+        let f = Filter.new()
+        f.add_rule(b": /up")?
+        f.start(absolute_path(root, false)?, true, false)
+        f.enter(mut tree, b"d/e")?
+        f.enter(mut tree, b"far")?
+        for (path, excluded) in [
+            ("b", true), ("a", false), ("d/b", false), ("d/c", true), ("d/top", true), ("d/high", true),
+            ("d/e/a", true), ("d/e/b", false), ("d/e/high", false), ("far/b", true), ("far/c", false),
+        ] { assert f.excludes(path, false, .Sending) == excluded }
+    }
+}
+
+test "a rule file that makes no sense stops everything" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text(tmp.join("r")?, "- fine\nnonsense\n")?
+        let tree = Tree.open(tmp.path())?
+        defer Tree.close(move tree)
+        let f = Filter.new()
+        f.add_rule(b": r")?
+        f.start(b"/".to_vec(), true, false)
+        assert (try f.enter(mut tree, b".")).is_err()
+    }
+}

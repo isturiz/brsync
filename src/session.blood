@@ -131,32 +131,56 @@ priv fn receiver_wants_rules(c: Conn, o: Options) -> bool {
 
 /// Passes the client's rules to the server, each to the side it's for.
 pub fn exchange_rules(mut c: Conn, mut o: Options, sending: bool) needs { std.os.Libc } fails { Fault } {
+    // What CVS ignores comes after the user's rules. A client that receives doesn't send it,
+    // because the server knows -C too.
+    if o.cvs_exclude && !o.server && sending { o.add_cvs_rules(c.protocol)? }
+    if c.protocol < 30 {
+        for i in 0..o.filter.rules.len() { if o.filter.rules[i].from_cvs { o.filter.rules[i].perishable = false } }
+    }
     if o.delete_excluded {
         // Excluded files are to go, so plain rules stop protecting them.
+        o.filter.sender_only = true
         for i in 0..o.filter.rules.len() {
-            if o.filter.rules[i].for_sender { o.filter.rules[i].for_receiver = false }
+            if o.filter.rules[i].for_sender && o.filter.rules[i].merge.is_none() { o.filter.rules[i].for_receiver = false }
         }
     }
     if o.server {
-        if !sending && !receiver_wants_rules(c, o) { return }
-        loop {
-            let len: u64 = c.read_count("filter rule length", 65536)?
-            if len == 0 { break }
-            let text: Vec<u8> = c.take(len)?.to_vec()
-            // Old clients send bare patterns.
-            if text.len() > 1 && (text[0] == '+' || text[0] == '-' || text[0] == '!') { o.filter.add_rule(text)? }
-            else { o.filter.add_pattern(false, text) }
+        if sending || receiver_wants_rules(c, o) {
+            loop {
+                let len: u64 = c.read_count("filter rule length", 65536)?
+                if len == 0 { break }
+                let text: Vec<u8> = c.take(len)?.to_vec()
+                // Old clients send bare patterns.
+                let marked: bool = starts_with(text, b"+ ") || starts_with(text, b"- ") || std.bytes.eq(text, b"!")
+                if c.protocol >= 29 || marked { o.filter.add_rule(text)? } else { o.filter.add_pattern(false, text) }
+            }
         }
-        return
+    } else if !sending || receiver_wants_rules(c, o) {
+        for r in o.filter.rules {
+            if r.implied || (if sending { !r.for_receiver } else { !r.for_sender }) { continue }
+            let merge: Option<Merge> = if r.merge is .Some(k) { .Some(o.filter.merges[k].clone()) } else { .None }
+            // Leaving out a rule that protects files would get them deleted.
+            let text: Option<Vec<u8>> = if r.perishable && sending && c.protocol < 30 { .None } else if merge is .Some(m) { m.to_wire(c.protocol) } else { r.to_wire(c.protocol) }
+            if text is .Some(t) {
+                c.write_i32(t.len().to_i32())?
+                c.write(t)?
+            } else if merge is .Some(m) && m.cvs {
+                // It learns this one from -C.
+                continue
+            } else {
+                fail Fault.new(EXIT_PROTOCOL, "the other side is too old for some of the filter rules")
+            }
+        }
+        c.write_i32(0)?
     }
-    if sending && !receiver_wants_rules(c, o) { return }
-    for r in o.filter.rules {
-        if if sending { !r.for_receiver } else { !r.for_sender } { continue }
-        let text: Vec<u8> = r.to_wire(c.protocol)
-        c.write_i32(text.len().to_i32())?
-        c.write(text)?
-    }
-    c.write_i32(0)?
+    if o.cvs_exclude && (if o.server { sending } else { !sending }) { o.add_cvs_rules(c.protocol)? }
+    // An old client couldn't say this rule, and counts on -C to say it.
+    if o.cvs_exclude && o.server && !sending && c.protocol < 29 { o.filter.add_rule(b":C")? }
+}
+
+priv fn Options.add_cvs_rules(mut o: Options, protocol: i32) fails { Fault } {
+    o.filter.add_rule(b":C")?
+    o.filter.add_cvs(o.cvs_words, protocol >= 30)
 }
 
 /// The names of a `--files-from` file on this side. Stock rsync looks for comments even between

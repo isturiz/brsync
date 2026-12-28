@@ -6,7 +6,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
         else if c.is_server { receive_from_names(mut c)? }
         else { read_from_names(o, false)? }
-    let w: Walked = walk_sources(mut c, o, o.paths, names, seeding.kind)?
+    let paths: Vec<Vec<u8>> = o.paths.clone()
+    let w: Walked = walk_sources(mut c, mut o, paths, names, seeding.kind)?
     if !o.server && !o.chmod.is_empty() {
         let mask: u32 = current_umask()
         for i in 0..w.list.len() { w.list[i].mode = change_mode(o.chmod, w.list[i].mode, mask) }

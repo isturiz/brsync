@@ -50,7 +50,7 @@ test "a tree becomes a list" {
         o.filter.add_pattern(false, b"*.o")
         let c = Conn.new(-1, -1)
         let root: str = tmp.join("src/")?
-        let w = walk_sources(mut c, o, [std.bytes.of_str(root)], [], .Md5)?
+        let w = walk_sources(mut c, mut o, [std.bytes.of_str(root)], [], .Md5)?
         sort_list(mut w.list, 31)
         assert std.text.join([shown(e.name) for e in w.list], " ") == ". a a2 d d/b d/e d/e/c"
         assert w.list[1].hard.is_some() && w.list[1].hard == w.list[2].hard && w.list[4].hard.is_none()

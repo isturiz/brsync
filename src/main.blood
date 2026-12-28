@@ -1,5 +1,23 @@
 namespace brsync
 
+/// The user's additions to what CVS ignores.
+priv fn cvs_words() -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Env } {
+    let text: Vec<u8> = []
+    if std.os.env_bytes("HOME") is .Some(home) {
+        text = try { read_patterns(join_path(home, b".cvsignore"))? } catch { Fault { .. } => Vec.new<u8>() }
+        text.push(' ')
+    }
+    if std.os.env_bytes("CVSIGNORE") is .Some(more) { text.push_bytes(more) }
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text[i] != ' ' && text[i] != '\t' && text[i] != '\n' && text[i] != '\r' { continue }
+        if i > from { out.push(text[from..i].to_vec()) }
+        from = i + 1
+    }
+    out
+}
+
 priv fn run() -> u8
     needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
 {
@@ -15,6 +33,7 @@ priv fn run() -> u8
             write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
             return 0
         }
+        if o.cvs_exclude { o.cvs_words = cvs_words() }
         if o.daemon { return run_daemon(o)? }
         if o.server { return run_server(mut o, 0, 1)? }
         run_client(mut o)?

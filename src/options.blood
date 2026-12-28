@@ -142,6 +142,11 @@ pub struct Options {
     /// What a client asked a server for. Anything else in its list is refused.
     pub wanted: Vec<Source>
     pub filter: Filter
+    pub cvs_exclude: bool
+    /// The user's own patterns for `-C`, from `~/.cvsignore` and `$CVSIGNORE`.
+    pub cvs_words: Vec<Vec<u8>>
+    /// How many times `-F` was given.
+    pub filter_files: u32
     pub paths: Vec<Vec<u8>>
     pub help: bool
     pub version: bool
@@ -166,7 +171,7 @@ pub fn Options.new() -> Options {
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
         password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
         shell: Vec.new(), remote_path: Vec.new(), remote_args: Vec.new(), client_info: Vec.new(),
-        confined: false, wanted: Vec.new(), filter: Filter.new(), paths: Vec.new(), help: false, version: false,
+        confined: false, wanted: Vec.new(), filter: Filter.new(), cvs_exclude: false, cvs_words: Vec.new(), filter_files: 0, paths: Vec.new(), help: false, version: false,
     }
 }
 
@@ -210,6 +215,9 @@ What to copy
   -f, --filter=RULE        add a filter rule
       --files-from=FILE    copy the names in FILE (- for standard input), one a line
   -0, --from0              or separated by NUL
+  -F                       read rules from .rsync-filter in every directory;
+                           twice, don't copy those files
+  -C, --cvs-exclude        skip what CVS ignores
       --max-size=SIZE      skip bigger files
       --min-size=SIZE      skip smaller files
 
@@ -360,6 +368,7 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "omit-dir-times" => o.omit_dir_times = on,
         "omit-link-times" => o.omit_link_times = on,
         "executability" => o.executability = on,
+        "cvs-exclude" => o.cvs_exclude = on,
         "owner" => o.owner = on,
         "group" => o.group = on,
         "D" => { o.devices = on; o.specials = on },
@@ -438,7 +447,8 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         "include" => o.filter.add_pattern(true, value),
         "exclude-from" => o.filter.add_lines(false, read_patterns(value)?),
         "include-from" => o.filter.add_lines(true, read_patterns(value)?),
-        "filter" => o.filter.add_rule(value)?,
+        // A daemon's client can't name files for it to read.
+        "filter" => if o.confined { o.filter.add_rule(value)? } else { o.filter.add_filter(value)? },
         "max-size" => o.max_size = .Some(parse_size(text)?),
         "min-size" => o.min_size = .Some(parse_size(text)?),
         "max-delete" => o.max_delete = .Some(number(name, text)?),
@@ -529,7 +539,7 @@ priv fn long_of(c: u8) -> str {
         'v' => "verbose", 'q' => "quiet", 'c' => "checksum", 'a' => "archive", 'r' => "recursive",
         'd' => "dirs", 'R' => "relative", 'b' => "backup", 'u' => "update", 'l' => "links",
         'L' => "copy-links", 'H' => "hard-links", 'p' => "perms", 't' => "times",
-        'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
+        'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
         'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
@@ -585,6 +595,12 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
             at += 1
             if c == '0' { o.from0 = true; continue }
             if c == 'P' { o.partial = true; o.progress = true; continue }
+            if c == 'F' {
+                o.filter_files += 1
+                if o.filter_files == 1 { o.filter.add_rule(b": /.rsync-filter")? }
+                if o.filter_files == 2 { o.filter.add_rule(b"- .rsync-filter")? }
+                continue
+            }
             if c == 's' { fail Fault.new(EXIT_UNSUPPORTED, "--secluded-args (-s) isn't supported") }
             let name: str = long_of(c)
             if name == "" { fail Fault.new(EXIT_SYNTAX, "unknown option: -${as_text([c])}") }
@@ -657,6 +673,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.devices && o.specials { short.push_byte('D') }
     if o.times { short.push_byte('t') }
     if o.omit_dir_times { short.push_byte('O') }
+    if o.cvs_exclude { short.push_byte('C') }
     if o.omit_link_times && sending { short.push_byte('J') }
     if o.perms { short.push_byte('p') } else if o.executability && sending { short.push_byte('E') }
     if o.recursive { short.push_byte('r') }

@@ -343,10 +343,9 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     // The first path is ".", as for any server. The others start with the module's name.
     for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
     // The module's own rules come before the client's.
-    let rules = Filter.new()
-    for r in module.rules.rules { rules.rules.push(r.clone()) }
-    for r in o.filter.rules { rules.rules.push(r.clone()) }
-    o.filter = move rules
+    let rules: Vec<Rule> = [r.clone() for r in module.rules.rules]
+    rules.append_move(std.mem.take(mut o.filter.rules))
+    o.filter.rules = move rules
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() } else { c.timeout_ms = -1 }
     serve(mut c, mut o, true, refusal)
 }

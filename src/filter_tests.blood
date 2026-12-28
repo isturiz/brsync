@@ -56,9 +56,9 @@ test "an excluded directory takes its contents along" {
 }
 
 test "rules survive the wire" {
-    for text in ["- *.o", "+ /a/b/", "- x/***", "-r keep", "-s hide", "-! only"] {
+    for text in ["- *.o", "+ /a/b/", "- x/***", "-r keep", "-s hide", "-! only", "-/ /etc/x", "-p junk", "-/!sp a/b"] {
         let f = Filter.new()
         f.add_rule(text)?
-        assert f.rules[0].to_wire(31) == std.bytes.of_str(text)
+        assert f.rules[0].to_wire(31) is .Some(back) && back == std.bytes.of_str(text)
     }
 }

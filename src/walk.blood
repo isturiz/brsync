@@ -30,6 +30,27 @@ priv fn tidy(path: [u8]) -> Vec<u8> {
     if out.is_empty() { b".".to_vec() } else { out }
 }
 
+/// Where `path` is, from the root of the file system or, for a daemon's client, of the module.
+pub fn absolute_path(path: [u8], confined: bool) -> Vec<u8> needs { Posix } fails { std.os.Errno } {
+    let whole: Vec<u8> = b"/".to_vec()
+    if confined { whole.push_bytes(path) } else if path.len() > 0 && path[0] == '/' { whole = path.to_vec() } else {
+        let here: Vec<u8> = std.Vec.filled(4096, 0u8)
+        if Posix.getcwd(mut here) == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+        whole = here[0..std.bytes.find_byte(here, 0, here.len(), 0)].to_vec()
+        whole.push('/')
+        whole.push_bytes(path)
+    }
+    join_bytes(b"/", bare_module_path(whole))
+}
+
+/// Without `.`, `..` and doubled slashes, and without a slash at either end.
+priv fn bare_module_path(path: [u8]) -> Vec<u8> {
+    let clean: Vec<u8> = path_in_module(path, "", false)
+    if std.bytes.eq(clean, b"./") { return Vec.new() }
+    if clean[clean.len() - 1] == '/' { clean.truncate(clean.len() - 1) }
+    clean
+}
+
 pub fn Source.parse(arg: [u8], relative: bool) -> Source {
     if arg.is_empty() { return Source { base: b".".to_vec(), name: b".".to_vec() } }
     if relative {
@@ -156,13 +177,13 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 }
 
 /// Builds the unsorted list for `paths`.
-pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
+pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
     let w = Walker { list: Vec.new(), io_error: 0, groups: Map.new() }
     let bases: Vec<Vec<u8>> = []
     for s in list_sources(o, paths, names) {
         let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
         if index == bases.len() { bases.push(s.base.clone()) }
-        try { w.walk_source(mut c, o, s, index, kind)? } catch {
+        try { w.walk_source(mut c, mut o, s, index, kind)? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
                 c.complain("link_stat \"${shown(join_path(s.base, s.name))}\" failed: ${std.os.Errno { code }.message()} ($code)")?
@@ -173,7 +194,7 @@ pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec
     Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error }
 }
 
-priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
+priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
     let tree: Tree = if o.confined { Tree.open_confined(s.base)? } else { Tree.open(s.base)? }
     defer Tree.close(move tree)
     tree.follow = o.copy_links
@@ -193,6 +214,8 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
         }
     }
     let root: bool = std.bytes.eq(s.name, b".")
+    if o.filter.needs_root() { o.filter.start(absolute_path(s.base, o.confined)?, root, o.confined) }
+    o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
     if !root && o.filter.excludes(s.name, is_dir(meta.mode), .Sending) { return }
     if is_dir(meta.mode) && !o.recursive && !o.dirs {
         c.inform("skipping directory ${shown(s.name)}")?
@@ -216,6 +239,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
                 continue
             },
         }
+        o.filter.enter(mut tree, dir)?
         for item in names {
             let path: Vec<u8> = join_path(dir, item.name)
             let found: Option<Meta> = try { tree.stat(path)? } catch {

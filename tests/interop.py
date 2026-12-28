@@ -464,6 +464,81 @@ def omit_link_times(s, d): basic(s); os.symlink("a.txt", f"{d}/link")
 omit_link_times.no_link_times = True
 
 
+# ---- filter rules kept in files. "{W}" in an argument is the directory that holds both trees.
+
+def ruled(s, d, name=".r"):
+    for t in (s, d):
+        for n in ("a", "b", "c", "d/a", "d/b", "d/c", "d/e/a", "d/e/b", "d/e/c", "d/e/x.o", "keep/b"): write(f"{t}/{n}", n)
+        for n in ("a", "b", "old/a", "old/b", "d/e/z"): write(f"{d}/{n}" if t == d else f"{s}/only/{n}", n)
+    for t in (s, d):
+        write(f"{t}/{name}", "# a comment\n; another\n\n- b\n"); write(f"{t}/d/{name}", "+ b\n- /c\n"); write(f"{t}/d/e/{name}", "!\n- a\n-s x.o\n")
+
+# Before protocol 29 stock rsync refuses these rules even when nobody has to be told.
+@scenario(["-a", "--filter=: .r"], protocols=(29, 30, 31))
+def dir_merge(s, d): ruled(s, d); shutil.rmtree(d); os.makedirs(d)
+
+@scenario(["-a", "--delete", "--filter=: .r"])
+def dir_merge_delete(s, d): ruled(s, d)
+
+@scenario(["-a", "--delete", "--delete-excluded", "--filter=: .r"])
+def dir_merge_delete_excluded(s, d): ruled(s, d)
+
+@scenario(["-a", "--delete", "--filter=+ c", "--filter=:ne .r", "--filter=- z"])
+def dir_merge_not_inherited(s, d): ruled(s, d)
+
+@scenario(["-a", "--delete", "--filter=:w- .words", "--filter=:s .q"])
+def dir_merge_words(s, d): ruled(s, d); write(f"{s}/keep/.q", "- b\n"); write(f"{d}/only/.q", "- old\n"); write(f"{s}/d/.words", "a  b\tx.o\n"); write(f"{d}/d/.words", "a  b\tx.o\n")
+
+@scenario("-aF --delete", protocols=True)
+def filter_files(s, d): ruled(s, d, ".rsync-filter")
+
+@scenario("-aFF --delete")
+def filter_files_hidden(s, d): ruled(s, d, ".rsync-filter")
+
+@scenario("-aF --delete")
+def filter_file_above(s, d):
+    ruled(s, d); write(f"{s}/../.rsync-filter", "- /src/d/a\n- /dst/d/a\n- keep/\n")
+
+@scenario("-aF")
+def filter_file_above_without_slash(s, d): ruled(s, d, ".rsync-filter"); write(f"{s}/../.rsync-filter", "- /src/d/a\n- c\n")
+filter_file_above_without_slash.sources = lambda s: [s]
+
+@scenario(["-a", "--filter=: .r"])
+def dir_merge_without_slash(s, d): ruled(s, d); write(f"{s}/../.r", "- *\n")
+dir_merge_without_slash.sources = lambda s: [s, f"{s}/d/e"]
+
+@scenario(["-aR", "--filter=: .r"])
+def dir_merge_relative(s, d): ruled(s, d)
+dir_merge_relative.sources = lambda s: [f"{s}/./d/e", f"{s}/./keep"]
+
+@scenario(["-a", "--delete", "--filter=. {W}/rules"], protocols=(29, 30, 31))
+def merge_file(s, d):
+    ruled(s, d); write(f"{s}/../rules", f"- a\n. {s}/../more\n+ b\n"); write(f"{s}/../more", "- c\n: .r\n")
+
+@scenario(["-a", "--filter=.w- {W}/words", "--exclude-from={W}/more"])
+def merge_words(s, d): ruled(s, d); write(f"{s}/../words", "a b\nx.o"); write(f"{s}/../more", "+ d/a\n# no\nz\n")
+
+@scenario(["-a", "--delete", "--filter=-p junk", "--filter=-p *.tmp"], protocols=True)
+def perishable(s, d):
+    write(f"{s}/f"); write(f"{s}/junk"); write(f"{d}/junk"); write(f"{d}/gone/junk"); write(f"{d}/gone/x"); write(f"{d}/also/gone/a.tmp"); write(f"{d}/a.tmp")
+
+@scenario(["-a", "--filter=-/ {W}/src/d/a", "--filter=-/ e/b", "--filter=-/ keep"])
+def absolute_rules(s, d): ruled(s, d); shutil.rmtree(d); os.makedirs(d)
+
+@scenario("-aC --delete", protocols=True)
+def cvs_exclude(s, d):
+    for t in (s, d):
+        for n in ("a.o", "a.c", "core", "tags", "x~", "#x#", ".git/config", "d/CVS/Root", "d/b.old", "d/mine", "d/e/mine", "price$", "_$tmp"): write(f"{t}/{n}", n)
+        write(f"{t}/d/.cvsignore", "mine\nother")
+    write(f"{d}/gone/a.o"); write(f"{d}/gone/x"); write(f"{d}/kept.o")
+
+@scenario(["-a", "--delete", "--filter=:C", "--filter=-C"])
+def cvs_rules(s, d): cvs_exclude(s, d)
+
+@scenario(["-a", "--filter=: .r"], itemize=False, only_status_and_count=True, push_only=True)
+def bad_filter_file(s, d): write(f"{s}/f"); write(f"{s}/.r", "nonsense\n")
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -503,7 +578,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     else: remote = [f"--rsync-path={server}"] if server != client else []
     if "files_from" in sc:
         with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
-    argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names") for a in sc["args"]] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
+    argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
         status, out, err = p.returncode, p.stdout, p.stderr
@@ -678,7 +753,7 @@ def main():
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         asked = [int(p) for p in ctx.protocols.split(",")]
         for protocol in [p for p in asked if sc["protocols"] is True or p in sc["protocols"]] if sc["protocols"] and stock else [None]:
-            for direction in ("push", "pull"):
+            for direction in ("push",) if sc.get("push_only") else ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29
                 want = run(sc, ref, ref, direction, protocol, ctx, itemize)

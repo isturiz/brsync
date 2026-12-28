@@ -8,7 +8,12 @@ pub enum Verdict { Included, Excluded, Unmatched }
 
 /// Which end asks: the sender hides files, the receiver protects them from deletion.
 @derive(Copy, Eq, Show)
-pub enum Side { Sending, Receiving }
+pub enum Side {
+    Sending,
+    Receiving,
+    /// The receiver, inside a directory that is going away.
+    Doomed,
+}
 
 pub struct Rule {
     pub include: bool
@@ -21,19 +26,41 @@ pub struct Rule {
     pub negated: bool
     pub for_sender: bool
     pub for_receiver: bool
+    /// Doesn't keep a directory alive that is being deleted.
+    pub perishable: bool
+    /// One of the patterns of `-C`: perishable only where the protocol knows what that is.
+    pub from_cvs: bool
+    /// Matches the path from the root of the file system.
+    pub absolute: bool
+    /// Stands for the rules of a file in each directory: `Filter.merges[merge]`.
+    pub merge: Option<u64>
+    /// Follows from another rule, which the other side also has.
+    pub implied: bool
+    /// The directory of the transfer an anchored pattern starts at, when a file there gave it.
+    pub strip: Vec<u8>
+    /// Or how the transfer's root is called from a directory above, for the same reason.
+    pub lead: Vec<u8>
     priv has_slash: bool
     priv has_deep: bool
 }
 
-pub struct Filter { pub rules: Vec<Rule> }
+pub struct Filter {
+    pub rules: Vec<Rule>
+    pub merges: Vec<Merge>
+    pub scopes: Scopes
+    /// `--delete-excluded`: a rule that names no side only hides files from the sender.
+    pub sender_only: bool
+}
 
-pub fn Filter.new() -> Filter { Filter { rules: Vec.new() } }
+pub fn Filter.new() -> Filter {
+    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false }
+}
 
 priv fn ends_with(text: [u8], tail: [u8]) -> bool {
     text.len() >= tail.len() && std.bytes.eq(text[text.len() - tail.len()..text.len()], tail)
 }
 
-priv fn starts_with(text: [u8], head: [u8]) -> bool {
+pub fn starts_with(text: [u8], head: [u8]) -> bool {
     text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head)
 }
 
@@ -51,51 +78,20 @@ pub fn Rule.new(include: bool, text: [u8]) -> Rule {
     let deep: bool = std.bytes.find(pattern, 0, pattern.len(), b"**") < pattern.len()
     Rule {
         include, pattern, anchored, dir_only, whole_tree,
-        negated: false, for_sender: true, for_receiver: true, has_slash: slash, has_deep: deep,
+        negated: false, for_sender: true, for_receiver: true, perishable: false, from_cvs: false, absolute: false,
+        merge: .None, implied: false, strip: Vec.new(), lead: Vec.new(), has_slash: slash, has_deep: deep,
     }
 }
 
-/// Reads a rule as `--filter` takes it: `- *.o`, `+ /keep/`, `P saved`, `-! x`, `!`.
+/// Reads a rule that needs no file: `- *.o`, `+ /keep/`, `P saved`, `-! x`, `!`.
 pub fn Filter.add_rule(mut f: Filter, text: [u8]) fails { Fault } {
-    if std.bytes.eq(text, b"!") || std.bytes.eq(text, b"clear") {
-        f.rules.clear()
-        return
+    match parse_line(text, Merge.plain())? {
+        .Clear => f.rules.clear(),
+        .One { rule } => f.rules.push(move rule),
+        .Cvs => f.add_cvs(Vec.new(), true),
+        .Each { merge } => f.add_merge(move merge),
+        .Now { .. } => fail Fault.new(EXIT_SYNTAX, "a merge file can't be read here: ${shown(text)}"),
     }
-    let kind: u8 = 0
-    let at: u64 = 0
-    if starts_with(text, b"exclude") { kind = '-'; at = 7 }
-    else if starts_with(text, b"include") { kind = '+'; at = 7 }
-    else if starts_with(text, b"protect") { kind = 'P'; at = 7 }
-    else if starts_with(text, b"risk") { kind = 'R'; at = 4 }
-    else if starts_with(text, b"hide") { kind = 'H'; at = 4 }
-    else if starts_with(text, b"show") { kind = 'S'; at = 4 }
-    else if text.len() > 0 { kind = text[0]; at = 1 }
-    let include: bool = kind == '+' || kind == 'S' || kind == 'R'
-    if !include && kind != '-' && kind != 'P' && kind != 'H' {
-        fail Fault.new(EXIT_SYNTAX, "unsupported filter rule: ${shown(text)}")
-    }
-    if at < text.len() && text[at] == ',' { at += 1 }
-    let negated: bool = false
-    let absolute: bool = false
-    let sender: bool = kind != 'P' && kind != 'R'
-    let receiver: bool = kind != 'H' && kind != 'S'
-    let sided: bool = false
-    while at < text.len() && text[at] != ' ' && text[at] != '_' {
-        let m: u8 = text[at]
-        if m == '!' { negated = true }
-        else if m == '/' { absolute = true }
-        else if m == 's' { if !sided { receiver = false }; sender = true; sided = true }
-        else if m == 'r' { if !sided { sender = false }; receiver = true; sided = true }
-        else if m != 'p' { fail Fault.new(EXIT_SYNTAX, "unsupported modifier in filter rule: ${shown(text)}") }
-        at += 1
-    }
-    if at + 1 >= text.len() { fail Fault.new(EXIT_SYNTAX, "filter rule without a pattern: ${shown(text)}") }
-    if absolute { fail Fault.new(EXIT_SYNTAX, "absolute-path filter rules aren't supported: ${shown(text)}") }
-    let rule = Rule.new(include, text[at + 1..text.len()])
-    rule.negated = negated
-    rule.for_sender = sender
-    rule.for_receiver = receiver
-    f.rules.push(move rule)
 }
 
 /// Reads a line of `--exclude` or `--include`, where a leading `+ ` or `- ` still wins.
@@ -116,32 +112,74 @@ pub fn Filter.add_lines(mut f: Filter, include: bool, data: [u8]) {
     }
 }
 
-/// The rule in the syntax every protocol from 26 on reads.
-pub fn Rule.to_wire(r: Rule, protocol: i32) -> Vec<u8> {
+/// The rule in the syntax every protocol from 26 on reads. `.None` when an old one can't have it.
+pub fn Rule.to_wire(r: Rule, protocol: i32) -> Option<Vec<u8>> {
+    if protocol < 29 && (r.negated || r.absolute) { return .None }
     let out: Vec<u8> = []
     out.push(if r.include { '+' } else { '-' })
+    if r.absolute { out.push('/') }
+    if r.negated { out.push('!') }
     if protocol >= 29 {
-        if r.negated { out.push('!') }
         if r.for_sender && !r.for_receiver { out.push('s') }
         if r.for_receiver && !r.for_sender { out.push('r') }
     }
+    if r.perishable && protocol >= 30 { out.push('p') }
     out.push(' ')
     if r.anchored { out.push('/') }
     out.push_bytes(r.pattern)
     if r.whole_tree { out.push_bytes(b"/***") }
     if r.dir_only { out.push('/') }
-    out
+    .Some(out)
 }
 
-/// `path` is relative to the root of the transfer.
+/// `path` is relative to the root of the transfer. With merge files, the directory it's in has to
+/// have been entered.
 pub fn Filter.verdict(f: Filter, path: [u8], dir: bool, side: Side) -> Verdict {
     for r in f.rules {
-        let applies: bool = if side is .Sending { r.for_sender } else { r.for_receiver }
-        if applies && r.matches(path, dir) != r.negated {
-            return if r.include { .Included } else { .Excluded }
+        if r.merge is .Some(k) {
+            if !r.applies_to(side) { continue }
+            let found: Verdict = f.scopes.verdict(k, path, dir, side)
+            if !(found is .Unmatched) { return found }
+        } else {
+            let found: Verdict = r.verdict(path, dir, side, f.scopes.root)
+            if !(found is .Unmatched) { return found }
         }
     }
     .Unmatched
+}
+
+pub fn Rule.applies_to(r: Rule, side: Side) -> bool {
+    match side {
+        .Sending => r.for_sender,
+        .Receiving => r.for_receiver,
+        .Doomed => r.for_receiver && !r.perishable,
+    }
+}
+
+/// What this rule alone says. `root` is the absolute path of the transfer's root.
+pub fn Rule.verdict(r: Rule, path: [u8], dir: bool, side: Side, root: [u8]) -> Verdict {
+    if !r.applies_to(side) { return .Unmatched }
+    let hit: bool = false
+    if r.absolute {
+        let whole: Vec<u8> = join_path(root, path)
+        let start: u64 = if whole.len() > 0 && whole[0] == '/' { 1 } else { 0 }
+        hit = r.matches(whole[start..whole.len()], dir)
+    } else if r.anchored && !r.lead.is_empty() {
+        hit = r.matches(join_path(r.lead, path), dir)
+    } else if r.anchored && !r.strip.is_empty() {
+        let n: u64 = r.strip.len()
+        hit = path.len() > n + 1 && path[n] == '/' && std.bytes.eq(path[0..n], r.strip) && r.matches(path[n + 1..path.len()], dir)
+    } else {
+        hit = r.matches(path, dir)
+    }
+    if hit == r.negated { .Unmatched } else if r.include { .Included } else { .Excluded }
+}
+
+/// Whether a rule asks where the transfer's root is.
+pub fn Filter.needs_root(f: Filter) -> bool {
+    if !f.merges.is_empty() { return true }
+    for r in f.rules { if r.absolute { return true } }
+    false
 }
 
 pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {

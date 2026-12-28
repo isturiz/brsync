@@ -28,6 +28,8 @@ pub struct Receiver {
     dirs: Vec<DirFix>
     /// Every name in the list. The other side chose them, hence the keyed hash.
     names: std.SecureMap<Vec<u8>, bool>
+    /// What excluded files to spare when deleting.
+    filter: Filter
     backup_root: Vec<u8>
     /// Which file to start from, when it isn't the one at the destination.
     basis_of: Map<u64, Basis>
@@ -104,7 +106,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         list, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
-        names, backup_root: Vec.new(), basis_of: Map.new(),
+        names, filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
         seen_dir: .None, seen: Vec.new(), removed: 0, delete_refused: false, salt: random_number()?,
     }
@@ -171,7 +173,8 @@ priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { 
     for i in 0..list.len() {
         let e: Entry = list[i]
         let excluded: bool = false
-        if !o.relative && !e.is_root() {
+        // The files that hold per-directory rules are there, not here: that has to be trusted.
+        if !o.relative && !e.is_root() && o.filter.merges.is_empty() {
             let dir: [u8] = parent_of(e.name)
             if !std.bytes.eq(dir, last_dir) {
                 last_dir = dir.to_vec()
@@ -187,7 +190,7 @@ priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { 
 
 /// Decides whether `dest` is a directory to fill or the name for a single file.
 priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest: [u8]) -> Tree
-    needs { std.os.Libc } fails { Fault }
+    needs { std.os.Libc, Posix } fails { Fault }
 {
     let many: bool = r.list.len() > 1 || (r.list.len() == 1 && is_dir(r.list[0].mode))
     let ends_in_slash: bool = dest.len() > 0 && dest[dest.len() - 1] == '/'
@@ -254,6 +257,12 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     if r.rename_to.is_some() && folder.is_empty() { folder = if dest.len() > 0 && dest[0] == '/' { b"/".to_vec() } else { b".".to_vec() } }
     if !o.backup_dir.is_empty() {
         r.backup_root = if o.backup_dir[0] == '/' { o.backup_dir.clone() } else { join_path(folder, o.backup_dir) }
+    }
+    if r.filter.needs_root() {
+        let root: Vec<u8> = try { absolute_path(folder, o.confined)? } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't find ${shown(folder)}", e) }
+        let listed: bool = false
+        for e in r.list { if e.is_root() { listed = true } }
+        r.filter.start(root, listed, o.confined)
     }
     try { if o.confined { Tree.open_confined(folder)? } else { Tree.open(folder)? } } catch {
         e => fail Fault.os(EXIT_FILE_SELECT, "can't enter ${shown(folder)}", e),
@@ -1256,11 +1265,12 @@ priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
     let dir: Vec<u8> = r.list[i].name.clone()
     let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => return }
     names.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.bytes.cmp(b.name, a.name) }
+    r.filter.enter(mut tree, dir)?
     for item in names {
         let path: Vec<u8> = join_path(dir, item.name)
         if r.names.contains(path) { continue }
         let m: Meta = (try { tree.stat(path)? } catch { std.os.Errno { .. } => .None }) ?? continue
-        if o.filter.excludes(path, is_dir(m.mode), .Receiving) { continue }
+        if r.filter.excludes(path, is_dir(m.mode), .Receiving) { continue }
         let _ = r.remove(mut c, o, mut tree, path, m, true)?
     }
 }
@@ -1277,10 +1287,11 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
             },
         }
         names.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.bytes.cmp(b.name, a.name) }
+        r.filter.enter(mut tree, path)?
         for item in names {
             let below: Vec<u8> = join_path(path, item.name)
             let inner: Meta = (try { tree.stat(below)? } catch { std.os.Errno { .. } => .None }) ?? continue
-            if o.filter.excludes(below, is_dir(inner.mode), .Receiving) { empty = false; continue }
+            if r.filter.excludes(below, is_dir(inner.mode), .Doomed) { empty = false; continue }
             if !r.remove(mut c, o, mut tree, below, inner, true)? { empty = false }
         }
         if !empty {
