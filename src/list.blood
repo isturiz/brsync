@@ -124,14 +124,15 @@ pub struct Fields {
     pub specials: bool
     pub links: bool
     pub hard: bool
-    pub digest: bool
+    /// Bytes of each file's digest, or zero.
+    pub digest: u64
     pub ids_by_name: bool
 }
 
-pub fn Fields.of(o: Options) -> Fields {
+pub fn Fields.of(o: Options, kind: HashKind) -> Fields {
     Fields {
         uid: o.owner, gid: o.group, devices: o.devices, specials: o.specials, links: o.links,
-        hard: o.hard_links, digest: o.checksum, ids_by_name: !o.numeric_ids,
+        hard: o.hard_links, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
     }
 }
 
@@ -155,7 +156,10 @@ pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32) needs 
     // For protocol 30 on: which entry was the first name of each file.
     let firsts: Map<u64, i32> = Map.new()
     for i in 0..list.len() { send_entry(mut c, list[i], i.to_i32(), f, mut last, mut firsts)? }
-    if c.protocol >= 31 && io_error != 0 {
+    if c.varint_flags {
+        c.write_varint(0)?
+        c.write_varint(io_error)?
+    } else if c.protocol >= 31 && io_error != 0 {
         c.write_u16((X_EXTENDED | X_IO_ERROR_END).to_u16())?
         c.write_varlong(io_error.to_i64(), 1)?
     } else {
@@ -209,7 +213,9 @@ priv fn send_entry(
     if rest > 255 { flags = flags | X_LONG_NAME }
 
     // A zero byte ends the list, so an entry's flags are never zero.
-    if c.protocol >= 28 {
+    if c.varint_flags {
+        c.write_varint((if flags == 0 { X_EXTENDED } else { flags }).to_i32())?
+    } else if c.protocol >= 28 {
         if flags == 0 && !is_dir(e.mode) { flags = X_TOP_DIR }
         if flags & 0xff00 != 0 || flags == 0 {
             c.write_u16((flags | X_EXTENDED).to_u16())?
@@ -263,7 +269,7 @@ priv fn send_entry(
             c.write_varlong(index.to_i64(), 3)?
         }
     }
-    if f.digest && (is_reg(e.mode) || c.protocol < 28) { c.write(e.digest)? }
+    if f.digest > 0 && (is_reg(e.mode) || c.protocol < 28) { c.write(e.digest[0..f.digest])? }
 }
 
 /// A 32-bit number: fixed up to protocol 29, variable from 30 on.
@@ -302,10 +308,13 @@ pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fa
     let io_error: i32 = 0
     let hard_ids: Map<(i64, i64), u64> = Map.new()
     loop {
-        let flags: u32 = c.read_u8()?.to_u32()
-        if flags == 0 { break }
-        if c.protocol >= 28 && flags & X_EXTENDED != 0 { flags = flags | (c.read_u8()?.to_u32() << 8) }
-        if c.protocol >= 30 && flags == X_EXTENDED | X_IO_ERROR_END {
+        let flags: u32 = if c.varint_flags { c.read_varint()?.to_u32() } else { c.read_u8()?.to_u32() }
+        if flags == 0 {
+            if c.varint_flags { io_error = c.read_varint()? }
+            break
+        }
+        if !c.varint_flags && c.protocol >= 28 && flags & X_EXTENDED != 0 { flags = flags | (c.read_u8()?.to_u32() << 8) }
+        if !c.varint_flags && c.protocol >= 30 && flags == X_EXTENDED | X_IO_ERROR_END {
             io_error = c.read_varint()?
             break
         }
@@ -412,9 +421,9 @@ priv fn receive_entry(
             e.hard = .Some(list.len())
         }
     }
-    if f.digest && (is_reg(e.mode) || c.protocol < 28) {
-        let d: [u8] = c.take(16)?
-        for i in 0u64..16 { e.digest[i] = d[i] }
+    if f.digest > 0 && (is_reg(e.mode) || c.protocol < 28) {
+        let d: [u8] = c.take(f.digest)?
+        for i in 0..f.digest { e.digest[i] = d[i] }
     }
     if is_dir(e.mode) {
         e.top = flags & X_TOP_DIR != 0

@@ -55,7 +55,7 @@ test "the order is a total order" (seed: u64) {
 test "a list survives the wire in every protocol" {
     provide { std.os.Libc } {
         for protocol in [27i32, 28, 29, 30, 31] {
-            for digest in [false, true] {
+            for digest in [0u64, 8, 16] {
                 let f = Fields {
                     uid: true, gid: true, devices: true, specials: true, links: true, hard: true,
                     digest, ids_by_name: true,
@@ -63,9 +63,11 @@ test "a list survives the wire in every protocol" {
                 let list = sample(protocol)
                 let out = Conn.new(-1, -1)
                 out.protocol = protocol
+                out.varint_flags = protocol == 31 && digest == 8
                 send_list(mut out, list, f, 0)?
                 let back = Conn.over(out.queued())
                 back.protocol = protocol
+                back.varint_flags = out.varint_flags
                 let got = receive_list(mut back, f)?
                 assert got.list.len() == list.len()
                 for i in 0..list.len() {

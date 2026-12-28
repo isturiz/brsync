@@ -22,10 +22,10 @@ test "the server's command line parses back" {
     provide { std.os.Libc } {
         let o = parsed("-aHnz --delete --size-only --max-size=1K a b")?
         let args = o.server_args(true)
-        assert joined(args) == "--server -nlHogDtprze.LfxC --size-only --delete --max-size=1024"
+        assert joined(args) == "--server -nlHogDtprze.LfxCv --size-only --delete --max-size=1024"
         let s = Options.parse(args)?
         assert s.server && !s.sender && s.hard_links && s.dry_run && s.compress && s.delete is .Default
-        assert s.client_info == b".LfxC".to_vec()
+        assert s.client_info == b".LfxCv".to_vec()
         assert joined(o.server_args(false)).starts_with("--server --sender ")
     }
 }

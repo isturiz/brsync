@@ -116,14 +116,14 @@ priv struct Walker {
 }
 
 /// Builds the unsorted list for `o.paths`.
-pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
+pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
     let w = Walker { list: Vec.new(), io_error: 0, groups: Map.new() }
     let bases: Vec<Vec<u8>> = []
     for arg in paths {
         let s = Source.parse(arg, o.relative)
         let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
         if index == bases.len() { bases.push(s.base.clone()) }
-        try { w.walk_source(mut c, o, s, index)? } catch {
+        try { w.walk_source(mut c, o, s, index, kind)? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
                 c.complain("link_stat \"${shown(arg)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
@@ -134,7 +134,7 @@ pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked need
     Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error }
 }
 
-priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
+priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
     let tree: Tree = if o.confined { Tree.open_confined(s.base)? } else { Tree.open(s.base)? }
     defer Tree.close(move tree)
     tree.follow = o.copy_links
@@ -158,7 +158,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
         return
     }
     let before: u64 = w.list.len()
-    w.add(mut c, o, mut tree, s.name, meta, index)?
+    w.add(mut c, o, mut tree, s.name, meta, index, kind)?
     if !is_dir(meta.mode) || w.list.len() == before { return }
     let descend: bool = o.recursive || root
     w.list[before].top = descend
@@ -194,7 +194,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
             if o.filter.excludes(path, is_dir(m.mode), .Sending) { continue }
             let into: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == meta.dev)
             let at: u64 = w.list.len()
-            w.add(mut c, o, mut tree, path, m, index)?
+            w.add(mut c, o, mut tree, path, m, index, kind)?
             if into && w.list.len() > at {
                 w.list[at].content = true
                 pending.push(move path)
@@ -204,7 +204,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
 }
 
 /// Adds one file, unless the options leave its type out.
-priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], m: Meta, index: u64) needs { std.os.Libc, Posix } fails { Fault } {
+priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], m: Meta, index: u64, kind: HashKind) needs { std.os.Libc, Posix } fails { Fault } {
     let e = Entry.new(path.to_vec(), m)
     e.root = index
     // What the options leave out is listed all the same: the receiver skips it and says so.
@@ -226,7 +226,7 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         e.hard = .Some(group)
     }
     if o.checksum && is_reg(m.mode) {
-        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), digest_kind(c.protocol))? } catch {
+        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), kind)? } catch {
             std.os.Errno { code } => {
                 // It fails again, and is reported, if the receiver asks for it.
                 if code == std.os.ENOENT { w.io_error = w.io_error | IOERR_VANISHED }

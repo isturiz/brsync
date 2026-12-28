@@ -59,6 +59,8 @@ pub struct Conn {
     /// This side was started by the other: its messages go through the connection.
     pub is_server: bool
     pub protocol: i32
+    /// The flags of a list entry are one variable-length number.
+    pub varint_flags: bool
     pub timeout_ms: i32
     pub bytes_in: u64
     pub bytes_out: u64
@@ -106,6 +108,7 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         ndx_out: NdxCodec.new(),
         is_server: false,
         protocol: PROTOCOL_MAX,
+        varint_flags: false,
         timeout_ms: -1,
         bytes_in: 0,
         bytes_out: 0,

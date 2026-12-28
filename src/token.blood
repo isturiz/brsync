@@ -26,12 +26,13 @@ pub struct TokenWriter {
     /// The last block of the run before.
     priv run_end: u64
     priv unflushed: bool
+    priv remembers: bool
 }
 
-pub fn TokenWriter.new(level: Option<u8>) -> TokenWriter {
+pub fn TokenWriter.new(level: Option<u8>, remembers: bool) -> TokenWriter {
     let zip: Vec<Deflater> = []
     if level is .Some(l) { zip.push(Deflater.new(l)) }
-    TokenWriter { zip, run_start: 0, run_len: 0, run_end: 0, unflushed: false }
+    TokenWriter { zip, run_start: 0, run_len: 0, run_end: 0, unflushed: false, remembers }
 }
 
 pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { std.os.Libc } fails { Fault } {
@@ -76,7 +77,7 @@ pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]
     t.end_data(mut c)?
     if t.run_len == 0 { t.run_start = index }
     t.run_len += 1
-    t.zip[0].remember(data)
+    if t.remembers { t.zip[0].remember(data) }
 }
 
 priv fn TokenWriter.end_data(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc } fails { Fault } {
@@ -125,12 +126,13 @@ pub struct TokenReader {
     priv unsynced: bool
     /// Read, but data came out first.
     priv held: Option<Token>
+    priv remembers: bool
 }
 
-pub fn TokenReader.new(compressed: bool) -> TokenReader fails { Fault } {
+pub fn TokenReader.new(compressed: bool, remembers: bool) -> TokenReader fails { Fault } {
     let zip: Vec<Inflater> = []
     if compressed { zip.push(Inflater.new()?) }
-    TokenReader { zip, data: Vec.new(), left: 0, next_block: 0, run_left: 0, unsynced: false, held: .None }
+    TokenReader { zip, data: Vec.new(), left: 0, next_block: 0, run_left: 0, unsynced: false, held: .None, remembers }
 }
 
 pub fn TokenReader.next(mut t: TokenReader, mut c: Conn) -> Token needs { std.os.Libc } fails { Fault } {
@@ -192,5 +194,5 @@ priv fn TokenReader.next_plain(mut t: TokenReader, mut c: Conn) -> Token needs {
 
 /// The contents of the block just read, which later compressed data may refer to.
 pub fn TokenReader.remember(mut t: TokenReader, data: [u8]) fails { Fault } {
-    if !t.zip.is_empty() { t.zip[0].remember(data)? }
+    if t.remembers && !t.zip.is_empty() { t.zip[0].remember(data)? }
 }

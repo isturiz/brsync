@@ -55,11 +55,23 @@ pub fn Rolling.add(mut r: Rolling, new: u8) {
     r.b = r.b + r.a
 }
 
-/// How the block checksums of a session are seeded.
+/// What the two ends agreed on about checksums and compression.
 @derive(Copy)
-pub struct Seeding { pub kind: HashKind, pub seed: i32, pub seed_first: bool }
+pub struct Seeding {
+    pub kind: HashKind
+    pub seed: i32
+    /// MD5 block checksums start with the seed instead of ending with it.
+    pub seed_first: bool
+    /// `zlib`, unlike `zlibx`, puts matched blocks in the compressor's history.
+    pub zip_blocks: bool = true
+}
 
 pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 16] {
+    if s.kind is .Xxh64 {
+        let h = Hasher.seeded(.Xxh64, s.seed.to_i64().to_u64())
+        h.update(data)
+        return h.digest()
+    }
     let h = Hasher.new(s.kind)
     let seed = std.bytes.Bytes.with_capacity(4)
     put_i32(mut seed, s.seed)
@@ -103,7 +115,7 @@ priv fn bit_len(x: u64) -> u64 { 64 - x.leading_zeros() }
 
 /// Picks the sizes for a file of `size` bytes: blocks near its square root, and just enough of
 /// the strong checksum to make a false match unlikely. `full` sends all of it.
-pub fn Sums.plan(size: u64, fixed: u64, full: bool, protocol: i32) -> Sums {
+pub fn Sums.plan(size: u64, fixed: u64, full: bool, protocol: i32, digest_len: u64) -> Sums {
     if size == 0 { return Sums.none() }
     let most: u64 = if protocol >= 30 { BLOCK_MAX } else { BLOCK_MAX_OLD }
     let block: u64 = std.num.min(fixed, most)
@@ -119,7 +131,7 @@ pub fn Sums.plan(size: u64, fixed: u64, full: bool, protocol: i32) -> Sums {
     Sums {
         count: (size + block - 1) / block,
         block,
-        strong_len: if full { 16 } else { std.num.clamp(strong, 2, 16) },
+        strong_len: if full { digest_len } else { std.num.clamp(strong, 2, digest_len) },
         remainder: size % block,
         weak: Vec.new(),
         strong: Vec.new(),
@@ -133,18 +145,18 @@ pub fn write_sum_head(mut c: Conn, s: Sums) needs { std.os.Libc } fails { Fault 
     c.write_i32(s.remainder.to_i32())?
 }
 
-pub fn read_sum_head(mut c: Conn) -> Sums needs { std.os.Libc } fails { Fault } {
+pub fn read_sum_head(mut c: Conn, digest_len: u64) -> Sums needs { std.os.Libc } fails { Fault } {
     let s = Sums.none()
     s.count = c.read_count("block count", 0x7fff_ffff)?
     s.block = c.read_count("block length", BLOCK_MAX_OLD)?
-    s.strong_len = c.read_count("checksum length", 16)?
+    s.strong_len = c.read_count("checksum length", digest_len)?
     s.remainder = c.read_count("last block length", BLOCK_MAX_OLD)?
     if s.remainder > s.block || (s.count > 0 && s.block == 0) { fail Fault.stream("impossible block lengths") }
     s
 }
 
-pub fn read_sums(mut c: Conn) -> Sums needs { std.os.Libc } fails { Fault } {
-    let s = read_sum_head(mut c)?
+pub fn read_sums(mut c: Conn, digest_len: u64) -> Sums needs { std.os.Libc } fails { Fault } {
+    let s = read_sum_head(mut c, digest_len)?
     for _ in 0..s.count {
         s.weak.push(c.read_i32()?.to_u32())
         s.strong.push_bytes(c.take(s.strong_len)?)
@@ -242,7 +254,7 @@ priv const LITERAL_HIGH: u64 = 262144
 pub fn send_delta(
     mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, level: Option<u8>, forward_only: bool,
 ) -> DeltaStats needs { std.os.Libc } fails { Fault } {
-    let out = TokenWriter.new(level)
+    let out = TokenWriter.new(level, seeding.zip_blocks)
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}
     let done: u64 = 0
@@ -262,7 +274,7 @@ pub fn send_delta(
     let digest: [u8; 16] = hasher.digest()
     // A digest that can't be right makes the receiver ask again, or report the file.
     if w.damaged { digest[0] = digest[0] ^ 0xff }
-    c.write(digest)?
+    c.write(digest[0..seeding.kind.len()])?
     stats
 }
 

@@ -1,0 +1,29 @@
+namespace brsync
+
+pub fn bench_md5(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = std.Vec.filled(1048576, 7u8)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(digest_of(.Md5, data)[0].to_u64()) }
+    acc
+}
+
+pub fn bench_md4(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = std.Vec.filled(1048576, 7u8)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(digest_of(.Md4, data)[0].to_u64()) }
+    acc
+}
+
+pub fn bench_std_md5(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = std.Vec.filled(1048576, 7u8)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(std.crypto.md5(data)[0].to_u64()) }
+    acc
+}
+
+pub fn bench_rolling(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = std.Vec.filled(1048576, 7u8)
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(Rolling.of(data).sum().to_u64()) }
+    acc
+}

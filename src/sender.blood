@@ -3,9 +3,9 @@ namespace brsync
 
 pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts } fails { Fault } {
     exchange_rules(mut c, mut o, true)?
-    let w: Walked = walk_sources(mut c, o, o.paths)?
+    let w: Walked = walk_sources(mut c, o, o.paths, seeding.kind)?
     sort_list(mut w.list, c.protocol)
-    let f = Fields.of(o)
+    let f = Fields.of(o, seeding.kind)
     send_list(mut c, w.list, f, w.io_error)?
     if f.ids_by_name {
         if f.uid { send_names(mut c, w.list, .User)? }
@@ -56,7 +56,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             totals.sent_size += e.size
             continue
         }
-        let sums: Sums = read_sums(mut c)?
+        let sums: Sums = read_sums(mut c, seeding.kind.len())?
         let trouble: i32 = try {
             let dir = trees[e.root].parent(e.name)?
             let nofollow: i32 = if o.copy_links { 0 } else { std.os.o_nofollow() }

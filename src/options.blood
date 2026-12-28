@@ -490,8 +490,9 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.backup { short.push_byte('b') }
     if o.compress { short.push_byte('z') }
     // L: symlinks can take times. f: read errors travel in the file list. C: the seed goes
-    // before the data in block checksums. Nothing here asks for incremental recursion.
-    if o.protocol >= 30 { short.push_str("e.LfxC") }
+    // before the data in block checksums. v: checksums are negotiated. Nothing here asks for
+    // incremental recursion.
+    if o.protocol >= 30 { short.push_str("e.LfxCv") }
     if short.len() > 1 { out.push(short.into_vec()) }
     for (on, text) in [
         (o.devices && !o.specials, "--devices"), (o.specials && !o.devices, "--specials"),

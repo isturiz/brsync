@@ -42,7 +42,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     fails { Fault }
 {
     exchange_rules(mut c, mut o, false)?
-    let f = Fields.of(o)
+    let f = Fields.of(o, seeding.kind)
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
     let list: Vec<Entry> = std.mem.take(mut got.list)
@@ -508,7 +508,7 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
                 if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
                 return
             }
-            if r.is_current(o, mut tree, i, path, m, c.protocol) {
+            if r.is_current(o, mut tree, i, path, m) {
                 r.settle(mut c, o, mut tree, i, path, m)?
                 confirm(mut c, o, i)?
                 if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
@@ -530,11 +530,11 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     r.request(mut c, o, mut tree, i, flags, false)?
 }
 
-priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta, protocol: i32) -> bool needs { std.os.Libc } {
+priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc } {
     let e: Entry = r.list[i]
     if m.size != e.size { return false }
     if o.checksum {
-        return try { file_digest(tree.parent(path)?, leaf_of(path), digest_kind(protocol))? == e.digest } catch {
+        return try { file_digest(tree.parent(path)?, leaf_of(path), r.seeding.kind)? == e.digest } catch {
             std.os.Errno { .. } => false,
         }
     }
@@ -556,7 +556,7 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
             let fd: std.os.Fd = dir.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag(), 0)?
             defer std.os.close(move fd) ?? ()
             let m = Meta.from_stat(fd.fstat()?)
-            let plan = Sums.plan(if is_reg(m.mode) { m.size.to_u64() } else { 0 }, o.block_size, again, c.protocol)
+            let plan = Sums.plan(if is_reg(m.mode) { m.size.to_u64() } else { 0 }, o.block_size, again, c.protocol, r.seeding.kind.len())
             let basis = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
             send_sums(mut c, mut basis, plan, r.seeding)?
             true
@@ -621,7 +621,7 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
     needs { std.os.Libc, Posix, std.sys.Random } fails { Fault }
 {
     let path: Vec<u8> = r.path(i)
-    let head: Sums = read_sum_head(mut c)?
+    let head: Sums = read_sum_head(mut c, r.seeding.kind.len())?
     let temp: Vec<u8> = if o.inplace { leaf_of(path).to_vec() } else { temp_name(path)? }
     let trouble: i32 = 0
     let out_raw: i32 = -1
@@ -686,7 +686,7 @@ priv fn Receiver.drop_temp(r: Receiver, keep: bool, mut tree: Tree, path: Vec<u8
 priv fn rebuild_contents(
     mut c: Conn, o: Options, seeding: Seeding, head: Sums, size: u64, basis_fd: i32, basis_size: u64, mut w: Output, mut totals: Totals,
 ) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { Fault } {
-    let tokens = TokenReader.new(o.compress)?
+    let tokens = TokenReader.new(o.compress, seeding.zip_blocks)?
     let basis = FileWindow.new(basis_fd, basis_size)
     let hasher: Hasher = seeding.file_hasher()
     let written: u64 = 0
@@ -730,7 +730,7 @@ priv fn rebuild_contents(
     }
     c.show_progress(written, written, true)
     let digest: [u8; 16] = hasher.digest()
-    std.bytes.eq(c.take(16)?, digest)
+    std.bytes.eq(c.take(seeding.kind.len())?, digest[0..seeding.kind.len()])
 }
 
 /// Gives a finished file its attributes and its name.

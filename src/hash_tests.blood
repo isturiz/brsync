@@ -25,7 +25,7 @@ test "md5 matches the RFC 1321 vectors" {
 test "a digest does not depend on how the input was cut" (seed: u64) {
     let data: Vec<u8> = []
     for i in 0u64..400 { data.push(((i * 131 + seed * 17) & 0xff).to_u8()) }
-    for kind in [HashKind.Md4, HashKind.Md5] {
+    for kind in [HashKind.Md4, HashKind.Md5, HashKind.Xxh64] {
         let whole = digest_of(kind, data)
         let h = Hasher.new(kind)
         let at: u64 = 0

@@ -1,12 +1,12 @@
 namespace brsync
 
 /// Replays a mix of data and blocks and checks that the reader sees the same file.
-priv fn replay(level: Option<u8>, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
+priv fn replay(level: Option<u8>, remembers: bool, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
     let block: u64 = 700
     let old = sample_data(block * 200, seed)
     let want: Vec<u8> = []
     let c = Conn.new(-1, -1)
-    let w = TokenWriter.new(level)
+    let w = TokenWriter.new(level, remembers)
     let x: u64 = seed + 7
     let at: u64 = 0
     for _ in 0u64..60 {
@@ -28,7 +28,7 @@ priv fn replay(level: Option<u8>, seed: u64) -> bool needs { std.os.Libc } fails
     }
     w.finish(mut c)?
     let back = Conn.over(c.queued())
-    let r = TokenReader.new(level.is_some())?
+    let r = TokenReader.new(level.is_some(), remembers)?
     let got: Vec<u8> = []
     loop {
         match r.next(mut back)? {
@@ -46,7 +46,8 @@ priv fn replay(level: Option<u8>, seed: u64) -> bool needs { std.os.Libc } fails
 
 test "contents survive, plain and compressed" (seed: u64) {
     provide { std.os.Libc } {
-        assert replay(.None, seed)?
-        assert replay(.Some(6), seed)?
+        assert replay(.None, true, seed)?
+        assert replay(.Some(6), true, seed)?
+        assert replay(.Some(6), false, seed)?
     }
 }

@@ -7,6 +7,12 @@ priv const CF_SYMLINK_TIMES: i32 = 2
 priv const CF_SAFE_LIST: i32 = 8
 priv const CF_AVOID_XATTR: i32 = 16
 priv const CF_SEED_FIRST: i32 = 32
+/// Both ends list the checksums and compressions they know, and flags travel as varints.
+priv const CF_VARINT: i32 = 128
+
+/// Best first. The client's order decides.
+priv const CHECKSUMS: str = "xxh64 md5 md4"
+priv const COMPRESSIONS: str = "zlibx zlib"
 
 /// What a request or answer says about its file.
 pub const ITEM_CHANGE: u32 = 1 << 1
@@ -37,6 +43,8 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         c.protocol = std.num.min(o.protocol, theirs)
     }
     let seed_first: bool = false
+    let kind: HashKind = digest_kind(c.protocol)
+    let zip_blocks: bool = true
     if c.protocol >= 30 {
         let flags: i32 = 0
         if o.server {
@@ -44,12 +52,32 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
             if o.client_info.contains('f') { flags = flags | CF_SAFE_LIST }
             if o.client_info.contains('x') { flags = flags | CF_AVOID_XATTR }
             if o.client_info.contains('C') { flags = flags | CF_SEED_FIRST }
+            if o.client_info.contains('v') { flags = flags | CF_VARINT }
             c.write_varint(flags)?
         } else {
             flags = c.read_varint()?
             if flags & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_PROTOCOL, "the other side insists on incremental recursion") }
         }
         seed_first = flags & CF_SEED_FIRST != 0
+        c.varint_flags = flags & CF_VARINT != 0
+        if c.varint_flags {
+            write_names(mut c, CHECKSUMS)?
+            if o.compress { write_names(mut c, COMPRESSIONS)? }
+            c.flush()?
+            kind = match choose(CHECKSUMS, read_names(mut c)?, o.server) {
+                "xxh64" => .Xxh64,
+                "md5" => .Md5,
+                "md4" => .Md4,
+                _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no checksum in common"),
+            }
+            if o.compress {
+                zip_blocks = match choose(COMPRESSIONS, read_names(mut c)?, o.server) {
+                    "zlibx" => false,
+                    "zlib" => true,
+                    _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no compression in common"),
+                }
+            }
+        }
     }
     let seed: i32 = o.checksum_seed
     if o.server {
@@ -65,7 +93,26 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     let client_too: bool = c.protocol >= 30 || (o.remove_source && client_receives)
     if o.server || client_too { c.start_mux_out() }
     if !o.server || client_too { c.start_mux_in()? }
-    Seeding { kind: digest_kind(c.protocol), seed, seed_first }
+    Seeding { kind, seed, seed_first, zip_blocks }
+}
+
+priv fn write_names(mut c: Conn, names: str) needs { std.os.Libc } fails { Fault } {
+    c.write_u8(names.len().to_u8())?
+    c.write(names)?
+}
+
+priv fn read_names(mut c: Conn) -> str needs { std.os.Libc } fails { Fault } {
+    let len: u64 = c.read_u8()?.to_u64()
+    if len & 0x80 != 0 { len = ((len & 0x7f) << 8) | c.read_u8()?.to_u64() }
+    as_text(c.take(len)?)
+}
+
+/// The first name on the client's list that the server has too.
+pub fn choose(ours: str, theirs: str, server: bool) -> str {
+    let client: Vec<str> = (if server { theirs.clone() } else { ours.clone() }).split(" ")
+    let other: Vec<str> = (if server { ours.clone() } else { theirs.clone() }).split(" ")
+    for name in client { if other.contains(name) { return name.clone() } }
+    ""
 }
 
 pub fn random_number() -> u64 needs { std.sys.Random } fails { Fault } {
