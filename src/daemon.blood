@@ -739,7 +739,7 @@ priv fn Guest.refusal(v: Guest, o: Options, converts: bool) -> Option<Fault> {
 priv fn Module.settle(m: Module, mut o: Options, jailed: bool, vars: Vec<(str, str)>) needs { std.sys.Env } fails { Fault } {
     // Whatever the client says of --super.
     if m.fake_super { o.fake_super = true; o.super_user = .None }
-    if m.timeout > 0 { o.timeout = m.timeout }
+    if m.timeout > 0 { o.timeout = m.timeout; o.tells_timeout = true }
     if m.ignore_errors { o.ignore_errors = true }
     o.ignore_unreadable = m.ignore_unreadable
     if m.open_noatime is .Some(on) { o.open_noatime = on }

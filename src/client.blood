@@ -646,6 +646,11 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: Option<Fault>)
         o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in paths]))
         let seeding: Seeding = handshake(mut c, o, greeted)?
         if refusal is .Some(why) { fail why.clone() }
+        if o.tells_timeout && c.protocol >= 31 {
+            let body = std.bytes.Bytes.new()
+            put_i32(mut body, o.timeout.to_i32())
+            c.write_message(MSG_IO_TIMEOUT, body)?
+        }
         c.log.keep(if sending { "building file list" } else { "receiving file list" })
         if sending {
             o.paths = move paths

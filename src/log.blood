@@ -16,6 +16,7 @@ pub struct Info {
     pub backup: u8 = 0
     pub del: u8 = 0
     pub flist: u8 = 0
+    pub misc: u8 = 0
     pub mount: u8 = 0
     pub name: u8 = 0
     pub nonreg: u8 = 1
@@ -29,8 +30,8 @@ pub struct Info {
 /// What `-v` turns on, by how often it's given.
 pub fn Info.of(verbose: u32) -> Info {
     let i = Info {}
-    if verbose >= 1 { i.del = 1; i.flist = 1; i.name = 1; i.stats = 1; i.symsafe = 1 }
-    if verbose >= 2 { i.backup = 1; i.mount = 1; i.name = 2; i.remove = 1; i.skip = 1 }
+    if verbose >= 1 { i.del = 1; i.flist = 1; i.misc = 1; i.name = 1; i.stats = 1; i.symsafe = 1 }
+    if verbose >= 2 { i.backup = 1; i.misc = 2; i.mount = 1; i.name = 2; i.remove = 1; i.skip = 1 }
     i
 }
 
@@ -40,6 +41,7 @@ pub fn Info.cap(mut i: Info, most: Info) {
     i.nonreg = std.num.min(i.nonreg, most.nonreg); i.remove = std.num.min(i.remove, most.remove)
     i.skip = std.num.min(i.skip, most.skip); i.symsafe = std.num.min(i.symsafe, most.symsafe)
     i.flist = std.num.min(i.flist, most.flist); i.mount = std.num.min(i.mount, most.mount)
+    i.misc = std.num.min(i.misc, most.misc)
 }
 
 /// Applies `name2,del,stats0` over what there is.
@@ -58,12 +60,13 @@ pub fn Info.change(mut i: Info, text: str) fails { Fault } {
             "skip" => i.skip = level,
             "stats" => i.stats = level,
             "symsafe" => i.symsafe = level,
-            // brsync has nothing to say about these, at any level.
-            "copy" | "misc" => {},
+            // brsync has nothing to say about it, at any level.
+            "copy" => {},
+            "misc" => i.misc = level,
             "flist" => i.flist = level,
             "mount" => i.mount = level,
             "all" => i = Info {
-                backup: level, del: level, flist: level, mount: level, name: level, nonreg: level, progress: level, remove: level,
+                backup: level, del: level, flist: level, misc: level, mount: level, name: level, nonreg: level, progress: level, remove: level,
                 skip: level, stats: level, symsafe: level,
             },
             "none" => i = Info { nonreg: 0 },
@@ -91,6 +94,7 @@ Use OPT or OPT1 for level 1 output, OPT2 for level 2, etc.; OPT0 silences.
 BACKUP     files backed up
 DEL        deletions at the destination
 FLIST      1) when the list of files is made, 2) and how far it is
+MISC       2) the time limit of a daemon, if it's the one that counts
 MOUNT      mount points left out or kept
 NAME       1) names of what changes, 2) and of what doesn't
 NONREG     skipped non-regular files (on unless it's 0)
@@ -100,11 +104,12 @@ SKIP       files left out by an option (2 says more)
 STATS      1) totals at the end, 2) with details
 SYMSAFE    symlinks copied because they're unsafe
 
-COPY and MISC are accepted, but neither brsync nor rsync has anything to say there.
+COPY is accepted, but neither brsync nor rsync has anything to say there.
 ALL        all of them
 NONE       none of them
 
--v means DEL,FLIST,NAME,STATS,SYMSAFE and -vv adds BACKUP,MOUNT,NAME2,REMOVE,SKIP.
+-v means DEL,FLIST,MISC,NAME,STATS,SYMSAFE and -vv adds BACKUP,MISC2,MOUNT,NAME2,
+REMOVE,SKIP.
 """
 
 /// How much to say about what goes on inside, as `--debug` takes it.

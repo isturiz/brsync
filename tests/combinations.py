@@ -57,6 +57,16 @@ CHOICES = [
 ROOT_CHOICES = [["--usermap=0:7", "--groupmap=*:3", "--chown=1:2"], ["--super", "--no-super", "--fake-super", "-M--fake-super"], ["--copy-devices", "--write-devices"]]
 # What the daemons serve. Only root can change the root.
 MODULES = ["open", "jailed"]
+# What a module says, at most one of each line. {P} is where the trees of the case are in it.
+SETTINGS = [
+    ["exclude = *.o", "exclude = {P}/src/a {P}/dst/a", "exclude = b/", "exclude = {P}/src/b/** {P}/dst/b/**", "exclude = + a.o *.o", "include = a.o\nexclude = *.o", "exclude = {P}/src/c {P}/dst/c/a"],
+    ["filter = - *.o", "filter = + a.o - *.o - {P}/dst/b/", "filter = R aa P b"],
+    ["incoming chmod = Dg+s,Fo-r", "incoming chmod = a+rwX", "incoming chmod = F600,D755"],
+    ["outgoing chmod = go-w,Fa-x", "outgoing chmod = D711,F644"],
+    ["munge symlinks = yes"], ["numeric ids = yes", "numeric ids = no"], ["max verbosity = 0", "max verbosity = 3"], ["dont compress = *"], ["ignore nonreadable = yes"], ["ignore errors = yes"],
+    ["refuse options = delete", "refuse options = c", "refuse options = * !a !v !no-iconv", "refuse options = compress checksum", "refuse options = p*", "refuse options = !write-devices !copy-devices", "refuse options = partial backup"],
+    ["fake super = yes"], ["temp dir = {P}/tmp"], ["read only = yes", "read only = yes", "write only = yes"], ["timeout = 20"], ["transfer logging = yes"],
+]
 NAMES = ["a", "b", "c", "a.o", "b.o", "sp ace", "ñ", "-x", "#h", ".rules", "a-", "aa", "CVS"]
 
 

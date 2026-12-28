@@ -565,9 +565,16 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
         if body.len() == 8 { c.peer_touched = std.bytes.load_u64_le(body, 0) }
     } else if tag == MSG_SUCCESS {
         c.confirmed.push(message_number(body))
+    } else if tag == MSG_IO_TIMEOUT && !c.is_server {
+        // A daemon tells how long it waits, and it's no use to wait for longer here.
+        let limit: i32 = message_number(body)
+        if limit > 0 && limit < 1_000_000 && (c.timeout_ms <= 0 || c.timeout_ms > limit * 1000) {
+            c.timeout_ms = limit * 1000
+            if c.info.misc > 1 && !c.quiet { c.log.say("Setting --timeout=$limit to match server\n") }
+        }
     }
-    // MSG_LOG, MSG_NOOP, MSG_REDO and MSG_IO_TIMEOUT need no answer: the phases
-    // already account for files that never arrive.
+    // MSG_LOG, MSG_NOOP and MSG_REDO need no answer: the phases already account for files that never
+    // arrive.
 }
 
 /// The other side only says whether it was a directory: its `mode` has the type and nothing else.

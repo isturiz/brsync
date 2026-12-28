@@ -248,6 +248,8 @@ pub struct Options {
     pub without_names: bool
     /// Leave out what can't be read, without a word.
     pub ignore_unreadable: bool
+    /// The time limit is the module's, and the client doesn't know it.
+    pub tells_timeout: bool
     /// The current directory is the root of the file system, as far as this process can see.
     pub own_root: bool
     /// Paths come from a daemon's client: nothing may lead out of the current directory.
@@ -290,7 +292,7 @@ pub fn Options.new() -> Options {
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
         password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
         shell: Vec.new(), remote_path: Vec.new(), remote_args: Vec.new(), client_info: Vec.new(),
-        own_chmod: Vec.new(), without_names: false, ignore_unreadable: false, own_root: false,
+        own_chmod: Vec.new(), without_names: false, ignore_unreadable: false, own_root: false, tells_timeout: false,
         confined: false, wanted: Vec.new(), filter: Filter.new(), cvs_exclude: false, cvs_words: Vec.new(), filter_files: 0, paths: Vec.new(), help: false, version: 0, no_motd: false,
     }
 }
@@ -931,7 +933,7 @@ priv fn is_refused(list: str, name: str) -> bool {
         let wild: bool = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
         let whole: str = if pattern.len() == 1 && !wild && long_of(pattern.byte(0)) != "" { long_of(pattern.byte(0)) } else { pattern.clone() }
         let fits: bool = if wild { !VITAL.contains(" $name ") && wild_match(pattern, name) } else {
-            first_name(whole) == first_name(name) || (whole == "archive" && " recursive dirs links perms times group owner devices specials D ".contains(" $name "))
+            first_name(whole) == first_name(name) || (whole == "archive" && " recursive links dirs perms times group owner D ".contains(" $name "))
         }
         if fits { refused = !lets }
     }
