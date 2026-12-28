@@ -128,9 +128,16 @@ pub fn DaemonConfig.parse(text: str, given: Vec<str>) -> DaemonConfig needs { st
     // Otherwise anybody could say they are somebody else.
     if r.config.proxied && r.config.proxies == "" { fail Fault.new(EXIT_SYNTAX, "\"proxy protocol\" needs \"proxy protocol hosts\", to know whom to believe") }
     for m in r.config.modules { if m.path == "" { fail Fault.new(EXIT_SYNTAX, "module ${m.name} has no path") } }
-    // Stock rsync applies those to what's read from a module, but not to what's written.
     for m in r.config.modules {
-        if split_rules(m.filter).any({ rule => rule.starts_with(":") || rule.starts_with("dir-merge") }) { fail Fault.new(EXIT_SYNTAX, "module ${m.name}: a filter can't have rules from a file in each directory") }
+        for rule in split_rules(m.filter) {
+            // Stock rsync applies those to what's read from a module, but not to what's written.
+            if rule.starts_with(":") || rule.starts_with("dir-merge") { fail Fault.new(EXIT_SYNTAX, "module ${m.name}: a filter can't have rules from a file in each directory") }
+            // A file with rules is read when somebody comes.
+            if rule.starts_with(".") || rule.starts_with("merge") { continue }
+            let f = Filter.new()
+            try { f.add_filter(rule)? } catch { e => fail Fault.new(EXIT_SYNTAX, "module ${m.name}: ${e.message}") }
+            only_protecting(m, f.rules)?
+        }
     }
     // The process that waits to run them is this program, and it isn't in there.
     for m in r.config.modules {
@@ -363,21 +370,26 @@ pub fn Module.hidden(m: Module, vars: Vec<(str, str)>) -> Vec<Rule> needs { std.
             sign = .None
         }
     }
+    only_protecting(m, f.rules)?
     f.rules
 }
 
-/// The rules in a `filter` setting. They're separated by spaces, but have one inside too.
+/// A rule only for who sends (`H`, `S`, or with an `s`) has no effect in a module, neither in stock
+/// rsync. Whoever wrote one believes that something is hidden, and it isn't.
+priv fn only_protecting(m: Module, rules: Vec<Rule>) fails { Fault } {
+    for r in rules { if !r.for_receiver && !r.for_xattrs { fail Fault.new(EXIT_SYNTAX, "module ${m.name}: a rule for the sender alone hides nothing in a module: ${shown(r.pattern)}") } }
+}
+
+/// The rules in a `filter` setting. They're separated by spaces, but most have one inside too.
 priv fn split_rules(text: str) -> Vec<str> {
     let rules: Vec<str> = []
     let rule: str = ""
     for word in text.replace("\t", " ").split(" ") {
         if word.is_empty() { continue }
-        let starts: bool = rule != "" && (word.starts_with("-") || word.starts_with("+") || word.starts_with(".") || word.starts_with(":")
-            || " merge dir-merge exclude include hide show protect risk clear ! P R H S ".contains(" $word "))
-        if starts && rule.contains(" ") { rules.push(rule.clone()); rule = "" }
+        let whole: bool = rule != "" || word == "!" || word == "clear" || word.contains("_")
         if rule != "" { rule.push(" ") }
         rule.push(word)
-        if word == "!" || word == "clear" { rules.push(rule.clone()); rule = "" }
+        if whole { rules.push(std.mem.replace(mut rule, "")) }
     }
     if rule != "" { rules.push(rule) }
     rules

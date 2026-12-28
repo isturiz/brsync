@@ -100,3 +100,15 @@ test "the rules of a module, and who may enter" {
         assert auth_rule("@$root:ro", "root") == Option.Some((Access.ReadOnly, root))
     } }
 }
+
+test "a module's filter has to protect" {
+    provide { std.os.Libc, Posix } {
+        for fine in ["- *.o", "- *.o + /a", "P x", "-,r x R y", "-_x - y", "! - x", "exclude x include y", "merge /not/there"] {
+            assert (try DaemonConfig.parse("[m]\npath = /m\nfilter = $fine\n", [])).is_ok()
+        }
+        // Nothing is hidden by the first ones, and the last ones aren't rules.
+        for bad in ["H x", "- y S x", "hide x", "+s a - *", "-,s x", "- x y", "x", "-"] {
+            assert (try DaemonConfig.parse("[m]\npath = /m\nfilter = $bad\n", [])).is_err()
+        }
+    }
+}

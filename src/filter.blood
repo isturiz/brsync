@@ -269,10 +269,9 @@ pub fn Filter.hides_in_module(f: Filter, path: [u8], dir: bool) -> bool {
 
 priv fn Filter.hides_exactly(f: Filter, path: [u8], dir: bool) -> bool {
     for r in f.hidden {
-        for side in [Side.Sending, Side.Receiving] {
-            let found: Verdict = r.verdict(path, dir, side, b"/")
-            if !(found is .Unmatched) { return found is .Excluded }
-        }
+        // What counts here are the rules that protect. Stock rsync passes over the others too.
+        let found: Verdict = r.verdict(path, dir, .Receiving, b"/")
+        if !(found is .Unmatched) { return found is .Excluded }
     }
     false
 }

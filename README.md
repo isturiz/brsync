@@ -138,7 +138,15 @@ what you meant to close. So do these, on purpose:
   never out of the module.
 - `filter` with a `dir-merge` rule. rsync applies it to what is read from the
   module and not to what is written, which looks like more protection than it is.
+- `filter` with a rule for the sender alone, such as `hide` or `H`. In a module
+  rsync takes it and hides nothing.
 - `daemon chroot` together with programs to run around a transfer.
+
+Clients get two things from it that rsync's daemon doesn't give them:
+
+- `--backup-dir=../kept` is beside the destination, as in a copy without a
+  daemon. rsync drops the `..`. Neither lets it out of the module.
+- `-M--fake-super` works. rsync's daemon ignores it without a word.
 
 Like every rsync daemon, it sends data unencrypted.
 
