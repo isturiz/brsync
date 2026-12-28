@@ -26,6 +26,30 @@ test "a tree refuses to walk through a symlink" {
     }
 }
 
+test "a module's symlinks are followed inside it, and never by the system" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("mod/real"))?
+        std.sys.Fs.make_dir_all(tmp.join("secret"))?
+        std.sys.write_text(tmp.join("mod/real/f"), "x")?
+        std.sys.write_text(tmp.join("secret/f"), "x")?
+        let t = Tree.open(tmp.join("mod"))?
+        defer Tree.close(move t)
+        t.confine(b".", false)
+        t.follow = true
+        make_link(t.root_dir(), b"alias", b"real")?
+        make_link(t.root_dir(), b"out", b"../secret")?
+        assert t.stat(b"alias/f")?.is_some()
+        assert (t.stat(b"out/f") ?? .None).is_none() && (try t.dir(b"out")).is_err()
+        let opened: bool = try { std.os.close(t.open_file(b"out/f", O_RDONLY, true, false)?)?; true } catch { std.os.Errno { .. } => false }
+        assert !opened
+        // As when it takes the place of a directory after the path was looked into.
+        assert (try t.walk(b"out")).is_err() && (try t.walk(b"alias")).is_err()
+        assert t.walk(b"real")?.raw_fd() >= 0
+    }
+}
+
 test "names that are not UTF-8 are listed" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         // APFS refuses such names, so there they can't exist.

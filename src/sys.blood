@@ -391,9 +391,13 @@ pub fn Tree.of(move root: std.os.DirFd) -> Tree {
 /// anywhere in it. With `own_root` it's also the root of the file system.
 pub fn Tree.open_module(base: [u8], own_root: bool) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let t: Tree = Tree.open(b".")?
+    t.confine(base, own_root)
+    t
+}
+
+pub fn Tree.confine(mut t: Tree, base: [u8], own_root: bool) {
     t.base = .Some(base.to_vec())
     t.own_root = own_root
-    t
 }
 
 /// Opens the current directory for paths whose symlinks have to stay in it.
@@ -484,7 +488,8 @@ pub fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc, Pos
     }
 }
 
-priv fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
+/// Opens the directory `path`, whose symlinks are the caller's business.
+pub fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
     let depth: u64 = 0
     let at: u64 = 0
     while at < path.len() {
@@ -500,7 +505,9 @@ priv fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } ne
         }
         t.keep(depth)
         let from: std.os.BorrowedDirFd = if depth == 0 { t.root.borrow_dir() } else { t.dirs[depth - 1].borrow_dir() }
-        let next: std.os.DirFd = if t.follow {
+        // In a module the symlinks in `path` were already replaced. One that's here now has just
+        // taken the place of a directory, and could lead anywhere.
+        let next: std.os.DirFd = if t.follow && t.base.is_none() {
             from.open_dir_at_bytes(part)?
         } else if t.doors.find_index({ d => std.bytes.eq(d, so_far) }) is .Some(k) {
             t.rooms[k].open_dir_at_bytes(b".")?

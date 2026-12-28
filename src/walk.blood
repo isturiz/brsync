@@ -453,7 +453,7 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
 pub fn as_file(mut tree: Tree, path: [u8], m: Meta) -> Meta needs { std.os.Libc, Posix } {
     if !is_device(m.mode) { return m }
     let size: u64 = try {
-        let fd: std.os.Fd = tree.parent(path)?.open_at_bytes(leaf_of(path), O_RDONLY | nonblock_flag() | cloexec_flag(), 0)?
+        let fd: std.os.Fd = tree.open_file(path, O_RDONLY | nonblock_flag(), tree.follow, false)?
         defer std.os.close(move fd) ?? ()
         device_size(fd.borrow().raw_fd())
     } catch { std.os.Errno { .. } => 0 }
