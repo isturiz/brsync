@@ -284,8 +284,11 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             // What was sent for a symlink is what it led to, but it's the symlink that goes.
             if o.copy_links && is_link(m.mode) && !is_link(e.mode) { m = Meta.from_stat(dir.fstatat_bytes(leaf_of(e.name), 0)?) }
             // Changed since it was listed: the receiver has an older version.
-            // What a device holds went as a file.
-            if o.copy_devices && is_device(m.mode) && is_reg(e.mode) { m.mode = e.mode; m.size = e.size }
+            if o.copy_devices && is_device(m.mode) && is_reg(e.mode) {
+                // What it holds went as a file, and is still in the device: that stays, as in stock rsync.
+                if e.size > 0 { c.complain("not removing \"$name\", which is a device")?; continue }
+                m.mode = e.mode
+            }
             if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime || (m.mode & S_IFMT) != (e.mode & S_IFMT) {
                 c.complain("not removing \"$name\", which has changed")?
                 continue
