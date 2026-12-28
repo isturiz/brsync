@@ -6,7 +6,8 @@ options do to each other. When a case fails, the options that don't matter are t
 
     tests/combinations.py build/brsync [--rsync PATH] [--cases N] [--seed N] [--only CASE] [-j N] [--daemon]
 
-With --daemon the other side is a daemon, and the trees are in a module of it.
+With --daemon the other side is a daemon, and the trees are in a module of it. Many have a module of
+their own, with random settings: those are listed with an @.
 """
 import argparse, concurrent.futures, os, random, shlex, shutil, socket, subprocess, sys, tempfile, time
 
@@ -163,6 +164,7 @@ def pick(r, root):
 
 
 def run(client, server, direction, options, work, case_seed, ctx):
+    settings = [o[1:] for o in options if o[0] == "@"]; options = [o for o in options if o[0] != "@"]
     in_place = any(w in ("--inplace", "--append", "--append-verify", "--write-devices") for o in options for w in o.split())
     # Stock rsync can't put backups outside then, unless it's told from the root.
     # In a stock daemon "../kept" is in the destination, as if ".." weren't there.
@@ -175,7 +177,12 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if direction != "pull" and any("-R" in o.split() for o in options): s = r.choice([s, "./src", "src/", "./src/", "././src", "src/./a", "./src/a/"])
     remote, place = [f"--rsync-path={server}", "-e", ctx.rsh] if direction != "local" and not ctx.ports else [], work
     if ctx.ports:
-        module = r.choice(MODULES if os.geteuid() == 0 else MODULES[:1]); there = f"rsync://127.0.0.1:{ctx.ports[server]}/{module}"
+        module = r.choice(MODULES if os.geteuid() == 0 else MODULES[:1])
+        if settings:
+            # Both daemons read their files again for every client.
+            jail, module = module == "jailed", f"case{case_seed}"; text = "\n".join(settings).replace("{P}", work[len(ctx.tmp):])
+            write(f"{ctx.tmp}/modules/{module}.new", f"[{module}]\npath = {ctx.tmp}\nuse chroot = {'yes' if jail else 'no'}\n{text}\n"); os.rename(f"{ctx.tmp}/modules/{module}.new", f"{ctx.tmp}/modules/{module}.conf")
+        there = f"rsync://127.0.0.1:{ctx.ports[server]}/{module}"
         inside = lambda p: there + p[len(ctx.tmp):]
         # What the options name is on the side that receives.
         if direction == "push": d = inside(d); place = work[len(ctx.tmp):]
@@ -192,6 +199,8 @@ def run(client, server, direction, options, work, case_seed, ctx):
     # The temporary directory and the list aren't part of what counts.
     if any("--ignore-existing" in o for o in options): result["ignored"] = True
     if any("-dest=" in o for o in options): result["copies"] = True
+    result["said"] = " ".join(settings)
+    if any(s.startswith(("exclude", "include", "filter")) for s in settings): result["hides"] = True
     # What the other names of a file are compared with, when only some are elsewhere, is a matter of taste too.
     if "-H" in flat and result.get("copies"): result["out"] = [l for l in result["out"] if not l.startswith(b"hf")]
     # Before protocol 29 the two sides list different things, and which of a group of links a dry run names is a matter of taste.
@@ -219,10 +228,14 @@ def differences(want, got):
     if b"Operation not permitted" in want["err"]: return out
     # Stock rsync itself waits forever for some of these, or loses count of its own list, or confuses the copy that it starts
     # of itself. And a bad rule file ends a copy wherever it happens to be.
+    # Without chroot, a stock daemon with "fake super" finds nothing behind a symlink.
+    if b"file has vanished" in want["err"] and "fake super" in want["said"]: return out
     if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"Unknown filter rule", b"over-long filter", b"rejecting excluded file-list name")): return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
     # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
     if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}
+    # Told to keep something, a stock daemon still puts a private directory in the place of what was there.
+    if want.get("hides"): want["files"] = {k: got["files"].get(k) if v and v[0] in ("0o40700", "0o42700") else v for k, v in want["files"].items()}
     for k in sorted(set(want["files"]) | set(got["files"])):
         if want["files"].get(k) != got["files"].get(k): out.append(f"{k!r}: want {want['files'].get(k)}, got {got['files'].get(k)}")
     # Stock rsync gives the file that stays the time of the directory it couldn't make, and says that it made it.
@@ -241,6 +254,7 @@ def attempt(case, ctx):
         options = [o for o in options if o != "-M--fake-super"]
         # A stock daemon without chroot loses the files that a list names.
         if direction == "pull": options = [o for o in options if "--files-from" not in o]
+        options += ["@" + r.choice(group) for group in r.sample(SETTINGS, r.choice([0, 0, 1, 1, 2, 3]))]
     client, server = (ctx.brsync if far != "server" or direction == "local" else ctx.rsync), (ctx.brsync if far != "client" else ctx.rsync)
     def compare(options):
         want = run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx); return want, differences(want, run(client, server, direction, options, f"{work}/w", case_seed, ctx))
@@ -265,6 +279,7 @@ def start_daemon(program, ctx):
     conf = f"{ctx.tmp}/conf.{port}"
     with open(conf, "w") as f:
         f.write(f"port = {port}\naddress = 127.0.0.1\nmunge symlinks = no\nread only = no\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else ""))
+        os.makedirs(f"{ctx.tmp}/modules", exist_ok=True); f.write(f"&include {ctx.tmp}/modules\n")
         for m in MODULES: f.write(f"[{m}]\npath = {ctx.tmp}\nuse chroot = {'yes' if m == 'jailed' else 'no'}\n")
     p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):

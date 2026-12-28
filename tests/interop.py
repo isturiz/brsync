@@ -2387,7 +2387,8 @@ def batch_checks(ours, ref, ctx):
         subprocess.run(["cp", "-a", f"{w}/dst", f"{w}/copy"], check=True)
         if alter: alter(f"{w}/copy"); settle(f"{w}/copy")
     def go(program, *args):
-        p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60, cwd=w)
+        try: p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60, cwd=w)
+        except subprocess.TimeoutExpired as e: return "HANG", plain_lines(sorted(l for l in (e.stdout or b"").split(b"\n") if l)), e.stderr or b""
         return p.returncode, plain_lines(sorted(l for l in p.stdout.split(b"\n") if l)), p.stderr
     def write_and_play(sc, *args, **more):
         for _ in range(3):
@@ -2409,12 +2410,18 @@ def batch_checks(ours, ref, ctx):
         copy = target.replace("/dst", "/copy")
         told = err; code, listed, err = go("sh", batch + ".sh", copy) if script else go(reader, *args, f"--read-batch={batch}", copy)
         return dict(told=told, bad=[], status=code, out=listed, err=err, files=snapshot(f"{w}/copy", sc), written=out)
+    def alone(sc, protocol, only):
+        """What stock rsync makes of its own batch, unless it waits forever for the end of it."""
+        for _ in range(3):
+            want = write_and_play(sc, ref, ref, protocol, only=only)
+            if want.get("status") != "HANG": break
+        return want
     for sc in SCENARIOS:
         if sc["name"] not in BATCHED or sc.get("root") and os.geteuid() != 0 or sc.get("macos") and sys.platform != "darwin" or sc.get("linux") and sys.platform != "linux": continue
         for protocol in (27, 28, 29, 30, 31, None) if sc["protocols"] else (None,):
             if protocol and protocol < 30 and (sc.get("xattrs") or sc["name"] in ("acls",)): continue
             # Without changing the destination, stock rsync too may not notice what a real update would.
-            wants = [write_and_play(sc, ref, ref, protocol, only=only) for only in (False, True)]
+            wants = [alone(sc, protocol, only) for only in (False, True)]
             if wants[0]["bad"] or wants[1]["bad"]: check(f"{sc['name']} stock alone", wants[0]["bad"] + wants[1]["bad"]); continue
             for label, writer, reader, direction, only, script in (
                 ("ours->stock", ours, ref, "local", False, False), ("stock->ours", ref, ours, "local", False, False), ("ours->ours", ours, ours, "local", True, False),
@@ -2424,6 +2431,8 @@ def batch_checks(ours, ref, ctx):
                 # Nobody checks the result of an update that isn't made, so a damaged start goes unnoticed.
                 if only and sc["name"].startswith("append"): continue
                 got = write_and_play(sc, writer, reader, protocol, direction, only, script=script)
+                # Stock rsync looks at an attribute while it changes it, and sometimes trips over that.
+                if reader == ref and b"Numerical result out of range" in got["err"]: got = write_and_play(sc, writer, reader, protocol, direction, only, script=script)
                 if only:
                     # Stock rsync lists what the batch recorded, and links and directories change only later.
                     for r in (wants[1], got): r["out"] = [l for l in r.get("out", []) if l[:2] not in (b"hf", b".d")]
