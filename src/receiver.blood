@@ -311,6 +311,14 @@ priv fn prune_empty_dirs(o: Options, mut list: Vec<Entry>) {
     }
 }
 
+/// Whether the daemon keeps the directory that an option names to itself. A relative one starts
+/// from the destination.
+priv fn Receiver.hides_option(r: Receiver, dest: [u8], path: [u8], relative: bool) -> bool {
+    let whole: Vec<u8> = if relative && path[0] != '/' { join_path(dest, path) } else { path.to_vec() }
+    let inside: Vec<u8> = path_in_module(whole, "", false)
+    r.filter.hides_in_module(inside, false) || r.filter.hides_in_module(inside, true)
+}
+
 /// Decides whether `dest` is a directory to fill or the name for a single file.
 priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest: [u8]) -> Tree
     needs { std.os.Libc, Posix } fails { Fault }
@@ -318,6 +326,12 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     let many: bool = r.list.len() > 1 || (r.list.len() == 1 && is_dir(r.list[0].mode))
     let ends_in_slash: bool = dest.len() > 0 && dest[dest.len() - 1] == '/'
     let bare: [u8] = if ends_in_slash { dest[0..dest.len() - 1] } else { dest }
+    // Before anything is made or looked at.
+    let kept: [str] = ["destination", "--backup-dir", "--partial-dir", "--temp-dir"]
+    for (k, path) in [(0u64, dest.to_vec()), (1, o.backup_dir.clone()), (2, o.partial_dir.clone()), (3, o.temp_dir.clone())] {
+        if o.confined && !path.is_empty() && r.hides_option(dest, path, k > 0) { fail Fault.new(if k == 0 { EXIT_FILE_SELECT } else { EXIT_UNSUPPORTED }, "this daemon refuses the ${kept[k]} ${shown(path)}") }
+    }
+    for dir in o.alt_dirs { if o.confined && r.hides_option(dest, dir, true) { fail Fault.new(EXIT_SYNTAX, "this daemon refuses the directory ${shown(dir)}") } }
     let there: Option<Meta> = try {
         if o.confined {
             let here = Tree.open(b".")?
@@ -749,6 +763,11 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     let mode: u32 = r.list[i].mode
     if o.list_only { return list_entry(mut c, r.list[i])? }
     for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
+    if r.filter.hides(path, is_dir(mode)) {
+        c.complain("this daemon refuses to receive ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(r.list[i].name)}\"")?
+        if is_dir(mode) { r.blocked.push(path) }
+        return
+    }
     let .Ok(there) = r.look(mut c, mut tree, path)? else { return }
     if o.existing && there.is_none() {
         if o.info.skip > 0 { c.inform("not creating new ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(path)}\"")? }
@@ -1267,7 +1286,7 @@ priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, si
         let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => Vec.new<DirItem>() }
         for item in names {
             let m: Meta = (try { tree.stat(join_path(if dir.is_empty() { b".".to_vec() } else { dir.clone() }, item.name))? } catch { std.os.Errno { .. } => .None }) ?? continue
-            if is_reg(m.mode) && m.size > 0 { found.push(Sibling { name: item.name.clone(), size: m.size, mtime: m.mtime }) }
+            if is_reg(m.mode) && m.size > 0 && !r.filter.hides(join_path(dir, item.name), false) { found.push(Sibling { name: item.name.clone(), size: m.size, mtime: m.mtime }) }
         }
         r.seen = move found
         r.seen_dir = .Some(dir)

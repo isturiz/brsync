@@ -264,6 +264,11 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
             w.bases[index].through.push(move above)
         }
     }
+    if !o.filter.hidden.is_empty() {
+        o.filter.start(absolute_path(s.base, o.confined)?, std.bytes.eq(s.name, b"."), o.confined)
+        // As if it weren't there.
+        if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) { fail std.os.Errno { code: std.os.ENOENT } }
+    }
     let links: u32 = 0
     let .Some(meta) = w.find(mut c, o, mut tree, s.name, mut links)? else {
         if o.missing is .Complain || links > 0 { fail std.os.Errno { code: std.os.ENOENT } }

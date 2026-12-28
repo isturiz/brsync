@@ -52,3 +52,19 @@ test "a rule file that makes no sense stops everything" {
         assert (try f.enter(mut tree, b".")).is_err()
     }
 }
+
+test "what a module hides stays hidden from every starting point" {
+    let f = Filter.new()
+    f.hidden = [Rule.new(true, b"/pub/open.key"), Rule.new(false, b"/secret"), Rule.new(false, b"*.key"), Rule.new(false, b"/logs/")]
+    for (path, dir, hidden) in [
+        ("secret", true, true), ("secret/a/b", false, true), ("/secret/", true, true), ("pub/secret", true, false), ("pub/x.key", false, true),
+        ("pub/open.key", false, false), ("logs", false, false), ("logs", true, true), ("logs/today", false, true), ("", true, false), ("pub", true, false),
+    ] { assert f.hides_in_module(path, dir) == hidden }
+    f.start(b"/pub".to_vec(), true, true)
+    assert f.hides(b"x.key", false) && !f.hides(b"open.key", false) && !f.hides(b".", true) && !f.hides(b"secret", true)
+    // Neither side of the transfer gets around it, whatever the client's own rules say.
+    f.add_pattern(true, b"*")
+    assert f.excludes(b"x.key", false, .Sending) && f.excludes(b"x.key", false, .Receiving) && f.excludes(b"x.key", false, .Doomed)
+    f.start(b"/secret".to_vec(), true, true)
+    assert f.hides(b".", true) && f.hides(b"key", false)
+}

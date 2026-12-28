@@ -279,7 +279,7 @@ pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Lib
         let cleared: bool = !m.inherit && !is_root
         if cleared && !above[k].is_empty() { changed = true }
         // A root that only holds what is copied keeps its plain files to itself.
-        let data: Option<Vec<u8>> = if is_root && !f.scopes.listed && !m.from_root { .None } else { read_in_tree(mut tree, join_path(dir, m.file), f.trust, f.scopes.confined)? }
+        let data: Option<Vec<u8>> = if is_root && !f.scopes.listed && !m.from_root || f.hides(join_path(dir, m.file), false) { .None } else { read_in_tree(mut tree, join_path(dir, m.file), f.trust, f.scopes.confined)? }
         if data is .Some(d) {
             let label: Vec<u8> = join_path(join_path(f.scopes.root, dir), m.file)
             let place: Vec<u8> = if is_root { Vec.new() } else { dir.to_vec() }

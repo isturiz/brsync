@@ -1364,6 +1364,12 @@ charset = iso-8859-1
 path = {work}
 read only = no
 fake super = yes
+[guarded]
+path = {work}
+use chroot = no
+read only = no
+include = /m/pub/open.key
+exclude = /m/secret *.key
 [munged]
 path = {work}
 read only = no
@@ -1504,6 +1510,22 @@ def daemon_checks(ours, ref, ctx):
                 codes = go(program, "-a", "--iconv=utf-8", f"{w}/names/", f"{url}/latin/there/")[0], go(program, "-a", "--iconv=utf-8", f"{url}/latin/there/", f"{w}/here/")[0], go(program, "-a", "--iconv=utf-8", f"{url}/open/f", f"{w}/refused")[0] == 0
                 seen[program, server] = codes, snapshot(f"{w}/there", dict(check_times=False)), snapshot(f"{w}/here", dict(check_times=False))
             for who, what in seen.items(): check(f"module with a charset {who}", what == seen[ref, ref] and len(what[2]) > 9, f"{what}, not {seen[ref, ref]}")
+        # What a module excludes is out of reach: not listed, not sent, not written, not deleted, not used.
+        def fill():
+            for x in ("m", "x", "none"): shutil.rmtree(f"{w}/{x}", ignore_errors=True); os.makedirs(f"{w}/{x}")
+            for n in ("secret/key", "secret/deep/er", "pub/f", "pub/x.key", "pub/open.key", "only.key"): write(f"{w}/m/{n}", "original " + n)
+            for n in ("secret/key", "secret/deep/er", "ok", "y.key", "pub/x.key", "pub/f"): write(f"{w}/x/{n}", "from the client " + n)
+            settle(w)
+        reads = [["m/"], ["m/secret/"], ["m/secret/key"], ["m/secret"], ["m/secret/deep"], ["m/pub/"], ["m/pub/x.key"], ["m/pub/open.key"], ["m/s*/"], ["m/*/key"], ["m/pub/*"], ["m/pub/../secret/key"], ["-R", "m/secret/key"], ["-R", "m/./pub/x.key"]]
+        writes = [["m/"], ["m/secret/"], ["--delete", "m/"], ["--delete", "m/pub/"], ["-c", "--link-dest=/m/secret", "m/pub/"], ["--backup-dir=/m/secret", "-b", "m/"], ["--delete", "--force", "--exclude=*", "--delete-excluded", "m/"]]
+        for direction, cases in (("reading", reads), ("writing", writes)):
+            for args in cases:
+                seen = {}
+                for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                    fill(); got = f"{ctx.tmp}/got4"; shutil.rmtree(got, ignore_errors=True); os.makedirs(got); url = f"rsync://127.0.0.1:{ports[server]}/guarded/{args[-1]}"
+                    code, out = go(program, "-a", *args[:-1], *((url, f"{got}/") if direction == "reading" else (f"{w}/x/", url)))
+                    seen[program, server] = code, snapshot(got if direction == "reading" else f"{w}/m", dict(check_times=False))
+                for who, what in seen.items(): check(f"{direction} around what is excluded {args} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
         # Ours never follows a symlink out of a module, in any part of a path.
         url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
         for path in ("escape/secret", "escape/", "../out/secret", "dir/../../out/secret", "/../out/"):

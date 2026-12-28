@@ -199,7 +199,9 @@ pub struct Module {
     pub listed: bool
     pub users: Vec<str>
     pub secrets: Vec<u8>
+    /// What the module keeps to itself, and the exceptions.
     pub rules: Filter
+    pub shown: Filter
     /// Who a daemon started by root becomes for this module: a name or a number.
     pub user: str
     pub group: str
@@ -228,7 +230,7 @@ pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
     let c = DaemonConfig { port: .None, address: "", motd: Vec.new(), modules: Vec.new() }
     let defaults = Module {
         name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
-        users: Vec.new(), secrets: Vec.new(), rules: Filter.new(),
+        users: Vec.new(), secrets: Vec.new(), rules: Filter.new(), shown: Filter.new(),
         user: "nobody", group: "", munge: .None, chroot: .None, charset: Vec.new(), fake_super: false,
     }
     let number: u64 = 0
@@ -279,6 +281,7 @@ priv fn set_module(mut m: Module, key: str, value: str) -> bool {
         "uid" => m.user = value.clone(),
         "gid" => m.group = value.clone(),
         "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
+        "include" => for w in value.split(" ") { if !w.is_empty() { m.shown.add_pattern(true, w) } },
         "charset" => m.charset = std.bytes.of_str(value),
         "fakesuper" => m.fake_super = yes(value),
         "mungesymlinks" => m.munge = .Some(yes(value)),
@@ -430,11 +433,9 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     }
     // The first path is ".", as for any server. The others start with the module's name.
     for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
+    o.filter.hidden = module.shown.rules.clone()
+    for r in module.rules.rules { o.filter.hidden.push(r.clone()) }
     o.expand_paths(true)
-    // The module's own rules come before the client's.
-    let rules: Vec<Rule> = [r.clone() for r in module.rules.rules]
-    rules.append_move(std.mem.take(mut o.filter.rules))
-    o.filter.rules = move rules
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() } else { c.timeout_ms = -1 }
     serve(mut c, mut o, true, refusal)
 }

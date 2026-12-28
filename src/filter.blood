@@ -57,10 +57,13 @@ pub struct Filter {
     pub sender_only: bool
     /// For the files that rules name.
     pub trust: Trust
+    /// What a daemon's module doesn't show to its clients, nor lets them touch. The paths start at
+    /// the module's root, wherever the transfer's is.
+    pub hidden: Vec<Rule>
 }
 
 pub fn Filter.new() -> Filter {
-    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new() }
+    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new(), hidden: Vec.new() }
 }
 
 priv fn ends_with(text: [u8], tail: [u8]) -> bool {
@@ -225,13 +228,42 @@ pub fn Filter.on_wire(f: Filter) -> Vec<Vec<u8>> {
 
 /// Whether a rule asks where the transfer's root is.
 pub fn Filter.needs_root(f: Filter) -> bool {
-    if !f.merges.is_empty() { return true }
+    if !f.merges.is_empty() || !f.hidden.is_empty() { return true }
     for r in f.rules { if r.absolute { return true } }
     false
 }
 
 pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {
-    f.verdict(path, dir, side) is .Excluded
+    f.hides(path, dir) || f.verdict(path, dir, side) is .Excluded
+}
+
+/// Whether the daemon keeps `path`, which starts at the transfer's root, to itself.
+pub fn Filter.hides(f: Filter, path: [u8], dir: bool) -> bool {
+    if f.hidden.is_empty() { return false }
+    if std.bytes.eq(path, b".") { return f.hides_in_module(f.scopes.root, true) }
+    f.hides_in_module(join_path(f.scopes.root, path), dir)
+}
+
+/// The same for a path from the module's root. What is in a hidden directory is hidden too.
+pub fn Filter.hides_in_module(f: Filter, path: [u8], dir: bool) -> bool {
+    if f.hidden.is_empty() { return false }
+    let from: u64 = 0
+    let to: u64 = path.len()
+    while from < to && path[from] == '/' { from += 1 }
+    let is_dir: bool = dir
+    while to > from && path[to - 1] == '/' { to -= 1; is_dir = true }
+    for at in from + 1..to { if path[at] == '/' && f.hides_exactly(path[from..at], true) { return true } }
+    to > from && f.hides_exactly(path[from..to], is_dir)
+}
+
+priv fn Filter.hides_exactly(f: Filter, path: [u8], dir: bool) -> bool {
+    for r in f.hidden {
+        for side in [Side.Sending, Side.Receiving] {
+            let found: Verdict = r.verdict(path, dir, side, b"/")
+            if !(found is .Unmatched) { return found is .Excluded }
+        }
+    }
+    false
 }
 
 /// `excludes`, and says so if the user wants to know.
