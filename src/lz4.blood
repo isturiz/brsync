@@ -1,0 +1,158 @@
+/// LZ4 blocks, from the published format:
+/// https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+///
+/// rsync sends each piece of data as a block of its own, so nothing is kept between calls and a
+/// reference never reaches further back than the piece it's in.
+namespace brsync
+
+priv const LZ4_MATCH: u64 = 4
+/// The last bytes of a block are always literals, and no match starts closer to its end.
+priv const LAST_LITERALS: u64 = 5
+priv const MATCH_LIMIT: u64 = 12
+priv const TABLE_BITS: u32 = 12
+/// The longest reference there is.
+priv const REACH: u64 = 65535
+
+@inline
+priv fn slot(data: [u8], at: u64) -> u64 { (std.bytes.load_u32_le(data, at).wrapping_mul(2654435761) >> (32 - TABLE_BITS)).to_u64() }
+
+/// The part of a length that doesn't fit in the four bits of a token.
+priv fn put_length(mut out: Vec<u8>, extra: u64) {
+    let left: u64 = extra
+    while left >= 255 { out.push(255); left -= 255 }
+    out.push(left.to_u8())
+}
+
+/// Literals, then a match of `len` bytes `back` bytes ago. Without a match it's the end.
+priv fn put_sequence(mut out: Vec<u8>, literals: [u8], back: u64, len: u64) {
+    let run: u64 = std.num.min(literals.len(), 15)
+    let more: u64 = if back == 0 { 0 } else { std.num.min(len - LZ4_MATCH, 15) }
+    out.push(((run << 4) | more).to_u8())
+    if run == 15 { put_length(mut out, literals.len() - 15) }
+    out.push_bytes(literals)
+    if back == 0 { return }
+    out.push((back & 0xff).to_u8())
+    out.push((back >> 8).to_u8())
+    if more == 15 { put_length(mut out, len - LZ4_MATCH - 15) }
+}
+
+/// Compresses `data` into one block. `table` is room to work in, of any contents.
+pub fn lz4_pack(data: [u8], mut table: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 255 + 16)
+    if table.is_empty() { table = std.Vec.filled(1u64 << TABLE_BITS.to_u64(), 0u32) } else { for i in 0..table.len() { table[i] = 0 } }
+    let from: u64 = 0
+    let at: u64 = 0
+    let misses: u64 = 0
+    // Positions in the table are plus one, so that zero is none.
+    while at + MATCH_LIMIT < data.len() {
+        let h: u64 = slot(data, at)
+        let seen: u64 = table[h].to_u64()
+        table[h] = (at + 1).to_u32()
+        if seen == 0 || at + 1 - seen > REACH || std.bytes.load_u32_le(data, seen - 1) != std.bytes.load_u32_le(data, at) {
+            // Data without matches is gone through faster and faster.
+            misses += 1
+            at += 1 + (misses >> 6)
+            continue
+        }
+        misses = 0
+        let back: u64 = at + 1 - seen
+        let len: u64 = LZ4_MATCH
+        let most: u64 = data.len() - LAST_LITERALS - at
+        while len < most && data[at + len - back] == data[at + len] { len += 1 }
+        put_sequence(mut out, data[from..at], back, len)
+        at += len
+        from = at
+    }
+    put_sequence(mut out, data[from..data.len()], 0, 0)
+    out
+}
+
+/// `data` as a block that doesn't compress it, for data that wouldn't shrink.
+pub fn lz4_store(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 255 + 16)
+    put_sequence(mut out, data, 0, 0)
+    out
+}
+
+/// Decompresses a block onto the end of `out`. It fails for one that is damaged, or that gives
+/// more than `most` bytes.
+pub fn lz4_unpack(block: [u8], most: u64, mut out: Vec<u8>) fails { Fault } {
+    let bad = Fault.stream("corrupt compressed data")
+    let start: u64 = out.len()
+    let at: u64 = 0
+    while at < block.len() {
+        let token: u64 = block[at].to_u64()
+        at += 1
+        let run: u64 = token >> 4
+        if run == 15 { run += read_length(block, mut at) ?? fail bad }
+        if run > block.len() - at || out.len() - start + run > most { fail bad }
+        out.push_bytes(block[at..at + run])
+        at += run
+        if at == block.len() { return }
+        if block.len() - at < 2 { fail bad }
+        let back: u64 = block[at].to_u64() | (block[at + 1].to_u64() << 8)
+        at += 2
+        let len: u64 = token & 15
+        if len == 15 { len += read_length(block, mut at) ?? fail bad }
+        len += LZ4_MATCH
+        if back == 0 || back > out.len() - start || out.len() - start + len > most { fail bad }
+        // It may overlap with itself: that's how it repeats.
+        for _ in 0..len { out.push(out[out.len() - back]) }
+    }
+    // It has to end in literals, if only none of them.
+    fail bad
+}
+
+/// `.None` when the block ends first.
+priv fn read_length(block: [u8], mut at: u64) -> Option<u64> {
+    let sum: u64 = 0
+    while at < block.len() {
+        let b: u64 = block[at].to_u64()
+        at += 1
+        sum += b
+        if b != 255 { return .Some(sum) }
+    }
+    .None
+}
+
+test "lz4 blocks survive a round trip" (seed: u64) {
+    let table: Vec<u32> = Vec.new()
+    for size in [0u64, 1, 5, 12, 13, 14, 100, 1000, 16383, 70_000] {
+        for kind in 0u64..3 {
+            let data: Vec<u8> = Vec.with_capacity(size)
+            let x: u64 = seed + 1
+            for i in 0..size {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                data.push(match kind { 0 => (x >> 56).to_u8(), 1 => (97 + ((x >> 60) & 3)).to_u8(), _ => ((i / 300) & 0xff).to_u8() })
+            }
+            let block: Vec<u8> = lz4_pack(data, mut table)
+            let stored: Vec<u8> = []
+            lz4_unpack(lz4_store(data), size, mut stored)?
+            assert stored == data
+            let back: Vec<u8> = [1u8, 2, 3]
+            lz4_unpack(block, size, mut back)?
+            assert back[3..back.len()] == data[0..data.len()]
+            if size == 16383 && kind == 2 { assert block.len() < 1000 }
+            if size > 0 { let over: Vec<u8> = []; assert (try lz4_unpack(block, size - 1, mut over)).is_err() }
+        }
+    }
+}
+
+test "damaged lz4 blocks are errors, not traps" (seed: u64) {
+    let table: Vec<u32> = Vec.new()
+    let data: Vec<u8> = []
+    for i in 0u64..3000 { data.push(((i * i / 7 + seed) & 0x3f).to_u8()) }
+    let block: Vec<u8> = lz4_pack(data, mut table)
+    let x: u64 = seed + 99
+    for _ in 0u64..300 {
+        let hurt: Vec<u8> = block.clone()
+        for _ in 0u64..3 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            hurt[(x >> 20) % hurt.len()] = (x >> 56).to_u8()
+        }
+        if x & 1 == 1 { hurt.truncate((x >> 33) % hurt.len()) }
+        let out: Vec<u8> = []
+        let _ = try lz4_unpack(hurt, 65536, mut out)
+        assert out.len() <= 65536
+    }
+}

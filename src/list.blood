@@ -21,7 +21,7 @@ pub struct Entry {
     pub minor: u32
     /// A symlink's target.
     pub target: Vec<u8>
-    pub digest: [u8; 16]
+    pub digest: [u8; 20]
     /// Entries with the same number are names of one file. The number means nothing else.
     pub hard: Option<u64>
     /// A directory whose contents are in the list, so that what isn't there can be deleted.
@@ -47,7 +47,7 @@ pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
         name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, atime: m.atime, birth: m.birth ?? 0, uid: m.uid, gid: m.gid,
         major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
         minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
-        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, xattrs: .None, acls: .None, root: 0,
+        target: Vec.new(), digest: [0u8; 20], hard: .None, content: false, top: false, implied: false, xattrs: .None, acls: .None, root: 0,
         skipped: false, sent_as: 0,
     }
 }

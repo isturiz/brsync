@@ -420,7 +420,7 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     o.sender = sending
     try {
         let seeding: Seeding = if c.playing { read_batch_head(mut c, mut o)? } else { handshake(mut c, o, greeted)? }
-        if o.skips_compression() && seeding.zip is .Zstd { warn(mut c, "--skip-compress has no effect with zstd: use --compress-choice=zlibx")? }
+        if o.skips_compression() && seeding.zip is .Zstd { warn(mut c, "--skip-compress has no effect with zstd: use --compress-choice=lz4 or zlibx")? }
         c.log.keep(if sending { "building file list" } else { "receiving file list" })
         if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
         c.hang_up()?
@@ -433,7 +433,7 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
         },
     }
     // The other side did the deleting, and may have said how much.
-    if sending { totals.deleted = c.peer_deleted ?? c.heard_deleted }
+    if sending { totals.deleted = c.peer_deleted ?? c.heard_deleted; totals.touched = c.peer_touched }
     summarize(mut c, o, totals, std.sys.Clock.now() - start)
     exit_code(c)
 }
@@ -460,6 +460,7 @@ priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.
         out.push("Total file size: ${bytes_text(t.size.to_u64(), o.human)} bytes\n")
         out.push("Total transferred file size: ${bytes_text(t.sent_size.to_u64(), o.human)} bytes\n")
         out.push("Literal data: ${bytes_text(t.literal, o.human)} bytes\n")
+        if c.protocol >= 33 { out.push("Number of 4 KiB logical blocks touched: ${grouped(t.touched)}\n") }
         out.push("Matched data: ${bytes_text(t.matched, o.human)} bytes\n")
         out.push("Total bytes sent: ${bytes_text(c.bytes_out, o.human)}\n")
         out.push("Total bytes received: ${bytes_text(c.bytes_in, o.human)}\n")

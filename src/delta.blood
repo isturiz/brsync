@@ -58,7 +58,10 @@ pub fn Rolling.add(mut r: Rolling, new: u8) {
 /// What the two ends agreed on about checksums and compression.
 @derive(Copy)
 pub struct Seeding {
+    /// For blocks and for whole files that were sent.
     pub kind: HashKind
+    /// For `--checksum`, before anything is sent.
+    pub list_kind: HashKind
     pub seed: i32
     /// MD5 block checksums start with the seed instead of ending with it.
     pub seed_first: bool
@@ -67,9 +70,9 @@ pub struct Seeding {
     pub zip: Zip = .Off
 }
 
-pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 16] {
-    if s.kind is .Xxh64 {
-        let h = Hasher.seeded(.Xxh64, s.seed.to_i64().to_u64())
+pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 20] {
+    if s.kind.takes_seed() {
+        let h = Hasher.seeded(s.kind, s.seed.to_i64().to_u64())
         h.update(data)
         return h.digest()
     }
@@ -85,7 +88,7 @@ pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 16] {
 /// A digest of a whole file's contents.
 pub fn Seeding.file_hasher(s: Seeding) -> Hasher {
     let h = Hasher.new(s.kind)
-    if s.seeded_files {
+    if s.seeded_files && s.kind is .Md4 {
         let seed = std.bytes.Bytes.with_capacity(4)
         put_i32(mut seed, s.seed)
         h.update(seed)
@@ -278,7 +281,7 @@ pub fn send_delta(
         c.show_progress(done, w.size, false)
     }
     out.finish(mut c)?
-    let digest: [u8; 16] = hasher.digest()
+    let digest: [u8; 20] = hasher.digest()
     // A digest that can't be right makes the receiver ask again, or report the file.
     if w.damaged { digest[0] = digest[0] ^ 0xff }
     c.write(digest[0..seeding.kind.len()])?
@@ -304,7 +307,7 @@ priv fn send_rest(
         c.show_progress(done, w.size, false)
     }
     out.finish(mut c)?
-    let digest: [u8; 16] = hasher.digest()
+    let digest: [u8; 20] = hasher.digest()
     if w.damaged { digest[0] = digest[0] ^ 0xff }
     c.write(digest[0..seeding.kind.len()])?
     stats
@@ -377,13 +380,13 @@ priv fn send_matches(
 priv fn find_block(
     s: Sums, index: Index, start: u32, weak: u32, data: [u8], seeding: Seeding, hope: u64, floor: u64,
 ) -> Option<u64> {
-    let strong: Option<[u8; 16]> = .None
+    let strong: Option<[u8; 20]> = .None
     let first_try: bool = hope < s.count && s.weak[hope] == weak && s.block_len(hope) == data.len()
     let block: u64 = if first_try { hope } else { start.to_u64() }
     let guess: bool = first_try
     loop {
         if s.weak[block] == weak && s.block_len(block) == data.len() && (floor == 0 || block * s.block >= floor) {
-            let digest: [u8; 16] = strong ?? seeding.block_digest(data)
+            let digest: [u8; 20] = strong ?? seeding.block_digest(data)
             strong = .Some(digest)
             let from: u64 = block * s.strong_len
             if std.bytes.eq(s.strong[from..from + s.strong_len], digest[0..s.strong_len]) { break .Some(block) }
@@ -402,7 +405,7 @@ pub fn send_sums(mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding) need
         let from: u64 = i * s.block
         let data: [u8] = w.view(from, from + s.block_len(i))
         c.write_i32(Rolling.of(data).sum().to_i32())?
-        let digest: [u8; 16] = seeding.block_digest(data)
+        let digest: [u8; 20] = seeding.block_digest(data)
         c.write(digest[0..s.strong_len])?
     }
 }

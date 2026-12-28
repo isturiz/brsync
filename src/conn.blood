@@ -18,6 +18,8 @@ pub const MSG_LOG: u32 = 6
 pub const MSG_CLIENT: u32 = 7
 pub const MSG_ERROR_UTF8: u32 = 8
 pub const MSG_REDO: u32 = 9
+/// How many blocks of 4 KiB the receiver wrote, from protocol 33 on.
+pub const MSG_TOUCHED: u32 = 11
 pub const MSG_IO_ERROR: u32 = 22
 pub const MSG_IO_TIMEOUT: u32 = 33
 pub const MSG_NOOP: u32 = 42
@@ -112,6 +114,10 @@ pub struct Conn {
     /// What the other side deleted: what it says at the end, and what it said as it went.
     pub peer_deleted: Option<Kinds>
     pub heard_deleted: Kinds
+    /// And how many blocks it wrote.
+    pub peer_touched: u64
+    /// What a daemon and its client take digests of passwords with.
+    pub password_sum: str
     priv reads: u32
     /// Files the peer confirmed, for `--remove-source-files`.
     pub confirmed: Vec<i32>
@@ -170,6 +176,8 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         deadline: 0,
         peer_deleted: .None,
         heard_deleted: Kinds {},
+        peer_touched: 0,
+        password_sum: "",
         reads: 0,
         confirmed: Vec.new(),
     }
@@ -550,6 +558,8 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
         }
     } else if tag == MSG_NO_SEND {
         c.unsent.push(message_number(body))
+    } else if tag == MSG_TOUCHED {
+        if body.len() == 8 { c.peer_touched = std.bytes.load_u64_le(body, 0) }
     } else if tag == MSG_SUCCESS {
         c.confirmed.push(message_number(body))
     }

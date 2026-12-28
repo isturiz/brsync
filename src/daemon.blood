@@ -2,6 +2,8 @@
 namespace brsync
 
 priv const GREETING: str = "@RSYNCD: "
+/// The digests of passwords, best first.
+priv const PASSWORD_SUMS: str = "sha512 sha256 sha1 md5 md4"
 priv const EARLY_INPUT: str = "#early_input="
 priv const EARLY_MAX: u64 = 5120
 
@@ -26,7 +28,7 @@ priv fn Conn.read_line(mut c: Conn) -> str needs { std.os.Libc } fails { Fault }
 
 /// Says which protocol we speak and settles on the older of the two.
 priv fn greet(mut c: Conn, protocol: i32) needs { std.os.Libc } fails { Fault } {
-    c.write("$GREETING$protocol.0\n")?
+    c.write("$GREETING$protocol.0 $PASSWORD_SUMS\n")?
     c.flush()?
     let line: str = c.read_line()?
     if !line.starts_with(GREETING) { fail Fault.new(EXIT_START, "that isn't an rsync daemon: it says \"$line\"") }
@@ -37,16 +39,32 @@ priv fn greet(mut c: Conn, protocol: i32) needs { std.os.Libc } fails { Fault } 
     if theirs < PROTOCOL_MIN.to_u64() { fail Fault.new(EXIT_PROTOCOL, "the other side speaks a protocol too old: $line") }
     c.protocol = std.num.min(protocol.to_u64(), theirs).to_i32()
     c.their_protocol = std.num.min(theirs, 255).to_i32()
+    let space: u64 = rest.find(" ") ?? rest.len()
+    if space == rest.len() {
+        if theirs >= 32 { fail Fault.new(EXIT_START, "the other side omitted the digest name list: $line") }
+        c.password_sum = if c.protocol >= 30 { "md5" } else { "seeded md4" }
+    } else {
+        // Both sides go by the same order, so they come to the same one.
+        let list: str = rest[space + 1..rest.len()].clone()
+        let known: Vec<str> = [w.clone() for w in list.split(" ")]
+        for name in PASSWORD_SUMS.split(" ") { if c.password_sum == "" && known.contains(name) { c.password_sum = name.clone() } }
+        if c.password_sum == "" { fail Fault.new(EXIT_UNSUPPORTED, "no digest of passwords in common: $line") }
+    }
 }
 
 /// The answer to a daemon's challenge: a digest of the password and it, in base64.
-priv fn answer_to(challenge: str, password: [u8], protocol: i32) -> str {
-    let h = Hasher.new(digest_kind(protocol))
-    // Old rsync mixed a checksum seed of zero into every MD4.
-    if protocol < 30 { h.update([0u8, 0u8, 0u8, 0u8]) }
-    h.update(password)
-    h.update(challenge)
-    std.enc.base64_str(h.digest(), .StandardNoPad)
+priv fn answer_to(challenge: str, password: [u8], sum: str) -> str {
+    let text: Vec<u8> = join_bytes(password, challenge)
+    let digest: Vec<u8> = match sum {
+        "sha512" => std.crypto.sha512(text).to_vec(),
+        "sha256" => std.crypto.sha256(text).to_vec(),
+        "sha1" => std.crypto.sha1(text).to_vec(),
+        "md5" => std.crypto.md5(text).to_vec(),
+        "md4" => digest_of(.Md4, text)[0..16].to_vec(),
+        // Old rsync mixed a checksum seed of zero into every MD4.
+        _ => digest_of(.Md4, join_bytes([0u8, 0, 0, 0], text))[0..16].to_vec(),
+    }
+    std.enc.base64_str(digest, .StandardNoPad)
 }
 
 // ---- client
@@ -156,7 +174,7 @@ pub fn run_with_daemon(
         // The end of a list of modules.
         if line == "@RSYNCD: EXIT" { c.abandon(); return 0 }
         if line.starts_with("@RSYNCD: AUTHREQD ") {
-            let answer: str = answer_to(line[18..line.len()], find_password(o)?, c.protocol)
+            let answer: str = answer_to(line[18..line.len()], find_password(o)?, c.password_sum)
             c.write("$user $answer\n")?
             c.flush()?
         } else if line.starts_with("@ERROR") {
@@ -354,7 +372,10 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     set_nonblocking(1)
     // Strangers don't get to hold a process forever.
     c.timeout_ms = 60_000
-    greet(mut c, PROTOCOL_MAX)?
+    try { greet(mut c, PROTOCOL_MAX)? } catch {
+        // Whoever can't be answered at all hangs up by itself.
+        Fault { code, message } => { if code == EXIT_STREAM { fail Fault { code, message } }; return refuse(mut c, message)? },
+    }
     let wanted: str = c.read_line()?
     if wanted.starts_with(EARLY_INPUT) {
         // It's for a script that runs early, and there isn't one.
@@ -381,11 +402,11 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     let index: u64 = config.modules.find_index({ m => m.name == wanted }) ?? return refuse(mut c, "Unknown module '${shown(wanted)}'")?
     let module: Module = config.modules[index]
     if !module.users.is_empty() {
-        let challenge: str = std.enc.base64_str(digest_of(.Md5, "${random_number()?}${random_number()?}"), .StandardNoPad)
+        let challenge: str = std.enc.base64_str(std.crypto.md5("${random_number()?}${random_number()?}"), .StandardNoPad)
         c.write("@RSYNCD: AUTHREQD $challenge\n")?
         c.flush()?
         let reply: str = c.read_line()?
-        if !is_authorized(module, challenge, reply, c.protocol) { return refuse(mut c, "auth failed on module ${module.name}")? }
+        if !is_authorized(module, challenge, reply, c.password_sum) { return refuse(mut c, "auth failed on module ${module.name}")? }
     }
     try { change_dir(module.path)? } catch {
         std.os.Errno { code } => {
@@ -492,7 +513,7 @@ priv fn drop_root(m: Module) -> bool needs { std.os.Libc, Posix, Accounts } {
     false
 }
 
-priv fn is_authorized(m: Module, challenge: str, reply: str, protocol: i32) -> bool needs { std.os.Libc, Posix } {
+priv fn is_authorized(m: Module, challenge: str, reply: str, sum: str) -> bool needs { std.os.Libc, Posix } {
     let space: u64 = reply.find(" ") ?? return false
     let user: str = reply[0..space].clone()
     let answer: str = reply[space + 1..reply.len()].clone()
@@ -502,7 +523,7 @@ priv fn is_authorized(m: Module, challenge: str, reply: str, protocol: i32) -> b
         if line.starts_with("#") { continue }
         let colon: u64 = line.find(":") ?? continue
         if line[0..colon] != user { continue }
-        return std.crypto.ct_eq(std.bytes.of_str(answer_to(challenge, line[colon + 1..line.len()], protocol)), std.bytes.of_str(answer))
+        return std.crypto.ct_eq(std.bytes.of_str(answer_to(challenge, line[colon + 1..line.len()], sum)), std.bytes.of_str(answer))
     }
     false
 }

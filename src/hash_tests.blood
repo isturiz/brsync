@@ -2,7 +2,7 @@ namespace brsync
 
 priv fn hex_of(kind: HashKind, text: str) -> str {
     let out = std.bytes.Bytes.new()
-    for b in digest_of(kind, text) {
+    for b in digest_of(kind, text)[0..kind.len()] {
         for nibble in [b >> 4, b & 15] {
             out.push_byte(if nibble < 10 { 48 + nibble } else { 87 + nibble })
         }
@@ -24,8 +24,8 @@ test "md5 matches the RFC 1321 vectors" {
 
 test "a digest does not depend on how the input was cut" (seed: u64) {
     let data: Vec<u8> = []
-    for i in 0u64..400 { data.push(((i * 131 + seed * 17) & 0xff).to_u8()) }
-    for kind in [HashKind.Md4, HashKind.Md5, HashKind.Xxh64] {
+    for i in 0u64..(400 + seed * 211) { data.push(((i * 131 + seed * 17) & 0xff).to_u8()) }
+    for kind in [HashKind.Md4, HashKind.Md5, HashKind.Sha1, HashKind.Xxh64, HashKind.Xxh3, HashKind.Xxh128, HashKind.Off] {
         let whole = digest_of(kind, data)
         let h = Hasher.new(kind)
         let at: u64 = 0
@@ -42,5 +42,32 @@ test "a digest does not depend on how the input was cut" (seed: u64) {
 test "md5 agrees with std" (seed: u64) {
     let data: Vec<u8> = []
     for i in 0..(seed * 37 + 1) { data.push(((i * 7 + seed) & 0xff).to_u8()) }
-    assert digest_of(.Md5, data) == std.crypto.md5(data)
+    assert std.bytes.eq(digest_of(.Md5, data)[0..16], std.crypto.md5(data))
+}
+
+test "sha1 matches the FIPS 180 vector" {
+    assert hex_of(.Sha1, "abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+}
+
+test "xxh3 agrees with xxhsum 0.8.4 at every kind of length" {
+    let vectors: Vec<(u64, u64, u64, u64)> = [
+        (0, 0x2d06800538d394c2, 0x99aa06d3014798d8, 0x6001c324468d497f),
+        (1, 0x13e608bc156defed, 0x22bbb76b211a39ba, 0x13e608bc156defed),
+        (3, 0xa9088dda485b481c, 0xce31763cbf8245a5, 0xa9088dda485b481c),
+        (8, 0x60539db630471163, 0xe3bc8a5f46171555, 0x3cd024e3d63a1588),
+        (16, 0xb8c859b0f030b585, 0xce0b9647ab24f884, 0x60d75c5e47d40a24),
+        (17, 0x714a04408e79b80f, 0xbfd327edcc2fbd12, 0xeeed7654312a26d7),
+        (128, 0x67425a03650261bf, 0x1b1962a096bac78b, 0xc580008b6c92ac53),
+        (129, 0xc664bf3311c6abc4, 0x293e4968c4619023, 0xbd91ce7ace4d385b),
+        (240, 0x64556dc6b462a6cf, 0xad46c1021b076bc7, 0x04e0b5f034bee80b),
+        (241, 0x8beadd3a8874fe17, 0xac6c3492c3d6b45d, 0x8beadd3a8874fe17),
+        (1024, 0x9b81661c641c72b1, 0x18bc0eaca9a33636, 0x9b81661c641c72b1),
+        (1025, 0x806c2072ed713576, 0xbf447251cfa98d7c, 0x806c2072ed713576),
+        (5000, 0x799aaddd7339581d, 0xc98ae385d09887cc, 0x799aaddd7339581d),
+    ]
+    for (n, narrow, high, low) in vectors {
+        let h = Xxh3.new(0)
+        for i in 0..n { h.update([((i * 7 + 3) & 0xff).to_u8()]) }
+        assert h.finish() == narrow && h.finish_wide() == (low, high)
+    }
 }

@@ -1,0 +1,262 @@
+/// XXH3, in 64 and 128 bits, from its published specification:
+/// https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
+///
+/// Up to 240 bytes the digest comes from formulas of their own, by length. Beyond that, stripes
+/// of 64 bytes go into eight accumulators, which are scrambled after every 16 stripes.
+namespace brsync
+
+priv const P32_1: u64 = 0x9e3779b1
+priv const P32_2: u64 = 0x85ebca77
+priv const P32_3: u64 = 0xc2b2ae3d
+priv const P64_1: u64 = 0x9e3779b185ebca87
+priv const P64_2: u64 = 0xc2b2ae3d27d4eb4f
+priv const P64_3: u64 = 0x165667b19e3779f9
+priv const P64_4: u64 = 0x85ebca77c2b2ae63
+priv const P64_5: u64 = 0x27d4eb2f165667c5
+priv const MIX_1: u64 = 0x165667919e3779f9
+priv const MIX_2: u64 = 0x9fb21c651e98df25
+
+priv const SECRET: [u8; 192] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c, 0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21, 0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3, 0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d, 0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb, 0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce, 0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+]
+
+priv const STRIPE: u64 = 64
+/// Input beyond this length is hashed by stripes.
+priv const SHORT_MAX: u64 = 240
+/// Stripes between two scrambles.
+priv const ROUND: u64 = 16
+priv const HELD: u64 = 256
+
+@inline
+priv fn r64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+@inline
+priv fn r32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+priv fn put_at(mut to: [u8], at: u64, data: [u8]) { let _ = std.slice.copy_from(mut to[at..at + data.len()], data) }
+
+@inline
+priv fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ std.u64.mul_hi(a, b) }
+
+priv fn finish_64(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 33)).wrapping_mul(P64_2)
+    h = (h ^ (h >> 29)).wrapping_mul(P64_3)
+    h ^ (h >> 32)
+}
+
+priv fn finish_3(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 37)).wrapping_mul(MIX_1)
+    h ^ (h >> 32)
+}
+
+@inline
+priv fn mix(d: [u8], at: u64, secret: u64, seed: u64) -> u64 {
+    fold(r64(d, at) ^ r64(SECRET, secret).wrapping_add(seed), r64(d, at + 8) ^ r64(SECRET, secret + 8).wrapping_sub(seed))
+}
+
+/// The seed goes into the upper half too, reversed.
+priv fn spread(seed: u64) -> u64 { seed ^ ((seed & 0xffff_ffff).to_u32().swap_bytes().to_u64() << 32) }
+
+priv fn short_64(d: [u8], seed: u64) -> u64 {
+    let n: u64 = d.len()
+    if n == 0 { return finish_64(seed ^ r64(SECRET, 56) ^ r64(SECRET, 64)) }
+    if n <= 3 {
+        let all: u64 = (d[0].to_u64() << 16) | (d[n >> 1].to_u64() << 24) | d[n - 1].to_u64() | (n << 8)
+        return finish_64(all ^ (r32(SECRET, 0) ^ r32(SECRET, 4)).wrapping_add(seed))
+    }
+    if n <= 8 {
+        let x: u64 = r32(d, n - 4).wrapping_add(r32(d, 0) << 32) ^ (r64(SECRET, 8) ^ r64(SECRET, 16)).wrapping_sub(spread(seed))
+        x = (x ^ x.rotate_left(49) ^ x.rotate_left(24)).wrapping_mul(MIX_2)
+        x = (x ^ (x >> 35).wrapping_add(n)).wrapping_mul(MIX_2)
+        return x ^ (x >> 28)
+    }
+    if n <= 16 {
+        let low: u64 = r64(d, 0) ^ (r64(SECRET, 24) ^ r64(SECRET, 32)).wrapping_add(seed)
+        let high: u64 = r64(d, n - 8) ^ (r64(SECRET, 40) ^ r64(SECRET, 48)).wrapping_sub(seed)
+        return finish_3(n.wrapping_add(low.swap_bytes()).wrapping_add(high).wrapping_add(fold(low, high)))
+    }
+    let sum: u64 = n.wrapping_mul(P64_1)
+    if n <= 128 {
+        for i in 0..(n - 1) / 32 + 1 {
+            sum = sum.wrapping_add(mix(d, 16 * i, 32 * i, seed)).wrapping_add(mix(d, n - 16 * (i + 1), 32 * i + 16, seed))
+        }
+        return finish_3(sum)
+    }
+    for i in 0u64..8 { sum = sum.wrapping_add(mix(d, 16 * i, 16 * i, seed)) }
+    sum = finish_3(sum)
+    for i in 8..n / 16 { sum = sum.wrapping_add(mix(d, 16 * i, 16 * (i - 8) + 3, seed)) }
+    finish_3(sum.wrapping_add(mix(d, n - 16, 119, seed)))
+}
+
+/// Two halves of a digest: the lower and the upper one.
+@inline
+priv fn mix_pair(sum: (u64, u64), d: [u8], a: u64, b: u64, secret: u64, seed: u64) -> (u64, u64) {
+    let (low, high) = sum
+    (
+        low.wrapping_add(mix(d, a, secret, seed)) ^ r64(d, b).wrapping_add(r64(d, b + 8)),
+        high.wrapping_add(mix(d, b, secret + 16, seed)) ^ r64(d, a).wrapping_add(r64(d, a + 8)),
+    )
+}
+
+priv fn short_128(d: [u8], seed: u64) -> (u64, u64) {
+    let n: u64 = d.len()
+    if n == 0 { return (finish_64(seed ^ r64(SECRET, 64) ^ r64(SECRET, 72)), finish_64(seed ^ r64(SECRET, 80) ^ r64(SECRET, 88))) }
+    if n <= 3 {
+        let all: u64 = (d[0].to_u64() << 16) | (d[n >> 1].to_u64() << 24) | d[n - 1].to_u64() | (n << 8)
+        let turned: u64 = all.to_u32().swap_bytes().rotate_left(13).to_u64()
+        return (
+            finish_64(all ^ (r32(SECRET, 0) ^ r32(SECRET, 4)).wrapping_add(seed)),
+            finish_64(turned ^ (r32(SECRET, 8) ^ r32(SECRET, 12)).wrapping_sub(seed)),
+        )
+    }
+    if n <= 8 {
+        let x: u64 = r32(d, 0).wrapping_add(r32(d, n - 4) << 32) ^ (r64(SECRET, 16) ^ r64(SECRET, 24)).wrapping_add(spread(seed))
+        let by: u64 = P64_1.wrapping_add(n << 2)
+        let low: u64 = x.wrapping_mul(by)
+        let high: u64 = std.u64.mul_hi(x, by).wrapping_add(low << 1)
+        low = low ^ (high >> 3)
+        low = (low ^ (low >> 35)).wrapping_mul(MIX_2)
+        return (low ^ (low >> 28), finish_3(high))
+    }
+    if n <= 16 {
+        let first: u64 = r64(d, 0)
+        let last: u64 = r64(d, n - 8)
+        let x: u64 = first ^ last ^ (r64(SECRET, 32) ^ r64(SECRET, 40)).wrapping_sub(seed)
+        let low: u64 = x.wrapping_mul(P64_1).wrapping_add((n - 1) << 54)
+        last = last ^ (r64(SECRET, 48) ^ r64(SECRET, 56)).wrapping_add(seed)
+        let high: u64 = std.u64.mul_hi(x, P64_1).wrapping_add(last).wrapping_add((last & 0xffff_ffff).wrapping_mul(P32_2 - 1))
+        low = low ^ high.swap_bytes()
+        return (finish_3(low.wrapping_mul(P64_2)), finish_3(std.u64.mul_hi(low, P64_2).wrapping_add(high.wrapping_mul(P64_2))))
+    }
+    let sum: (u64, u64) = (n.wrapping_mul(P64_1), 0)
+    if n <= 128 {
+        let i: u64 = (n - 1) / 32 + 1
+        while i > 0 {
+            i -= 1
+            sum = mix_pair(sum, d, 16 * i, n - 16 * (i + 1), 32 * i, seed)
+        }
+    } else {
+        for i in 0u64..4 { sum = mix_pair(sum, d, 32 * i, 32 * i + 16, 32 * i, seed) }
+        sum = (finish_3(sum.0), finish_3(sum.1))
+        for i in 4..n / 32 { sum = mix_pair(sum, d, 32 * i, 32 * i + 16, 32 * (i - 4) + 3, seed) }
+        sum = mix_pair(sum, d, n - 16, n - 32, 103, 0u64.wrapping_sub(seed))
+    }
+    let (low, high) = sum
+    let end: u64 = low.wrapping_mul(P64_1).wrapping_add(high.wrapping_mul(P64_4)).wrapping_add(n.wrapping_sub(seed).wrapping_mul(P64_2))
+    (finish_3(low.wrapping_add(high)), 0u64.wrapping_sub(finish_3(end)))
+}
+
+/// A running XXH3. The width only matters at the end.
+pub struct Xxh3 {
+    seed: u64
+    secret: [u8; 192]
+    sums: [u64; 8]
+    /// Stripes since the last scramble.
+    stripes: u64
+    total: u64
+    /// Input not used yet. Its end stays after it's used: the last stripe may reach back.
+    held: [u8; 256]
+    held_len: u64
+}
+
+pub fn Xxh3.new(seed: u64) -> Xxh3 {
+    let secret: [u8; 192] = SECRET
+    if seed != 0 {
+        for i in 0u64..12 {
+            std.bytes.store_u64_le_slice(mut secret, 16 * i, r64(SECRET, 16 * i).wrapping_add(seed))
+            std.bytes.store_u64_le_slice(mut secret, 16 * i + 8, r64(SECRET, 16 * i + 8).wrapping_sub(seed))
+        }
+    }
+    Xxh3 { seed, secret, sums: [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1], stripes: 0, total: 0, held: [0u8; 256], held_len: 0 }
+}
+
+@inline
+priv fn add_stripe(mut sums: [u64; 8], d: [u8], at: u64, secret: [u8], from: u64) {
+    for i in 0u64..8 {
+        let x: u64 = r64(d, at + 8 * i)
+        let y: u64 = x ^ r64(secret, from + 8 * i)
+        sums[i ^ 1] = sums[i ^ 1].wrapping_add(x)
+        sums[i] = sums[i].wrapping_add((y & 0xffff_ffff).wrapping_mul(y >> 32))
+    }
+}
+
+priv fn Xxh3.take_stripes(mut h: Xxh3, d: [u8], n: u64) {
+    let sums: [u64; 8] = h.sums
+    for k in 0..n {
+        add_stripe(mut sums, d, k * STRIPE, h.secret, 8 * h.stripes)
+        h.stripes += 1
+        if h.stripes == ROUND {
+            for i in 0u64..8 { sums[i] = (sums[i] ^ (sums[i] >> 47) ^ r64(h.secret, 128 + 8 * i)).wrapping_mul(P32_1) }
+            h.stripes = 0
+        }
+    }
+    h.sums = sums
+}
+
+pub fn Xxh3.update(mut h: Xxh3, data: [u8]) {
+    h.total += data.len()
+    let rest: [u8] = data
+    if h.held_len + rest.len() <= HELD {
+        put_at(mut h.held, h.held_len, rest)
+        h.held_len += rest.len()
+        return
+    }
+    // From here on something always follows, so what's held isn't the last stripe.
+    if h.held_len > 0 {
+        let fill: u64 = HELD - h.held_len
+        put_at(mut h.held, h.held_len, rest[0..fill])
+        rest = rest[fill..rest.len()]
+        let whole: [u8; 256] = h.held
+        h.take_stripes(whole, HELD / STRIPE)
+        h.held_len = 0
+    }
+    if rest.len() > HELD {
+        let n: u64 = (rest.len() - 1) / STRIPE
+        h.take_stripes(rest, n)
+        put_at(mut h.held, HELD - STRIPE, rest[(n - 1) * STRIPE..n * STRIPE])
+        rest = rest[n * STRIPE..rest.len()]
+    }
+    put_at(mut h.held, 0, rest)
+    h.held_len = rest.len()
+}
+
+/// The accumulators once all the input is in them.
+priv fn Xxh3.settled(h: Xxh3) -> [u64; 8] {
+    let c: Xxh3 = h.clone()
+    let held: [u8; 256] = h.held
+    c.take_stripes(held, (h.held_len - 1) / STRIPE)
+    let last: [u8; 64] = [0u8; 64]
+    if h.held_len >= STRIPE {
+        put_at(mut last, 0, held[h.held_len - STRIPE..h.held_len])
+    } else {
+        let before: u64 = STRIPE - h.held_len
+        put_at(mut last, 0, held[HELD - before..HELD])
+        put_at(mut last, before, held[0..h.held_len])
+    }
+    let sums: [u64; 8] = c.sums
+    add_stripe(mut sums, last, 0, h.secret, 121)
+    sums
+}
+
+priv fn merge(sums: [u64; 8], secret: [u8], from: u64, start: u64) -> u64 {
+    let x: u64 = start
+    for i in 0u64..4 { x = x.wrapping_add(fold(sums[2 * i] ^ r64(secret, from + 16 * i), sums[2 * i + 1] ^ r64(secret, from + 16 * i + 8))) }
+    finish_3(x)
+}
+
+pub fn Xxh3.finish(h: Xxh3) -> u64 {
+    if h.total <= SHORT_MAX { return short_64(h.held[0..h.total], h.seed) }
+    merge(h.settled(), h.secret, 11, h.total.wrapping_mul(P64_1))
+}
+
+/// The lower half, then the upper one.
+pub fn Xxh3.finish_wide(h: Xxh3) -> (u64, u64) {
+    if h.total <= SHORT_MAX { return short_128(h.held[0..h.total], h.seed) }
+    let sums: [u64; 8] = h.settled()
+    (merge(sums, h.secret, 11, h.total.wrapping_mul(P64_1)), merge(sums, h.secret, 117, ~h.total.wrapping_mul(P64_2)))
+}

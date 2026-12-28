@@ -1,14 +1,41 @@
-/// The strong checksums of rsync: MD4 up to protocol 29, MD5 from 30 on, and XXH64 when both
-/// ends know it, which is many times faster.
+/// The strong checksums of rsync: MD4 up to protocol 29, MD5 from 30 on, and what both ends know
+/// of the XXH family, which is many times faster.
 ///
-/// None is cryptography. rsync uses them to notice corruption, never to authenticate.
+/// None is cryptography here. rsync uses them to notice corruption, never to authenticate.
 namespace brsync
 
 @derive(Copy, Eq, Show)
-pub enum HashKind { Md4, Md5, Xxh64 }
+pub enum HashKind {
+    /// Nobody checks: its digest is one byte, always zero.
+    Off,
+    Md4,
+    Md5,
+    Sha1,
+    Xxh64,
+    Xxh3,
+    Xxh128,
+}
 
-/// Bytes of a digest that mean something. The rest of its sixteen are zero.
-pub fn HashKind.len(k: HashKind) -> u64 { if k is .Xxh64 { 8 } else { 16 } }
+/// A digest of any kind. What it doesn't fill is zero.
+pub const DIGEST_MAX: u64 = 20
+
+/// Bytes of a digest that mean something.
+pub fn HashKind.len(k: HashKind) -> u64 { match k { .Off => 1, .Xxh64 | .Xxh3 => 8, .Sha1 => 20, _ => 16 } }
+
+pub fn HashKind.name(k: HashKind) -> str {
+    match k { .Off => "none", .Md4 => "md4", .Md5 => "md5", .Sha1 => "sha1", .Xxh64 => "xxh64", .Xxh3 => "xxh3", .Xxh128 => "xxh128" }
+}
+
+pub fn HashKind.named(name: str) -> Option<HashKind> {
+    match name {
+        "none" => .Some(.Off), "md4" => .Some(.Md4), "md5" => .Some(.Md5), "sha1" => .Some(.Sha1),
+        "xxh64" | "xxhash" => .Some(.Xxh64), "xxh3" => .Some(.Xxh3), "xxh128" => .Some(.Xxh128),
+        _ => .None,
+    }
+}
+
+/// Whether it takes the seed by itself. The others get theirs as data.
+pub fn HashKind.takes_seed(k: HashKind) -> bool { k is .Xxh64 | .Xxh3 | .Xxh128 }
 
 /// A running digest.
 pub struct Hasher {
@@ -17,11 +44,13 @@ pub struct Hasher {
     priv block: [u8; 64]
     priv total: u64
     priv xxh: std.hash.Xxh64
+    priv xxh3: Xxh3
+    priv sha: std.crypto.Sha1
 }
 
 pub fn Hasher.new(kind: HashKind) -> Hasher { Hasher.seeded(kind, 0) }
 
-/// Only XXH64 takes a seed. The others mix theirs in as data.
+/// The seed only matters to kinds that take one.
 pub fn Hasher.seeded(kind: HashKind, seed: u64) -> Hasher {
     Hasher {
         kind,
@@ -29,11 +58,19 @@ pub fn Hasher.seeded(kind: HashKind, seed: u64) -> Hasher {
         block: [0u8; 64],
         total: 0,
         xxh: std.hash.Xxh64.new(seed),
+        xxh3: Xxh3.new(seed),
+        sha: std.crypto.Sha1.new(),
     }
 }
 
 pub fn Hasher.update(mut h: Hasher, data: [u8]) {
-    if h.kind is .Xxh64 { h.xxh.update(data); return }
+    match h.kind {
+        .Off => return,
+        .Xxh64 => { h.xxh.update(data); return },
+        .Xxh3 | .Xxh128 => { h.xxh3.update(data); return },
+        .Sha1 => { h.sha.update(data); return },
+        .Md4 | .Md5 => {},
+    }
     let at: u64 = 0
     let held: u64 = h.total & 63
     h.total += data.len()
@@ -54,8 +91,16 @@ pub fn Hasher.update(mut h: Hasher, data: [u8]) {
 }
 
 /// The digest of everything seen so far; `h` can go on being updated.
-pub fn Hasher.digest(h: Hasher) -> [u8; 16] {
-    if h.kind is .Xxh64 { return little_endian(h.xxh.finish()) }
+pub fn Hasher.digest(h: Hasher) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    match h.kind {
+        .Off => return out,
+        .Xxh64 => return little_endian(h.xxh.finish(), 0),
+        .Xxh3 => return little_endian(h.xxh3.finish(), 0),
+        .Xxh128 => { let (low, high) = h.xxh3.finish_wide(); return little_endian(low, high) },
+        .Sha1 => { h.sha.finish_into(mut out); return out },
+        .Md4 | .Md5 => {},
+    }
     let tail: [u8; 128] = [0u8; 128]
     let held: u64 = h.total & 63
     for i in 0..held { tail[i] = h.block[i] }
@@ -65,19 +110,18 @@ pub fn Hasher.digest(h: Hasher) -> [u8; 16] {
     for i in 0u64..8 { tail[end - 8 + i] = ((bits >> (8 * i)) & 0xff).to_u8() }
     let state: [u32; 4] = h.state
     compress(h.kind, mut state, tail[0..end])
-    let out: [u8; 16] = [0u8; 16]
     for i in 0u64..16 { out[i] = ((state[i / 4] >> (8 * (i % 4)).to_u32()) & 0xff).to_u8() }
     out
 }
 
-priv fn little_endian(x: u64) -> [u8; 16] {
-    let out: [u8; 16] = [0u8; 16]
-    for i in 0u64..8 { out[i] = ((x >> (8 * i)) & 0xff).to_u8() }
+priv fn little_endian(low: u64, high: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    std.bytes.store_u64_le_slice(mut out, 0, low)
+    std.bytes.store_u64_le_slice(mut out, 8, high)
     out
 }
 
-pub fn digest_of(kind: HashKind, data: [u8]) -> [u8; 16] {
-    if kind is .Xxh64 { return little_endian(std.hash.xxh64(data, 0)) }
+pub fn digest_of(kind: HashKind, data: [u8]) -> [u8; 20] {
     let h = Hasher.new(kind)
     h.update(data)
     h.digest()
@@ -87,7 +131,7 @@ priv fn compress(kind: HashKind, mut state: [u32; 4], blocks: [u8]) {
     match kind {
         .Md4 => md4_blocks(mut state, blocks)
         .Md5 => md5_blocks(mut state, blocks)
-        .Xxh64 => {}
+        _ => {}
     }
 }
 

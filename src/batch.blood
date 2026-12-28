@@ -23,8 +23,8 @@ priv const INPLACE: u32 = 1 << 12
 priv const APPEND: u32 = 1 << 13
 priv const APPEND_VERIFY: u32 = 1 << 14
 
-/// The newest protocol whose batches can be read. What protocols 32 and 33 changed isn't in them.
-priv const BATCH_PROTOCOL_MAX: i32 = 33
+/// What later protocols changed isn't in a batch, and an older reader would refuse their number.
+priv const BATCH_PROTOCOL: i32 = 31
 
 /// Where a batch is being written, if it is.
 pub struct Tape {
@@ -92,7 +92,7 @@ pub fn Conn.start_tape(mut c: Conn, o: Options, seeding: Seeding) needs { std.os
     ] { if on { flags = flags | bit } }
     let head = std.bytes.Bytes.new()
     put_i32(mut head, flags.to_i32())
-    put_i32(mut head, c.protocol)
+    put_i32(mut head, std.num.min(c.protocol, BATCH_PROTOCOL))
     if c.protocol >= 30 { put_varint(mut head, c.abilities) }
     put_i32(mut head, seeding.seed)
     c.tape.record(head)?
@@ -172,10 +172,10 @@ pub fn read_batch_head(mut c: Conn, mut o: Options) -> Seeding needs { std.os.Li
     let theirs: i32 = c.read_i32()?
     if theirs < 20 || theirs > 1000 { fail Fault.new(EXIT_PROTOCOL, "that isn't a batch file") }
     if theirs < PROTOCOL_MIN { fail Fault.new(EXIT_PROTOCOL, "the batch file has protocol $theirs, too old: $PROTOCOL_MIN is the oldest supported") }
-    if theirs > (if o.protocol == PROTOCOL_MAX { BATCH_PROTOCOL_MAX } else { o.protocol }) {
+    if theirs > o.protocol {
         fail Fault.new(EXIT_PROTOCOL, "The protocol version in the batch file is too new ($theirs > ${o.protocol}).")
     }
-    c.protocol = std.num.min(theirs, PROTOCOL_MAX)
+    c.protocol = theirs
     let seed_first: bool = false
     if c.protocol >= 30 {
         let abilities: i32 = c.read_varint()?
@@ -196,12 +196,12 @@ pub fn read_batch_head(mut c: Conn, mut o: Options) -> Seeding needs { std.os.Li
     let zip: Zip = if o.compress { .Zlib } else { .Off }
     check_batch_choices(o, kind)?
     let seed: i32 = c.read_i32()?
-    Seeding { kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
+    Seeding { kind, list_kind: kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
 }
 
 /// A batch doesn't say which checksum and compression it uses: they're always the same.
 pub fn check_batch_choices(o: Options, kind: HashKind) fails { Fault } {
-    if o.sum_choice is .Some(k) && k != kind { fail Fault.new(EXIT_UNSUPPORTED, "a batch can't have another checksum than ${if kind is .Md5 { "md5" } else { "md4" }}") }
+    if o.sum_choice is .Some(s) && ((s.transfer ?? kind) != kind || (s.list ?? kind) != kind) { fail Fault.new(EXIT_UNSUPPORTED, "a batch can't have another checksum than ${kind.name()}") }
     if o.compress && o.zip_choice is .Some(z) && !(z is .Zlib) { fail Fault.new(EXIT_UNSUPPORTED, "a batch can't have another compression than zlib") }
 }
 

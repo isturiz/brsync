@@ -5,7 +5,8 @@
 namespace brsync
 
 pub const PROTOCOL_MIN: i32 = 27
-pub const PROTOCOL_MAX: i32 = 31
+/// What 32 brought is only for daemons, and 33 has one message more than 31.
+pub const PROTOCOL_MAX: i32 = 33
 
 /// "No more files in this phase", in place of a file index.
 pub const NDX_DONE: i32 = -1

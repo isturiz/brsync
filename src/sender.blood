@@ -10,13 +10,13 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         else if o.awaits_names() { receive_from_names(mut c, if o.secluded ?? false { codec } else { .None })? }
         else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
-    let w: Walker = Walker.start(mut c, mut o, paths, names, seeding.kind)?
+    let w: Walker = Walker.start(mut c, mut o, paths, names, seeding.list_kind)?
     let mask: u32 = current_umask()
     if !o.server && !o.chmod.is_empty() {
         for i in 0..w.list.len() { w.list[i].mode = change_mode(o.chmod, w.list[i].mode, mask) }
     }
     sort_list(mut w.list, c.protocol)
-    let f = Fields.of(o, seeding.kind)
+    let f = Fields.of(o, seeding.list_kind)
     c.start_tape(o, seeding)?
     let writer = ListWriter.new(c.recurses)
     if codec is .Some(n) {

@@ -2,7 +2,8 @@
 ///
 /// Plain, a token is a number: positive for that many bytes of data, negative for a block, zero
 /// at the end. Compressed, a byte says what follows, runs of blocks collapse, and the data is
-/// one stream: with zlib one for each file, with zstd one for the whole session.
+/// one stream: with zlib one for each file, with zstd one for the whole session. With LZ4 every
+/// piece stands alone.
 ///
 /// So a writer and a reader live as long as the session, and `begin` starts each file.
 namespace brsync
@@ -33,6 +34,14 @@ pub enum Zip {
     /// They don't.
     Zlibx,
     Zstd,
+    /// Each piece of data is a block of its own.
+    Lz4,
+}
+
+pub fn Zip.name(z: Zip) -> str { match z { .Off => "none", .Zlib => "zlib", .Zlibx => "zlibx", .Zstd => "zstd", .Lz4 => "lz4" } }
+
+pub fn Zip.named(name: str) -> Option<Zip> {
+    match name { "none" => .Some(.Off), "zlib" => .Some(.Zlib), "zlibx" => .Some(.Zlibx), "zstd" => .Some(.Zstd), "lz4" => .Some(.Lz4), _ => .None }
 }
 
 pub struct TokenWriter {
@@ -40,6 +49,10 @@ pub struct TokenWriter {
     /// The compressor in use. `Vec`s of at most one: their state is big.
     priv zlib: Vec<Deflater>
     priv zstd: Vec<std.compress.zstd.Encoder>
+    /// Where LZ4 notes what it has seen.
+    priv table: Vec<u32>
+    /// This file goes in blocks that don't compress it.
+    priv stores: bool
     /// Compressed and not sent yet.
     priv packed: std.bytes.Bytes
     /// Matched blocks not written yet: the first and how many.
@@ -58,11 +71,11 @@ pub struct TokenWriter {
 
 pub fn TokenWriter.new(zip: Zip, level: u8, threads: u64) -> TokenWriter {
     let t = TokenWriter {
-        zip, zlib: Vec.new(), zstd: Vec.new(), packed: std.bytes.Bytes.new(), run_start: 0, run_len: 0, run_end: 0,
+        zip, zlib: Vec.new(), zstd: Vec.new(), table: Vec.new(), stores: false, packed: std.bytes.Bytes.new(), run_start: 0, run_len: 0, run_end: 0,
         unflushed: false, level, threads, waiting: std.bytes.Bytes.new(), in_frame: false,
     }
     match zip {
-        .Off => {},
+        .Off | .Lz4 => {},
         .Zlib | .Zlibx => t.zlib.push(Deflater.new(level)),
         // The stream never ends, so nobody would see its checksum.
         .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(zstd_options())),
@@ -70,9 +83,10 @@ pub fn TokenWriter.new(zip: Zip, level: u8, threads: u64) -> TokenWriter {
     t
 }
 
-/// Call before each file. One that is `packed` already isn't compressed again, which only zlib
-/// allows: with zstd all files share a stream.
+/// Call before each file. One that is `packed` already isn't compressed again, except with zstd,
+/// where all files share a stream.
 pub fn TokenWriter.begin(mut t: TokenWriter, packed: bool) {
+    t.stores = packed
     if !t.zlib.is_empty() { t.zlib[0].reset(); t.zlib[0].plain = packed }
     t.run_start = 0
     t.run_len = 0
@@ -93,6 +107,7 @@ pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { 
         return
     }
     t.end_run(mut c)?
+    if t.zip is .Lz4 { return t.send_blocks(mut c, data, ZIPPED_PIECE)? }
     t.unflushed = true
     if t.threads > 1 && (t.zip is .Zstd || !t.zlib[0].plain) {
         t.waiting.push_bytes(data)
@@ -102,6 +117,23 @@ pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { 
         t.pack(data)
     }
     t.send_packed(mut c, ZIPPED_PIECE)?
+}
+
+/// Sends `data` as LZ4 blocks of at most `piece` bytes each before they were compressed.
+priv fn TokenWriter.send_blocks(mut t: TokenWriter, mut c: Conn, data: [u8], piece: u64) needs { std.os.Libc } fails { Fault } {
+    let at: u64 = 0
+    while at < data.len() {
+        let to: u64 = std.num.min(at + piece, data.len())
+        let block: Vec<u8> = if t.stores { lz4_store(data[at..to]) } else { lz4_pack(data[at..to], mut t.table) }
+        if block.len() > ZIPPED_PIECE {
+            // It grew. Half of it fits.
+            t.send_blocks(mut c, data[at..to], piece / 2 + 1)?
+        } else {
+            c.write([T_DATA | (block.len() >> 8).to_u8(), (block.len() & 0xff).to_u8()])?
+            c.write(block)?
+        }
+        at = to
+    }
 }
 
 priv fn TokenWriter.pack(mut t: TokenWriter, data: [u8]) {
@@ -314,6 +346,9 @@ pub fn TokenReader.next(mut t: TokenReader, mut c: Conn) -> Token needs { std.os
         let piece: [u8] = c.take(len)?
         if t.zip is .Zstd {
             try { t.zstd[0].push(piece, mut t.data)? } catch { e => { let _ = e; fail Fault.stream("corrupt compressed data") } }
+        } else if t.zip is .Lz4 {
+            // Blocks come from no more than 16383 bytes. Some leeway costs nothing.
+            lz4_unpack(piece, 65536, mut t.data)?
         } else {
             t.zlib[0].push(piece, mut t.data)?
             t.unsynced = true

@@ -145,7 +145,7 @@ pub fn is_unsafe_link(name: [u8], target: [u8]) -> bool {
 }
 
 /// The checksum of a whole file, as `--checksum` compares it.
-pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind, quiet: bool) -> [u8; 16] needs { std.os.Libc } fails { std.os.Errno } {
+pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind, quiet: bool) -> [u8; 20] needs { std.os.Libc } fails { std.os.Errno } {
     let fd: std.os.Fd = open_quietly(dir, name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), quiet)?
     defer std.os.close(move fd) ?? ()
     let h = Hasher.new(kind)

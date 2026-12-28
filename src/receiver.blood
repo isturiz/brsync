@@ -130,7 +130,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         read_from_names(mut o, true)?
         send_from_names(mut c, if o.secluded ?? false { codec } else { .None }, o.from_names ?? Vec.new())?
     }
-    let f = Fields.of(o, seeding.kind)
+    let f = Fields.of(o, seeding.list_kind)
     c.start_tape(o, seeding)?
     let intake = Intake {
         f, codec, reader: ListReader.new(c.recurses),
@@ -201,6 +201,11 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if o.delete is .After { r.delete_everywhere(mut c, o, mut tree)? }
     r.finish_dirs(mut c, o, mut tree)?
     totals.deleted = r.removed_kinds
+    if c.is_server && c.protocol >= 33 {
+        let count = std.bytes.Bytes.with_capacity(8)
+        count.push_u64_le(totals.touched)
+        c.write_message(MSG_TOUCHED, count)?
+    }
     if c.is_server && c.protocol >= 31 && o.info.stats > 1 && !(o.delete is .Never) { write_deleted(mut c, r.removed_kinds)? }
     if r.delete_refused { c.io_error = c.io_error | IOERR_DEL_LIMIT }
     if c.protocol >= 31 {
@@ -1336,7 +1341,7 @@ priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, pat
     let e: Entry = r.list[i]
     if m.size != e.size { return false }
     if o.checksum {
-        return try { file_digest(tree.parent(path)?, leaf_of(path), r.seeding.kind, o.open_noatime)? == e.digest } catch {
+        return try { file_digest(tree.parent(path)?, leaf_of(path), r.seeding.list_kind, o.open_noatime)? == e.digest } catch {
             std.os.Errno { .. } => false,
         }
     }
@@ -1414,6 +1419,9 @@ priv struct Output {
     device: bool
     /// The first error. Later data is dropped, but still has to be read.
     trouble: i32
+    /// Blocks of 4 KiB written so far, and the last of them.
+    touched: u64
+    last_block: u64
 }
 
 priv fn Output.write(mut w: Output, data: [u8]) needs { std.os.Libc, std.os.FdAtSys } {
@@ -1436,6 +1444,12 @@ priv fn Output.flush(mut w: Output) needs { std.os.Libc, std.os.FdAtSys } {
         while from < to && w.trouble == 0 {
             let sent: i64 = try { std.os.FdAtSys.pwrite(w.fd, data.view_range(from, to), w.at.to_i64())? } catch {
                 std.os.Errno { code } => { if code != std.os.EINTR { w.trouble = code }; 0 },
+            }
+            if sent > 0 {
+                let first: u64 = w.at / 4096
+                let last: u64 = (w.at + sent.to_u64() - 1) / 4096
+                w.touched += last - first + (if first == w.last_block { 0 } else { 1 })
+                w.last_block = last
             }
             from += sent.to_u64()
             w.at += sent.to_u64()
@@ -1491,10 +1505,11 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
 
     let outcome: Outcome = try {
         provide { std.os.FdAtSys } {
-            let w = Output { fd: out_raw, at: 0, waiting: std.bytes.Bytes.new(), sparse: o.sparse && !o.inplace, device, trouble }
+            let w = Output { fd: out_raw, at: 0, waiting: std.bytes.Bytes.new(), sparse: o.sparse && !o.inplace, device, trouble, touched: 0, last_block: std.u64.MAX }
             let append: Append = if r.again || r.retried.contains(i) { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
             let good: bool = rebuild_contents(mut c, mut r.tokens, o, append, r.seeding, head, r.list[i].size.to_u64(), basis_raw, basis_size, mut w, mut totals)?
             trouble = w.trouble
+            totals.touched += w.touched
             if trouble != 0 { .Failed } else if good { .Good } else { .Damaged }
         }
     } catch {
@@ -1678,8 +1693,9 @@ priv fn rebuild_contents(
         let _ = std.os.into_raw(move fd)
     }
     c.show_progress(written, written, true)
-    let digest: [u8; 16] = hasher.digest()
-    std.bytes.eq(c.take(seeding.kind.len())?, digest[0..seeding.kind.len()])
+    let digest: [u8; 20] = hasher.digest()
+    // Without a checksum there's nothing to say against it.
+    std.bytes.eq(c.take(seeding.kind.len())?, digest[0..seeding.kind.len()]) || seeding.kind is .Off
 }
 
 /// Gives a finished file its attributes and its name.

@@ -135,7 +135,7 @@ pub fn XattrStore.write(mut s: XattrStore, mut c: Conn, at: u64) needs { std.os.
         c.write_varint(x.len.to_i32())?
         c.write(x.name)?
         c.write_u8(0)?
-        if x.len > SHORT { c.write(digest_of(.Md5, x.value))? } else { c.write(x.value)? }
+        if x.len > SHORT { c.write(std.crypto.md5(x.value))? } else { c.write(x.value)? }
     }
 }
 
@@ -186,7 +186,7 @@ pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, reach: 
             matched += 1
             if y.len != s.lists[at][i].len { continue }
             if s.lists[at][i].full { same = y.value == s.lists[at][i].value; continue }
-            if std.bytes.eq(digest_of(.Md5, y.value), s.lists[at][i].value) {
+            if std.bytes.eq(std.crypto.md5(y.value), s.lists[at][i].value) {
                 // The file here has the value that the list only has the digest of.
                 same = true
                 s.lists[at][i].value = y.value.clone()
@@ -211,7 +211,7 @@ pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, reach: Reach) needs { X
         if !is_ours(x.name, reach) { continue }
         let same: bool = false
         for y in there {
-            if y.name == x.name && y.len == x.len { same = if x.full { y.value == x.value } else { std.bytes.eq(digest_of(.Md5, y.value), x.value) } }
+            if y.name == x.name && y.len == x.len { same = if x.full { y.value == x.value } else { std.bytes.eq(std.crypto.md5(y.value), x.value) } }
         }
         if same { continue }
         // A long value that was asked for and never came.
@@ -311,7 +311,7 @@ pub fn XattrStore.read_values(mut s: XattrStore, mut c: Conn, at: u64) needs { s
         let value: Vec<u8> = c.take(len.to_u64())?.to_vec()
         // Another file with the same list may have brought it already.
         if s.lists[at][last - 1].full { continue }
-        if !std.bytes.eq(digest_of(.Md5, value), s.lists[at][last - 1].value) { fail Fault.stream("an attribute value that isn't the one announced") }
+        if !std.bytes.eq(std.crypto.md5(value), s.lists[at][last - 1].value) { fail Fault.stream("an attribute value that isn't the one announced") }
         s.lists[at][last - 1].len = value.len()
         s.lists[at][last - 1].value = move value
         s.lists[at][last - 1].full = true

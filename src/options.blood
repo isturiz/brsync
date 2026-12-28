@@ -86,7 +86,7 @@ pub struct Options {
     pub compress_level: u8
     /// Chosen by the user instead of negotiated.
     pub zip_choice: Option<Zip>
-    pub sum_choice: Option<HashKind>
+    pub sum_choice: Option<SumChoice>
     pub fsync: bool
     pub xattrs: bool
     /// Given twice: the ones where rsync writes things down for itself too.
@@ -374,14 +374,14 @@ At the destination
 
 How to transfer
   -z, --compress           compress file data
-      --compress-choice=X  zstd, zlibx or zlib, instead of the best both ends have
+      --compress-choice=X  zstd, lz4, zlibx, zlib or none, instead of the best both ends have
       --compress-level=N   from 1 to 9, for zlib and zlibx
-      --checksum-choice=X  xxh64, md5 or md4
+      --checksum-choice=X  xxh128, xxh3, xxh64, md5, md4, sha1 or none; X,Y: Y for -c
   -W, --whole-file         don't look for differences inside files
   -y, --fuzzy              start from a similar file when there's none by that name
   -B, --block-size=SIZE    fix the block size
       --compress-threads=N compress big files with N threads
-      --skip-compress=LIST suffixes of files that zlib is to leave as they are: gz/mp[34]
+      --skip-compress=LIST suffixes of files to leave as they are, except with zstd: gz/mp[34]
       --max-alloc=SIZE     the most memory to give something the other side sends
       --bwlimit=RATE       KiB per second
       --trust-sender       don't check that the server sends only what was asked for
@@ -664,22 +664,12 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         "temp-dir" => o.temp_dir = value.to_vec(),
         "modify-window" => o.modify_window = number(name, text)?.to_i64(),
         "compress-choice" | "zc" => {
-            o.compress = true
-            o.zip_choice = match text {
-                "auto" => .None,
-                "zlib" => .Some(.Zlib),
-                "zlibx" => .Some(.Zlibx),
-                "zstd" => .Some(.Zstd),
-                _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown compression: $text (there are zstd, zlibx and zlib)"),
+            o.zip_choice = if text == "auto" { .None } else {
+                .Some(Zip.named(text) ?? fail Fault.new(EXIT_UNSUPPORTED, "unknown compress name: $text (there are zstd, lz4, zlibx, zlib and none)"))
             }
+            o.compress = !(o.zip_choice is .Some(.Off))
         },
-        "checksum-choice" | "cc" => o.sum_choice = match text {
-            "auto" => .None,
-            "xxh64" | "xxhash" => .Some(.Xxh64),
-            "md5" => .Some(.Md5),
-            "md4" => .Some(.Md4),
-            _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown checksum: $text (there are xxh64, md5 and md4)"),
-        },
+        "checksum-choice" | "cc" => o.sum_choice = if text == "auto" { .None } else { .Some(SumChoice.parse(text)?) },
         "info" => if text == "help" { o.help_on = INFO_HELP } else { o.info_words.push(text) },
         "debug" => if text == "help" { o.help_on = DEBUG_HELP } else { o.debug_words.push(text) },
         "write-batch" | "only-write-batch" => {
@@ -804,6 +794,27 @@ pub fn check_munging() needs { std.os.Libc } fails { Fault } {
     if there is .Some(m) && is_dir(m.mode) { fail Fault.new(EXIT_UNSUPPORTED, "disarmed symlinks aren't safe when there is a directory $MUNGED") }
 }
 
+/// `--checksum-choice`. `.None` is what the protocol says.
+@derive(Copy, Eq, Show)
+pub struct SumChoice { pub transfer: Option<HashKind>, pub list: Option<HashKind> }
+
+/// Reads one name for everything, or one for what is sent and one for `--checksum`.
+pub fn SumChoice.parse(text: str) -> SumChoice fails { Fault } {
+    let comma: u64 = text.find(",") ?? text.len()
+    let first: Option<HashKind> = sum_named(text[0..comma])?
+    SumChoice { transfer: first, list: if comma < text.len() { sum_named(text[comma + 1..text.len()])? } else { first } }
+}
+
+priv fn sum_named(name: str) -> Option<HashKind> fails { Fault } {
+    if name == "auto" { return .None }
+    .Some(HashKind.named(name) ?? fail Fault.new(EXIT_UNSUPPORTED, "unknown checksum name: $name (there are xxh128, xxh3, xxh64, md5, md4, sha1 and none)"))
+}
+
+pub fn SumChoice.text(s: SumChoice) -> str {
+    let first: str = if s.transfer is .Some(k) { k.name() } else { "auto" }
+    if s.list == s.transfer { first } else { "$first,${if s.list is .Some(k) { k.name() } else { "auto" }}" }
+}
+
 /// An option as it was given, for the script that plays a batch.
 pub struct Word {
     /// The long name. For short ones, that of the one with a value, if there is one.
@@ -899,6 +910,10 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
     if !o.write_batch.is_empty() && !o.read_batch.is_empty() { fail Fault.new(EXIT_SYNTAX, "--write-batch and --read-batch can not be used together") }
     // A real dry run has nothing to write.
     if o.dry_run { o.only_batch = false; o.write_batch = Vec.new() } else if o.only_batch { o.dry_run = true }
+    if o.sum_choice is .Some(s) {
+        // Without a checksum, blocks can't be told apart.
+        if s.transfer is .Some(.Off) { o.whole_file = .Some(true) }
+    }
     if o.insecure_links && !o.confine_root.is_empty() { fail Fault.new(EXIT_SYNTAX, "--insecure-links doesn't work with --confine-root") }
     if o.munge_links { check_munging()? }
     if o.suffix.is_empty() && o.backup_dir.is_empty() { o.suffix = b"~".to_vec() }
@@ -1103,11 +1118,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.timeout > 0 { out.push(std.bytes.of_str("--timeout=${o.timeout}")) }
     if o.bwlimit > 0 { out.push(std.bytes.of_str("--bwlimit=${o.bwlimit / 1024}")) }
     if o.zip_choice is .Some(z) {
-        out.push(std.bytes.of_str(match z { .Zlib => "--old-compress", .Zlibx => "--new-compress", _ => "--compress-choice=zstd" }))
+        // The names older versions know, for those that they have.
+        out.push(std.bytes.of_str(match z { .Zlib => "--old-compress", .Zlibx => "--new-compress", _ => "--compress-choice=${z.name()}" }))
     }
-    if o.sum_choice is .Some(k) {
-        out.push(std.bytes.of_str(match k { .Xxh64 => "--checksum-choice=xxh64", .Md5 => "--checksum-choice=md5", .Md4 => "--checksum-choice=md4" }))
-    }
+    if o.sum_choice is .Some(s) { out.push(std.bytes.of_str("--checksum-choice=${s.text()}")) }
     if sending && o.modify_window > 0 { out.push(std.bytes.of_str("--modify-window=${o.modify_window}")) }
     if o.compress && o.compress_level != 6 { out.push(std.bytes.of_str("--compress-level=${o.compress_level}")) }
     if o.checksum_seed != 0 { out.push(std.bytes.of_str("--checksum-seed=${o.checksum_seed}")) }

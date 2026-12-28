@@ -13,8 +13,8 @@ priv const CF_SEED_FIRST: i32 = 32
 priv const CF_VARINT: i32 = 128
 
 /// Best first. The client's order decides.
-priv const CHECKSUMS: str = "xxh64 md5 md4"
-priv const COMPRESSIONS: str = "zstd zlibx zlib"
+priv const CHECKSUMS: str = "xxh128 xxh3 xxh64 md5 md4 sha1"
+priv const COMPRESSIONS: str = "zstd lz4 zlibx zlib"
 
 /// What a request or answer says about its file. The first is about the access time.
 pub const ITEM_ATIME: u32 = 1 << 0
@@ -56,7 +56,11 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     }
     let seed_first: bool = false
     // A choice of the user reaches the server as an option, so there's nothing to agree on.
-    let kind: HashKind = o.sum_choice ?? digest_kind(c.protocol)
+    let kind: HashKind = digest_kind(c.protocol)
+    let list_kind: HashKind = kind
+    if o.sum_choice is .Some(s) { list_kind = s.list ?? kind; kind = s.transfer ?? kind }
+    // The first MD4 of rsync, with the seed in it, is only the one nobody asked for.
+    let plain_md4: bool = if o.sum_choice is .Some(s) { s.transfer.is_some() } else { false }
     let zip: Zip = if o.compress { o.zip_choice ?? .Zlib } else { .Off }
     if c.protocol >= 30 {
         let flags: i32 = 0
@@ -77,33 +81,26 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         if c.varint_flags {
             let ask_zip: bool = o.compress && o.zip_choice.is_none()
             // A batch has no place to say what was agreed on.
-            let sums: str = if o.uses_batch() { "md5" } else { CHECKSUMS }
-            let zips: str = if o.uses_batch() { "zlib" } else { COMPRESSIONS }
+            let sums: str = if o.uses_batch() { "md5" } else if o.server { "$CHECKSUMS none" } else { CHECKSUMS }
+            let zips: str = if o.uses_batch() { "zlib" } else if o.server { "$COMPRESSIONS none" } else { COMPRESSIONS }
             if o.sum_choice.is_none() { write_names(mut c, sums)? }
             if ask_zip { write_names(mut c, zips)? }
             c.flush()?
-            if o.sum_choice.is_none() { kind = match choose(sums, read_names(mut c)?, o.server) {
-                "xxh64" => .Xxh64,
-                "md5" => .Md5,
-                "md4" => .Md4,
-                _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no checksum in common"),
-            } }
+            if o.sum_choice.is_none() {
+                kind = HashKind.named(choose(sums, read_names(mut c)?, o.server)) ?? fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no checksum in common")
+                list_kind = kind
+            }
             if ask_zip {
-                zip = match choose(zips, read_names(mut c)?, o.server) {
-                    "zstd" => .Zstd,
-                    "zlibx" => .Zlibx,
-                    "zlib" => .Zlib,
-                    _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no compression in common"),
-                }
+                zip = Zip.named(choose(zips, read_names(mut c)?, o.server)) ?? fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no compression in common")
             }
         }
     }
     if o.uses_batch() { check_batch_choices(o, digest_kind(c.protocol))? }
     if c.debug.nstr > 0 && !o.server {
         let how: str = if c.varint_flags { " negotiated" } else { "" }
-        c.inform("Client${if o.sum_choice.is_none() { how } else { "" }} checksum: ${match kind { .Xxh64 => "xxh64", .Md5 => "md5", .Md4 => "md4" }}")?
+        c.inform("Client${if o.sum_choice.is_none() { how } else { "" }} checksum: ${kind.name()}")?
         if !(zip is .Off) {
-            let name: str = match zip { .Zstd => "zstd", .Zlibx => "zlibx (level ${o.compress_level})", _ => "zlib (level ${o.compress_level})" }
+            let name: str = if zip is .Zlib | .Zlibx { "${zip.name()} (level ${o.compress_level})" } else { zip.name() }
             c.inform("Client${if o.zip_choice.is_none() { how } else { "" }} compress: $name")?
         }
     }
@@ -115,6 +112,8 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     } else {
         seed = c.read_i32()?
     }
+    // Both sides notice by themselves, so each has heard the other out.
+    if o.checksum && list_kind is .Off { fail Fault.new(EXIT_UNSUPPORTED, "--checksum needs a checksum, not none") }
     // Servers always multiplex. Clients do from protocol 30 on, and before that only to confirm
     // files that the sender is to remove.
     let client_receives: bool = o.sender == o.server
@@ -122,7 +121,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     if o.server || client_too { c.start_mux_out() }
     if o.awaits_names() { c.expect_names() }
     if !o.server || client_too { c.start_mux_in()? }
-    Seeding { kind, seed, seed_first, seeded_files: c.protocol < 30, zip }
+    Seeding { kind, list_kind, seed, seed_first, seeded_files: c.protocol < 30 && !plain_md4, zip }
 }
 
 /// Takes over what the first flags say. Answers whether the seed goes first in block checksums.
@@ -386,6 +385,8 @@ pub struct Totals {
     pub sent_size: i64 = 0
     pub literal: u64 = 0
     pub matched: u64 = 0
+    /// Blocks of 4 KiB that were written.
+    pub touched: u64 = 0
     pub kinds: Kinds = Kinds {}
     pub deleted: Kinds = Kinds {}
     pub created: Kinds = Kinds {}

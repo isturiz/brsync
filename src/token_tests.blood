@@ -55,7 +55,7 @@ priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool ne
 
 test "contents survive, plain and compressed" (seed: u64) {
     provide { std.os.Libc, std.tasks.PoolTasks } {
-        for zip in [Zip.Off, Zip.Zlib, Zip.Zlibx, Zip.Zstd] { assert replay(zip, seed)? }
+        for zip in [Zip.Off, Zip.Zlib, Zip.Zlibx, Zip.Zstd, Zip.Lz4] { assert replay(zip, seed)? }
     }
 }
 
@@ -104,6 +104,6 @@ priv fn replay_threads(zip: Zip) -> bool needs { std.os.Libc, std.sys.Fs, std.sy
 
 test "several threads make one stream" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        assert replay_threads(.Zlib)? && replay_threads(.Zlibx)? && replay_threads(.Zstd)?
+        assert replay_threads(.Zlib)? && replay_threads(.Zlibx)? && replay_threads(.Zstd)? && replay_threads(.Lz4)?
     }
 }

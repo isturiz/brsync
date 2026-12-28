@@ -21,11 +21,11 @@ that brsync doesn't have is an error, never ignored.
 ## What works
 
 - Push, pull and local copies, over ssh or any other remote shell
-- Delta transfer, with XXH64, MD5 or MD4 checksums
-- Compression (`-z`) with zstd or zlib, in several threads if you ask for them
-  (`--compress-threads`, for zlib too). With zlib,
-  `--skip-compress` leaves out files that are compressed already, which stock
-  rsync 3.5 accepts without doing it
+- Delta transfer, with all the checksums of rsync: XXH128, XXH3, XXH64, SHA-1,
+  MD5, MD4 or none
+- Compression (`-z`) with zstd, LZ4 or zlib. `--compress-threads` works for zlib
+  too. `--skip-compress` really leaves out files that are compressed already,
+  except with zstd; stock rsync 3.5 accepts it without doing it
 - Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
 - Access times (`-U`), if you keep them, and reading without changing them
 - Changing permissions and owners on the way (`--chmod`, `--chown`,
@@ -52,7 +52,7 @@ that brsync doesn't have is an error, never ignored.
   (`--fake-super`), written down as rsync does
 - Copying as another user, on this side only (`--copy-as`)
 - `rsync://` daemons, as client and as server
-- Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
+- Protocols 27 to 33, which rsync 2.6 to 3.5 and openrsync speak
 
 Copies aren't atomic as a set, only file by file, as in rsync.
 
@@ -84,7 +84,7 @@ network was involved, and over one it usually sets the pace.
 | | rsync 3.5.0 | brsync |
 |---|---|---|
 | Long options, without the `--no-` forms | 143 | all of them |
-| Newest protocol | 32 | 31 |
+| Newest protocol | 32 (33 in 3.5.2) | 33 |
 | Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
 | Memory for the file list | freed as it goes | mostly kept until the end |
 | Program size, arm64 Linux | 0.7 MB | 1.5 MB |
@@ -154,7 +154,9 @@ the same status and print the same `-i` list.
 There is no code from rsync, which is GPL, in brsync. The documentation in
 [openrsync](https://github.com/kristapsdz/openrsync) (ISC) describes the
 protocol up to version 27. What came later was checked by recording what real
-rsync processes send each other.
+rsync processes send each other. XXH3 and LZ4 follow the published descriptions
+of [xxHash](https://github.com/Cyan4973/xxHash) and
+[LZ4](https://github.com/lz4/lz4), without their code.
 
 ## License
 

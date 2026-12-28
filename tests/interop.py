@@ -1214,6 +1214,26 @@ def connect_timeout_without_daemon(s, d): basic(s)
 def unknown_subject(s, d): basic(s)
 
 
+def summed(s, d): delta(s, d); basic(s); write(f"{d}/a.txt", "HELLO\n"); write(f"{d}/sub/b", "bee\n", T0 + 5, 0o600)
+
+for name in ("xxh128", "xxh3", "xxh64", "xxhash", "md5", "md4", "sha1", "none", "xxh3,sha1", "none,md5", "sha1,none", "auto,md5", "xxh128,auto", "auto"):
+    summed.__name__ = "sums_" + name.replace(",", "_"); scenario(f"-a --no-whole-file --checksum-choice={name}", protocols=(29, 30, 31))(summed)
+    summed.__name__ += "_first"; scenario(f"-ac --no-whole-file --checksum-choice={name}", push_only=name.endswith("none"))(summed)
+
+@scenario("-a --checksum-choice=md5,")
+def sums_unfinished(s, d): basic(s)
+
+def zipped(s, d): packed(s, d); write(f"{s}/noise", noise(400_000)); basic(s)
+
+for name in ("lz4", "zstd", "zlib", "zlibx", "none", "auto"):
+    zipped.__name__ = "zip_" + name; scenario(f"-az --no-whole-file --compress-choice={name}", protocols=(29, 30, 31))(zipped)
+
+@scenario("-az --no-whole-file --compress-choice=lz4 --skip-compress=gz/mp[34]/txt")
+def skip_compress_lz4(s, d): packed(s, d)
+
+@scenario("-a --compress-choice=nosuch")
+def zip_unknown(s, d): basic(s)
+
 PACKED = ["-az", "--skip-compress=gz/mp[34]/txt"]
 
 @scenario(PACKED + ["--zc=zlibx"])
@@ -1290,11 +1310,16 @@ def snapshot(root, opts):
 
 
 # What stock rsync tells that has no equal here, and numbers that depend on the implementation.
-UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|Number of 4 KiB logical blocks |\(new\) backup_dir is |.*\r")
+UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
 COUNTS = re.compile(rb"(?<=sent )[\d,]+|(?<=received )[\d,]+|[\d,.]+(?= bytes/sec)|(?<=speedup is )[\d,.]+")
 
 
+# Since some version after 3.5.0.
+TOUCHED = b"Number of 4 KiB logical blocks "
+counts_blocks = False
+
 def plain_lines(lines):
+    if not counts_blocks: lines = [l for l in lines if not l.startswith(TOUCHED)]
     return [COUNTS.sub(b"N", l) for l in lines if not UNTOLD.match(l) or l in (b"building file list", b"receiving file list")]
 
 
@@ -1446,7 +1471,7 @@ def daemon_checks(ours, ref, ctx):
         # they vanished. It can't be the measure of that.
         if os.geteuid() != 0: chosen = [s for s in chosen if s["name"] != "files_from"]
         for sc in chosen:
-            for protocol in (27, 29, 30, 31) if sc["protocols"] else (None,):
+            for protocol in (27, 29, 30, 31, None) if sc["protocols"] else (None,):
                 for direction in ("push", "pull"):
                     itemize = sc["itemize"] and (protocol or 31) >= 29
                     want = run(sc, ref, ref, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[ref]}/open")
@@ -1464,8 +1489,8 @@ def daemon_checks(ours, ref, ctx):
         for client in (ours, ref):
             for server in (ours, ref):
                 who = f"{'ours' if client == ours else 'stock'}->{'ours' if server == ours else 'stock'}"; url = f"rsync://bob@127.0.0.1:{ports[server]}"
-                for protocol in (28, 31):
-                    p = f"--protocol={protocol}"
+                for protocol in (28, 31, None):
+                    p = f"--protocol={protocol}" if protocol else "--times"
                     code, out = go(client, "-a", p, f"{url}/locked/f", f"{ctx.tmp}/got"); check(f"password {who} {p}", code == 0, out)
                     code, out = go(client, "-a", p, f"{url}/locked/f", f"{ctx.tmp}/got", password="lion"); check(f"wrong password {who} {p}", code == 5, (code, out))
                     code, out = go(client, "-a", p, f"{w}/f", f"{url}/closed/new"); check(f"read only {who} {p}", code != 0 and not os.path.exists(f"{w}/new"), (code, out))
@@ -1662,8 +1687,9 @@ OPENRSYNC_DIFFERS.update({n: "gives up on symlinks that lead nowhere" for n in (
 OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", "dirlink_loop")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
+OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
-OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
@@ -1676,7 +1702,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default="rsync"); ap.add_argument("-k", default="")
-    ap.add_argument("--protocols", default="27,28,29,30,31"); ap.add_argument("-v", action="store_true")
+    ap.add_argument("--protocols", default="27,28,29,30,31,32,33"); ap.add_argument("-v", action="store_true")
     ctx = ap.parse_args(); ours = os.path.abspath(ctx.brsync); ref = os.path.abspath(shutil.which(ctx.rsync))
     ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-interop."))
     ctx.rsh = os.path.join(ctx.tmp, "rsh")
@@ -1685,12 +1711,14 @@ def main():
     about = subprocess.run([ref, "--version"], stdout=subprocess.PIPE).stdout; stock = b"openrsync" not in about
     # From some version after 3.5.0 on, stock rsync leaves deletions out of the log file.
     ctx.logs_deletions = b"version 3.5.0 " in about
+    global counts_blocks
+    newest = int((re.search(rb"protocol version (\d+)", about) or [0, b"29"])[1]); counts_blocks = newest >= 33
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
         if sc.get("linux") and sys.platform != "linux" or sc.get("macos") and sys.platform != "darwin": continue
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
-        asked = [int(p) for p in ctx.protocols.split(",")]
+        asked = [int(p) for p in ctx.protocols.split(",") if int(p) <= newest and int(p) not in (32,) * (newest > 32)]
         for protocol in [p for p in asked if sc["protocols"] is True or p in sc["protocols"]] if sc["protocols"] and stock else [None]:
             for direction in ("push",) if sc.get("push_only") else ("pull",) if sc.get("pull_only") else ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.
