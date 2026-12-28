@@ -1,3 +1,14 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# brsync
+
+rsync's wire protocol in Blood. One package, sources and unit tests in `src/`.
+
+- `blood guide` has the language, `blood guide std` the standard library. Blood is newer than most
+  training data: look things up instead of recalling them.
+- Before a commit: `blood check`, `blood test`, `tests/interop.py build/brsync` and
+  `tests/hostile.py build/brsync`. `tests/linux.sh` runs it all against stock rsync in a container.
+- Stock rsync is the measure of what an option does. When unsure, record a session of it.
+- Don't open rsync's own source: it's GPL and this is MIT. openrsync (ISC) is fine.
+- An option that isn't supported is an error. Never accept one and ignore it.
+- Bytes from the other side are hostile: every length and index has a limit, and names go through
+  `check_name`. Reach files through `Tree`, never by joining paths.
+- Commits follow Conventional Commits.

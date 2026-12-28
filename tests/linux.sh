@@ -7,8 +7,10 @@ docker volume create brsync-cache >/dev/null
 exec docker run --rm -v "$PWD:/src:ro" -v brsync-cache:/root/.cache brsync-dev sh -c '
     set -e
     cp -r /src/src /src/tests /src/package.blood /work/
+    blood test >&2
     blood build brsync.main -o build/brsync >&2
-    python3 tests/interop.py build/brsync "$@"
+    python3 tests/hostile.py build/brsync --rounds 40
+    python3 tests/interop.py build/brsync "$@" || failed=1
     # Again without the powers of root, which hide mistakes with permissions.
     useradd -m tester
-    exec su tester -c "python3 tests/interop.py build/brsync $*"' sh "$@"
+    su tester -c "python3 tests/interop.py build/brsync $*" && [ -z "${failed:-}" ]' sh "$@"
