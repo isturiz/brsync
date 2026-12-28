@@ -865,7 +865,8 @@ insecure_links.target = foreign_link_to_destination.target
 @scenario("-a --confine-root={W}/dst -M--confine-root={W}/dst --backup-dir={W}/kept", itemize=False, only="a.txt")
 def confine_backups(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 9)
 
-@scenario("-a --confine-root={W}/src --files-from={W}/src/names")
+# On a Mac, stock rsync 3.5.2 leaves some of these files without their time and mode.
+@scenario("-a --confine-root={W}/src --files-from={W}/src/names", linux=True)
 def confine_root(s, d): through_links(s, d); write(f"{s}/names", "in/b\naway/o\na.txt\n")
 
 
@@ -952,6 +953,42 @@ delete_missing_dry.sources = missing_args
 
 @scenario("-a --delete --partial-dir=.part")
 def partial_dir_left_behind(s, d): write(f"{s}/f"); write(f"{d}/gone/.part/half"); write(f"{d}/kept/x"); write(f"{s}/kept/x"); write(f"{d}/kept/.part/half")
+
+
+def born(path, when, mtime=None):
+    """Creates files with a past: a modification time before the creation moves it back."""
+    if not os.path.lexists(path): write(path, path)
+    st = os.lstat(path)
+    for t in (when, mtime or int(st.st_mtime)): os.utime(path, (t, t), follow_symlinks=False)
+
+def with_births(s, d):
+    basic(s)
+    for i, n in enumerate(("a.txt", "script", "sub/b", "big", "link", "sub", "void", "")): born(f"{s}/{n}", T0 - 1000 * (i + 1))
+    write(f"{s}/fine"); os.utime(f"{s}/fine", ns=((T0 + 1) * 10**9 + 123456789,) * 2); os.link(f"{s}/big", f"{s}/big2")
+    write(f"{s}/later", mtime=T0 - 9); write(f"{d}/later", mtime=T0 - 9); shutil.copy2(f"{s}/a.txt", f"{d}/a.txt"); born(f"{d}/a.txt", T0 - 5000); write(f"{d}/sub.x/dot", "dot\n"); write(f"{d}/big", "old", T0 - 7)
+
+CRTIMES = dict(births=True, macos=True)
+
+@scenario("-aN", **CRTIMES)
+def crtimes(s, d): with_births(s, d)
+
+@scenario("-aHN --no-inc-recursive", **CRTIMES)
+def crtimes_and_links(s, d): with_births(s, d)
+
+@scenario("-aUN", **CRTIMES)
+def crtimes_and_atimes(s, d): with_births(s, d)
+
+@scenario("-rlN", **CRTIMES)
+def crtimes_alone(s, d): with_births(s, d)
+
+@scenario("-aN --inplace", **CRTIMES)
+def crtimes_in_place(s, d): with_births(s, d)
+
+@scenario("-anN", **CRTIMES)
+def crtimes_dry(s, d): with_births(s, d)
+
+@scenario("-aN", linux=True)
+def crtimes_without_support(s, d): basic(s)
 
 
 # ---- what is told: these compare everything that's printed
@@ -1164,7 +1201,8 @@ def memory_unlimited(s, d): basic(s)
 @scenario("-a --max-alloc=1000")
 def memory_limit_too_low(s, d): basic(s)
 
-@scenario("-a --no-whole-file -B 64 --max-alloc=1M")
+# On a Mac the side that gives up may be gone before its reason is read, in stock rsync too.
+@scenario("-a --no-whole-file -B 64 --max-alloc=1M", linux=True)
 def memory_limit_reached(s, d): write(f"{s}/f", noise(12_000_000)); write(f"{d}/f", noise(12_000_000, 2), T0 - 9)
 
 @told("-av --outbuf=B")
@@ -1185,6 +1223,7 @@ def snapshot(root, opts):
             times = opts.get("check_times", True) and not (stat.S_ISDIR(st.st_mode) and opts.get("no_dir_times")) and not (stat.S_ISLNK(st.st_mode) and opts.get("no_link_times"))
             if times and not (sys.platform == "darwin" and stat.S_ISFIFO(st.st_mode)): rec.append(int(st.st_mtime) if st.st_mtime < T0 + 10_000_000 else "now")
             if opts.get("atimes") and not stat.S_ISDIR(st.st_mode): rec.append(int(st.st_atime) if st.st_atime < T0 + 10_000_000 else "now")
+            if opts.get("births"): rec.append(("born", int(st.st_birthtime) if st.st_birthtime < T0 + 10_000_000 else "now"))
             if stat.S_ISREG(st.st_mode):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
@@ -1197,7 +1236,7 @@ def snapshot(root, opts):
 
 
 # What stock rsync tells that has no equal here, and numbers that depend on the implementation.
-UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
+UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|Number of 4 KiB logical blocks |\(new\) backup_dir is |.*\r")
 COUNTS = re.compile(rb"(?<=sent )[\d,]+|(?<=received )[\d,]+|[\d,.]+(?= bytes/sec)|(?<=speedup is )[\d,.]+")
 
 
@@ -1375,6 +1414,7 @@ def daemon_checks(ours, ref, ctx):
                 code, out = go(client, f"{url}/nothing/"); check(f"unknown module {who}", code == 5, (code, out))
                 code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
                 for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0), (f"--early-input={ctx.tmp}/early", 0), (f"--early-input={ctx.tmp}/early-big", 5), (f"--early-input={ctx.tmp}/none", 5)):
+                    if option == "-6" and client == ref and sys.platform == "darwin": continue  # It settles for IPv4 there.
                     code, out = go(client, "-a", option, f"{url}/open/f", f"{ctx.tmp}/got"); check(f"{option} {who}", code == expected, (code, out))
         # Paths with symlinks and wildcards: stock rsync says what they mean.
         shutil.rmtree(w); basic(f"{w}/m"); write(f"{w}/m/st*r", "odd"); write(f"{w}/m/star", "even"); write(f"{w}/out/o", "o"); os.symlink("sub", f"{w}/m/in"); os.symlink("../out", f"{w}/m/away"); settle(w)
@@ -1426,7 +1466,7 @@ def daemon_checks(ours, ref, ctx):
 
 
 BATCHED = ("archive_into_nothing", "archive_again", "delta", "compressed_delta", "compressed_new", "delete", "delete_spares_excluded", "hard_links", "odd_names",
-           "types_change", "inplace", "append", "append_verify", "checksum", "sparse", "relative", "file_to_new_name", "numeric_ids", "devices", "xattrs", "xattrs_change", "acls", "backup")
+           "types_change", "inplace", "append", "append_verify", "checksum", "sparse", "relative", "file_to_new_name", "numeric_ids", "devices", "xattrs", "xattrs_change", "acls", "backup", "crtimes")
 
 
 def batch_checks(ours, ref, ctx):
@@ -1459,7 +1499,7 @@ def batch_checks(ours, ref, ctx):
         code, listed, err = go("sh", batch + ".sh", copy) if script else go(reader, *args, f"--read-batch={batch}", copy)
         return dict(bad=[], status=code, out=listed, err=err, files=snapshot(f"{w}/copy", sc), written=out)
     for sc in SCENARIOS:
-        if sc["name"] not in BATCHED or sc.get("root") and os.geteuid() != 0: continue
+        if sc["name"] not in BATCHED or sc.get("root") and os.geteuid() != 0 or sc.get("macos") and sys.platform != "darwin" or sc.get("linux") and sys.platform != "linux": continue
         for protocol in (27, 28, 29, 30, 31, None) if sc["protocols"] else (None,):
             if protocol and protocol < 30 and (sc.get("xattrs") or sc["name"] in ("acls",)): continue
             # Without changing the destination, stock rsync too may not notice what a real update would.
@@ -1548,6 +1588,7 @@ OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "sk
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
+OPENRSYNC_DIFFERS.update({s["name"]: "speaks protocol 29, which has none" for s in SCENARIOS if s["name"].startswith("crtimes")})
 OPENRSYNC_DIFFERS.update({n: "has no --no-inc-recursive" for n in ("hard_links_listed", "hard_links_here", "hard_links_ignoring", "hard_links_existing", "hard_links_again", "hard_links_dry")})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
@@ -1561,11 +1602,13 @@ def main():
     ctx.rsh = os.path.join(ctx.tmp, "rsh")
     with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\n[ "$1" = -l ] && shift 2\nshift\nexec sh -c "$*"\n')
     os.chmod(ctx.rsh, 0o755); os.umask(0o022)
-    stock = b"openrsync" not in subprocess.run([ref, "--version"], stdout=subprocess.PIPE).stdout
+    about = subprocess.run([ref, "--version"], stdout=subprocess.PIPE).stdout; stock = b"openrsync" not in about
+    # From some version after 3.5.0 on, stock rsync leaves deletions out of the log file.
+    ctx.logs_deletions = b"version 3.5.0 " in about
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
-        if sc.get("linux") and sys.platform != "linux": continue
+        if sc.get("linux") and sys.platform != "linux" or sc.get("macos") and sys.platform != "darwin": continue
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         asked = [int(p) for p in ctx.protocols.split(",")]
         for protocol in [p for p in asked if sc["protocols"] is True or p in sc["protocols"]] if sc["protocols"] and stock else [None]:
@@ -1578,6 +1621,8 @@ def main():
                 for label, client, server in pairs:
                     if label == "local": want = run(sc, ref, ref, "local", protocol, ctx, itemize)
                     got = run(sc, client, server, "local" if label == "local" else direction, protocol, ctx, itemize)
+                    if not ctx.logs_deletions:
+                        for r in (want, got): r["log"] = [l for l in r.get("log", []) if not l.startswith((b"*deleting", b"del. "))]
                     bad = differences(want, got, itemize)
                     if not bad: passed += 1; continue
                     failed += 1

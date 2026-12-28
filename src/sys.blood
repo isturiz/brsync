@@ -7,6 +7,8 @@ pub shareable extern service Posix {
     @target(os: "macos") fn freadlink(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "freadlink";
     fn symlinkat(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat";
     fn utimensat(dir: i32, name: std.ffi.CStr, times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    @target(os: "macos") fn setattrlistat(dir: i32, name: std.ffi.CStr, @ptr what: [u32], value: std.os.Timespec, size: std.ffi.CSize, options: u32) -> i32 fails { std.os.Errno } = "setattrlistat";
+    @target(os: "macos") fn fsetattrlist(fd: i32, @ptr what: [u32], value: std.os.Timespec, size: std.ffi.CSize, options: u32) -> i32 fails { std.os.Errno } = "fsetattrlist";
     fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
@@ -33,6 +35,10 @@ pub shareable extern service Posix {
     fn getgrgid(gid: u32) -> Option<std.ffi.Ptr<u64>> = "getgrgid";
     fn getgrnam(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "getgrnam";
 }
+
+/// An `attrlist` of macOS: how many sets of attributes there are, and what is wanted of each. Of
+/// the common ones it's the time of creation.
+priv const ONLY_BIRTH: [u32; 6] = [5, 0x200, 0, 0, 0, 0]
 
 pub const S_IFMT: u32 = 0o170000
 pub const S_IFDIR: u32 = 0o040000
@@ -92,6 +98,8 @@ pub struct Meta {
     pub mtime: i64
     pub nsec: u32
     pub atime: i64 = 0
+    /// When it was created, where the system tells.
+    pub birth: Option<i64> = .None
     pub uid: u32
     pub gid: u32
     pub rdev: u64
@@ -114,6 +122,7 @@ pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
         mtime: when.sec,
         nsec: when.nsec.to_u32(),
         atime: std.sys.stat_atime(st).sec,
+        birth: if std.sys.stat_birth(st) is .Some(t) { .Some(t.sec) } else { .None },
         uid: std.sys.stat_uid(st),
         gid: std.sys.stat_gid(st),
         rdev: std.sys.stat_rdev(st),
@@ -176,6 +185,23 @@ pub fn set_times(dir: std.os.BorrowedDirFd, name: [u8], modified: Option<(i64, u
     let times: std.os.FileTimes = new_times(modified, accessed)
     provide { std.mem.Arena } {
         let _ = Posix.utimensat(dir.raw_fd(), c_name(name)?, times, std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+}
+
+/// Whether files here have a time of creation that can be set.
+pub fn has_birth() -> bool { std.os.macos() }
+
+/// Sets when a file was created. Goes last: a modification time before it would move it.
+pub fn set_open_birth(fd: i32, sec: i64) needs { Posix } fails { std.os.Errno } {
+    if std.os.target() is .MacOs { let _ = Posix.fsetattrlist(fd, ONLY_BIRTH, std.os.Timespec { sec, nsec: 0 }, std.ffi.CSize.from_u64(16), 0)? }
+}
+
+/// The same for a name. Never follows a symlink.
+pub fn set_birth(dir: std.os.BorrowedDirFd, name: [u8], sec: i64) needs { Posix } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let _ = Posix.setattrlistat(dir.raw_fd(), c_name(name)?, ONLY_BIRTH, std.os.Timespec { sec, nsec: 0 }, std.ffi.CSize.from_u64(16), 1)?
+        }
     }
 }
 

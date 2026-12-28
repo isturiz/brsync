@@ -57,7 +57,7 @@ test "a list survives the wire in every protocol" {
         for protocol in [27i32, 28, 29, 30, 31] {
             for digest in [0u64, 8, 16] {
                 let f = Fields {
-                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false, acls: false, atimes: protocol >= 30,
+                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false, acls: false, atimes: protocol >= 30, crtimes: false,
                     digest, ids_by_name: true,
                 }
                 let list = sample(protocol)

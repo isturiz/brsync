@@ -26,6 +26,7 @@ pub const ITEM_OWNER: u32 = 1 << 5
 pub const ITEM_GROUP: u32 = 1 << 6
 pub const ITEM_ACL: u32 = 1 << 7
 pub const ITEM_XATTR: u32 = 1 << 8
+pub const ITEM_BIRTH: u32 = 1 << 10
 pub const ITEM_BASIS_FOLLOWS: u32 = 1 << 11
 pub const ITEM_NAME_FOLLOWS: u32 = 1 << 12
 pub const ITEM_NEW: u32 = 1 << 13
@@ -338,7 +339,7 @@ pub fn item_code(e: Entry, flags: u32, o: Options, arrow: u8) -> str {
     out.push_byte(if flags & ITEM_PERMS != 0 { 'p' } else { '.' })
     out.push_byte(if flags & ITEM_OWNER != 0 { 'o' } else { '.' })
     out.push_byte(if flags & ITEM_GROUP != 0 { 'g' } else { '.' })
-    out.push_byte(if flags & ITEM_ATIME != 0 { 'u' } else { '.' })
+    out.push_byte(match (flags & ITEM_ATIME != 0, flags & ITEM_BIRTH != 0) { (true, true) => 'b', (true, false) => 'u', (false, true) => 'n', _ => '.' })
     out.push_byte(if flags & ITEM_ACL != 0 { 'a' } else { '.' })
     out.push_byte(if flags & ITEM_XATTR != 0 { 'x' } else { '.' })
     let text: str = out.to_str() ?? ""

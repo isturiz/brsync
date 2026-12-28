@@ -23,8 +23,8 @@ priv const INPLACE: u32 = 1 << 12
 priv const APPEND: u32 = 1 << 13
 priv const APPEND_VERIFY: u32 = 1 << 14
 
-/// The newest protocol whose batches can be read. What protocol 32 changed isn't in them.
-priv const BATCH_PROTOCOL_MAX: i32 = 32
+/// The newest protocol whose batches can be read. What protocols 32 and 33 changed isn't in them.
+priv const BATCH_PROTOCOL_MAX: i32 = 33
 
 /// Where a batch is being written, if it is.
 pub struct Tape {

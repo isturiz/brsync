@@ -3,6 +3,7 @@ namespace brsync
 
 pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets } fails { Fault } {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
+    if o.crtimes && !c.varint_flags { fail Fault.new(EXIT_PROTOCOL, "--crtimes needs protocol 30, and rsync 3.2 or later on the other side") }
     let codec: Option<NameCodec> = o.name_codec()?
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }

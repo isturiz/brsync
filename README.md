@@ -37,7 +37,8 @@ that brsync doesn't have is an error, never ignored.
 - Interrupted copies that go on: `--partial-dir`, `--append`
 - Batches to repeat an update elsewhere (`--write-batch`, `--read-batch`), in
   rsync's own format. One that rsync writes needs `--no-inc-recursive`
-- Extended attributes (`-X`), and ACLs on Linux (`-A`)
+- Extended attributes (`-X`), ACLs on Linux (`-A`), and creation times on
+  macOS (`-N`)
 - Lists and records that say what you ask for: `--info`, `--out-format`,
   `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
 - An end at a set time: `--stop-at`, `--stop-after`
@@ -139,6 +140,7 @@ to see that brsync always ends by itself, with an error of its own.
 blood test                          # units
 tests/interop.py build/brsync       # against the rsync on this machine
 tests/linux.sh                      # everything, in a container with Debian's
+tests/macos.sh                      # everything, against Apple's and Homebrew's
 ```
 
 Each scenario of `tests/interop.py` runs with stock rsync at both ends first.

@@ -95,6 +95,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     fails { Fault }
 {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
+    if o.crtimes && !c.varint_flags { fail Fault.new(EXIT_PROTOCOL, "--crtimes needs protocol 30, and rsync 3.2 or later on the other side") }
     let codec: Option<NameCodec> = o.name_codec()?
     exchange_rules(mut c, mut o, false)?
     if !o.files_from.is_empty() && o.names_there.is_empty() {
@@ -532,6 +533,7 @@ priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
     if o.group && e.gid != m.gid && r.may_give(e.gid) { flags = flags | ITEM_GROUP }
     if o.atimes && !is_dir(e.mode) && !is_link(e.mode) && !same_time(o, e.atime, m.atime) { flags = flags | ITEM_ATIME }
+    if o.crtimes && !same_time(o, e.birth, m.birth ?? e.birth) { flags = flags | ITEM_BIRTH }
     flags
 }
 
@@ -725,6 +727,7 @@ priv fn Receiver.set_attributes(r: Receiver, o: Options, dir: std.os.BorrowedDir
     r.dress(dir, leaf, e, flags, if perms { .Some(mode) } else { .None })?
     // Reading a file here may have changed its access time since it was compared.
     set_times(dir, leaf, if flags & ITEM_TIME != 0 { .Some((e.mtime, e.nsec)) } else { .None }, new_atime(o, e))?
+    if o.crtimes { set_birth(dir, leaf, e.birth)? }
 }
 
 priv fn new_atime(o: Options, e: Entry) -> Option<i64> { if o.atimes && !is_dir(e.mode) { .Some(e.atime) } else { .None } }
@@ -1366,6 +1369,7 @@ priv fn copy_across(from: std.os.BorrowedDirFd, name: [u8], to: std.os.BorrowedD
     copy_attributes(source.borrow().raw_fd(), fd)
     set_open_mode(fd, m.mode)?
     set_open_times(fd, .Some((m.mtime, m.nsec)), .Some(m.atime))?
+    if m.birth is .Some(sec) { set_open_birth(fd, sec)? }
     to.rename_at_bytes(name, to, target)?
     from.unlink_at_bytes(name, 0)?
 }
@@ -1498,6 +1502,7 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
     if r.fake { if o.acls { note_acls(fd, S_IFREG | bits, r.wanted_acls(i))? } }
     else if o.acls { set_acls(fd, S_IFREG | bits, r.wanted_acls(i))? } else { set_open_mode(fd, bits)? }
     set_open_times(fd, if keeps_time(o, e.mode) { .Some((e.mtime, e.nsec)) } else { .None }, new_atime(o, e))?
+    if o.crtimes { set_open_birth(fd, e.birth)? }
     if o.fsync { let _ = std.os.Libc.fsync(fd)? }
     if o.inplace { return }
     if o.delay_updates {
@@ -1756,6 +1761,8 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
             let leaf: Vec<u8> = if d.linked || e.is_root() { b".".to_vec() } else { leaf_of(e.name).to_vec() }
             if m.mode & 0o7777 != d.mode { r.dress(dir, leaf, e, 0, .Some(d.mode))? }
             if d.time && (m.mtime != e.mtime || m.nsec != e.nsec) { set_times(dir, leaf, .Some((e.mtime, e.nsec)), .None)? }
+            // An older modification time moves it, so it's never left as it was.
+            if o.crtimes { set_birth(dir, leaf, e.birth)? }
         } catch {
             std.os.Errno { code } => c.complain("can't finish directory \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?,
         }
