@@ -29,6 +29,8 @@ pub struct Receiver {
     /// Every name in the list. The other side chose them, hence the keyed hash.
     names: std.SecureMap<Vec<u8>, bool>
     backup_root: Vec<u8>
+    /// For files taken from another directory (`--link-dest` and such): which one.
+    basis_of: Map<u64, u64>
     removed: u64
     delete_refused: bool
     /// Makes the names of temporary files.
@@ -47,6 +49,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     fails { Fault }
 {
     exchange_rules(mut c, mut o, false)?
+    if !c.is_server && !o.files_from.is_empty() { send_from_names(mut c, o.from_names)? }
     let f = Fields.of(o, seeding.kind)
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
@@ -73,17 +76,27 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         list, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
-        names, backup_root: Vec.new(), removed: 0, delete_refused: false, salt: random_number()?,
+        names, backup_root: Vec.new(), basis_of: Map.new(), removed: 0, delete_refused: false, salt: random_number()?,
     }
     r.asked = std.Vec.filled(count, false)
     let tree: Tree = r.open_destination(mut c, o, dest)?
     defer Tree.close(move tree)
+    let alts: Vec<Tree> = Vec.new_linear<Tree>()
+    defer std.Vec.drain_with(move alts) { move t => Tree.close(move t) }
+    for dir in o.alt_dirs {
+        let path: Vec<u8> = alternative_path(o, dest, r.rename_to.is_some(), dir)
+        let opened: Result<Tree, std.os.Errno> = if o.confined { try Tree.open_confined(path) } else { try Tree.open(path) }
+        match move opened {
+            .Ok(t) => alts.push_linear(move t),
+            .Err(_) => warn(mut c, "${match o.alt_use { .Link => "--link-dest", .Copy => "--copy-dest", .Skip => "--compare-dest" }} arg does not exist: ${shown(dir)}")?,
+        }
+    }
     if !(o.delete is .Never) {
         for e in r.list { if !e.skipped { let _ = r.names.insert(e.name.clone(), true) } }
     }
     if o.delete is .Default { o.delete = if c.protocol < 30 { .Before } else { .During } }
     if o.delete is .Before { r.delete_everywhere(mut c, o, mut tree)? }
-    r.exchange_files(mut c, o, mut tree, mut totals)?
+    r.exchange_files(mut c, o, mut tree, mut alts, mut totals)?
     if !c.is_server {
         totals.peer_in = c.read_varlong(3)?
         totals.peer_out = c.read_varlong(3)?
@@ -207,7 +220,7 @@ priv fn Receiver.path(r: Receiver, i: u64) -> Vec<u8> {
     if r.rename_to is .Some(name) { name.clone() } else { r.list[i].name.clone() }
 }
 
-priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut totals: Totals)
+priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, mut totals: Totals)
     needs { std.os.Libc, Posix, std.sys.Clock } fails { Fault }
 {
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
@@ -217,7 +230,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
     loop {
         // Ask as long as there's nothing to read, so requests and data overlap.
         if at < r.list.len() && c.queued().len() < 32768 && !c.has(1)? {
-            if !r.list[at].skipped { r.generate(mut c, o, mut tree, at)? }
+            if !r.list[at].skipped { r.generate(mut c, o, mut tree, mut alts, at)? }
             at += 1
             continue
         }
@@ -231,7 +244,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
             if phase > last_phase { return }
             if phase == 1 {
                 r.finish_links(mut c, o, mut tree, true)?
-                for i in std.mem.take(mut r.redo) { r.request(mut c, o, mut tree, i, ITEM_TRANSFER, true)? }
+                for i in std.mem.take(mut r.redo) { r.request(mut c, o, mut tree, mut alts, i, ITEM_TRANSFER, true)? }
                 c.write_ndx(NDX_DONE)?
                 if last_phase == 2 { c.write_ndx(NDX_DONE)? }
             }
@@ -250,7 +263,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         totals.sent_size += r.list[i].size
         if o.dry_run { continue }
         c.progress.left = r.list.len() - 1 - i
-        match r.receive_file(mut c, o, mut tree, i, mut totals)? {
+        match r.receive_file(mut c, o, mut tree, mut alts, i, mut totals)? {
             .Good => {
                 if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group) }
                 confirm(mut c, o, i)?
@@ -302,7 +315,7 @@ priv fn Receiver.look(r: Receiver, mut c: Conn, mut tree: Tree, path: [u8]) -> R
 }
 
 /// Handles entry `i`: does what can be done here, asks for what can't.
-priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64)
+priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, i: u64)
     needs { std.os.Libc, Posix, std.sys.Clock } fails { Fault }
 {
     // Without its attributes, it's made when something goes inside.
@@ -325,7 +338,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         }
         r.leaders.insert(group, i)
     }
-    if is_reg(mode) { return r.check_file(mut c, o, mut tree, i, path, there)? }
+    if is_reg(mode) { return r.check_file(mut c, o, mut tree, mut alts, i, path, there)? }
 
     // A symlink, device, pipe or socket: everything about it came with the list.
     let e: Entry = r.list[i]
@@ -336,14 +349,13 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         if o.verbose > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
         return
     }
-    let same: bool = false
-    if there is .Some(m) && (m.mode & S_IFMT) == (mode & S_IFMT) {
-        same = if is_link(mode) {
-            (try { read_link(tree.parent(path)?, leaf_of(path))? } catch { std.os.Errno { .. } => Vec.new<u8>() }) == e.target
-        } else if is_device(mode) {
-            dev_major(m.rdev) == e.major && dev_minor(m.rdev) == e.minor
-        } else { true }
+    if there.is_none() && o.alt_use is .Skip {
+        for k in 0..alts.len() {
+            let found: Option<Meta> = try { alts[k].stat(path)? } catch { std.os.Errno { .. } => .None }
+            if found is .Some(m) && is_same_special(mut alts[k], path, e, m) && r.differences(o, e, m) == 0 { return }
+        }
     }
+    let same: bool = if there is .Some(m) { is_same_special(mut tree, path, e, m) } else { false }
     if same {
         let m: Meta = there ?? return
         r.settle(mut c, o, mut tree, i, path, m)?
@@ -357,6 +369,16 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     }
     confirm(mut c, o, i)?
     if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+}
+
+/// Whether what's at `path` is the symlink, device, pipe or socket that `e` describes. Its
+/// attributes may still differ.
+priv fn is_same_special(mut tree: Tree, path: Vec<u8>, e: Entry, m: Meta) -> bool needs { std.os.Libc, Posix } {
+    if (m.mode & S_IFMT) != (e.mode & S_IFMT) { return false }
+    if is_link(e.mode) {
+        return (try { read_link(tree.parent(path)?, leaf_of(path))? } catch { std.os.Errno { .. } => Vec.new<u8>() }) == e.target
+    }
+    !is_device(e.mode) || (dev_major(m.rdev) == e.major && dev_minor(m.rdev) == e.minor)
 }
 
 /// Tells the sender that entry `i` is safely here, for `--remove-source-files`.
@@ -524,7 +546,7 @@ priv fn Receiver.temp_name(mut r: Receiver, path: [u8]) -> Vec<u8> {
 }
 
 /// Skips the regular file `i` if what's there will do, and asks for it if not.
-priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, move there: Option<Meta>)
+priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, i: u64, path: Vec<u8>, move there: Option<Meta>)
     needs { std.os.Libc, Posix } fails { Fault }
 {
     let size: i64 = r.list[i].size
@@ -553,9 +575,69 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
         if o.checksum { flags = flags | ITEM_CHANGE }
         if !o.times { flags = flags | ITEM_TIME }
     } else {
-        flags = flags | ITEM_NEW
+        match r.find_elsewhere(mut c, o, mut tree, mut alts, i, path)? {
+            .Settled => return,
+            .Basis { differs } => flags = flags | differs,
+            .Nowhere => flags = flags | ITEM_NEW,
+        }
     }
-    r.request(mut c, o, mut tree, i, flags, false)?
+    r.request(mut c, o, mut tree, mut alts, i, flags, false)?
+}
+
+/// What the directories of `--link-dest` and its relatives have for an entry.
+@derive(Copy, Eq, Show)
+priv enum Elsewhere {
+    Nowhere,
+    /// The file itself: nothing left to do.
+    Settled,
+    /// A version to start from.
+    Basis { differs: u32 },
+}
+
+priv fn Receiver.find_elsewhere(
+    mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, i: u64, path: Vec<u8>,
+) -> Elsewhere needs { std.os.Libc, Posix } fails { Fault } {
+    let best: Option<(u64, u32, bool)> = .None
+    for k in 0..alts.len() {
+        let found: Option<Meta> = try { alts[k].stat(path)? } catch { std.os.Errno { .. } => .None }
+        let .Some(m) = found else { continue }
+        if !is_reg(m.mode) { continue }
+        let differs: u32 = r.differences(o, r.list[i], m)
+        let current: bool = r.is_current(o, mut alts[k], i, path, m)
+        if current && differs == 0 { best = .Some((k, 0, true)); break }
+        // The first with the right contents, or else the first at all.
+        let better: bool = if best is .Some((_, _, had)) { current && !had } else { true }
+        if better { best = .Some((k, differs, current)) }
+    }
+    let .Some((k, differs, current)) = best else { return .Nowhere }
+    if current && differs == 0 && !(o.alt_use is .Copy) {
+        if o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut alts[k], path)? {
+            confirm(mut c, o, i)?
+            if !(o.alt_use is .Skip) { if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) } }
+            return .Settled
+        }
+    }
+    r.basis_of.insert(i, k)
+    .Basis { differs }
+}
+
+/// Gives a file of another tree a name in this one. `false` when it can't have one, for example
+/// on another file system.
+priv fn Receiver.link_from(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alt: Tree, path: Vec<u8>) -> bool needs { std.os.Libc } fails { Fault } {
+    let _ = (o.verbose, c.protocol)
+    try {
+        let _ = make_dirs(mut tree, parent_of(path), r.mask)?
+        alt.parent(path)?.link_at_bytes(leaf_of(path), tree.parent(path)?, leaf_of(path), 0)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Relative ones start from the destination. For a daemon's client nothing is above the module.
+priv fn alternative_path(o: Options, dest: [u8], single: bool, dir: [u8]) -> Vec<u8> {
+    let from: Vec<u8> = if single { parent_of(dest).to_vec() } else { dest.to_vec() }
+    if dir.len() > 0 && dir[0] == '/' { return if o.confined { path_in_module(dir, "", false) } else { dir.to_vec() } }
+    let path: Vec<u8> = join_path(if from.is_empty() { b".".to_vec() } else { from }, dir)
+    if o.confined { path_in_module(path, "", false) } else { path }
 }
 
 priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc } {
@@ -571,16 +653,22 @@ priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, pat
 }
 
 /// Asks for the contents of entry `i`, describing the version that's here.
-priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, flags: u32, again: bool)
+priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, i: u64, flags: u32, again: bool)
     needs { std.os.Libc } fails { Fault }
 {
     r.asked[i] = true
-    write_item(mut c, Item.new(i, flags))?
+    let elsewhere: Option<u64> = r.basis_of.lookup(i)
+    let item = Item.new(i, flags)
+    if elsewhere is .Some(k) && c.protocol >= 29 {
+        item.flags = item.flags | ITEM_BASIS_FOLLOWS
+        item.basis = k.to_u8()
+    }
+    write_item(mut c, item)?
     if o.dry_run { return }
     if !r.whole_file && flags & ITEM_NEW == 0 {
         let path: Vec<u8> = r.path(i)
         let done: bool = try {
-            let dir = tree.parent(path)?
+            let dir = if elsewhere is .Some(k) { alts[k].parent(path)? } else { tree.parent(path)? }
             let fd: std.os.Fd = dir.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag(), 0)?
             defer std.os.close(move fd) ?? ()
             let m = Meta.from_stat(fd.fstat()?)
@@ -645,7 +733,7 @@ priv fn page_is_zero(data: [u8], at: u64) -> bool {
 }
 
 /// Reads the contents of entry `i` and puts them in place.
-priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, mut totals: Totals) -> Outcome
+priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alts: Vec<Tree>, i: u64, mut totals: Totals) -> Outcome
     needs { std.os.Libc, Posix } fails { Fault }
 {
     let path: Vec<u8> = r.path(i)
@@ -661,7 +749,8 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
     try {
         if o.backup || !o.perms { there = tree.stat(path)? }
         if head.count > 0 {
-            let old: std.os.Fd = tree.parent(path)?.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag(), 0)?
+            let dir = if r.basis_of.lookup(i) is .Some(k) { alts[k].parent(path)? } else { tree.parent(path)? }
+            let old: std.os.Fd = dir.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag(), 0)?
             basis_raw = std.os.into_raw(move old)
             let size_of_old: std.sys.CStat = std.sys.zero_stat()
             let _ = std.os.Libc.fstat(basis_raw, mut size_of_old)?

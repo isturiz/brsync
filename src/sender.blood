@@ -3,7 +3,10 @@ namespace brsync
 
 pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts } fails { Fault } {
     exchange_rules(mut c, mut o, true)?
-    let w: Walked = walk_sources(mut c, o, o.paths, seeding.kind)?
+    let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
+        else if c.is_server { receive_from_names(mut c)? }
+        else { read_from_names(o, false)? }
+    let w: Walked = walk_sources(mut c, o, o.paths, names, seeding.kind)?
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
     send_list(mut c, w.list, f, w.io_error)?

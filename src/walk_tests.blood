@@ -18,6 +18,12 @@ test "source arguments split where rsync splits them" {
     assert split("/a/b", true) == "/|a/b"
 }
 
+test "names from a file" {
+    let lines = split_names(b"a\n# no\n;no\n\nb c\r\n", false, true)
+    assert lines == [b"a".to_vec(), b"b c".to_vec()]
+    assert split_names(b"a\0#b\0\0c\nd", true, true) == [b"a".to_vec(), b"c\nd".to_vec()]
+}
+
 test "links that leave the tree are noticed" {
     assert is_unsafe_link(b"a", b"/etc") && is_unsafe_link(b"a", b"../x") && is_unsafe_link(b"d/a", b"../../x")
     assert !is_unsafe_link(b"d/a", b"../x") && !is_unsafe_link(b"a", b"b/../c")
@@ -44,7 +50,7 @@ test "a tree becomes a list" {
         o.filter.add_pattern(false, b"*.o")
         let c = Conn.new(-1, -1)
         let root: str = tmp.join("src/")?
-        let w = walk_sources(mut c, o, [std.bytes.of_str(root)], .Md5)?
+        let w = walk_sources(mut c, o, [std.bytes.of_str(root)], [], .Md5)?
         sort_list(mut w.list, 31)
         assert std.text.join([shown(e.name) for e in w.list], " ") == ". a a2 d d/b d/e d/e/c"
         assert w.list[1].hard.is_some() && w.list[1].hard == w.list[2].hard && w.list[4].hard.is_none()

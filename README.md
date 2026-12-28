@@ -12,6 +12,7 @@ brsync -az --delete site/ user@host:/var/www/     # push over ssh
 brsync -av user@host:notes/ notes/                # pull
 brsync -aH --no-whole-file old/ new/              # both ends here
 brsync -av rsync://host/module/dir/ dir/          # from a daemon
+brsync -a --link-dest=../monday home/ backup/tuesday/   # a snapshot
 ```
 
 `brsync --help` lists the options. They mean what they mean in rsync, and one
@@ -24,13 +25,13 @@ that brsync doesn't have is an error, never ignored.
 - Compression (`-z`) with zstd or zlib
 - `--delete` in all its variants, filters, backups, hard links, sparse files,
   devices, and owners matched by name
+- Snapshots with `--link-dest`, and lists of names with `--files-from`
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
 Not there: ACLs and extended attributes (`-A`, `-X`), incremental recursion
-(the whole list is built before the first file moves), `--files-from`,
-`--link-dest` and its relatives, `--partial-dir`, per-directory filter files,
-and `-s`. Copies aren't atomic as a set, only file by file, as in rsync.
+(the whole list is built before the first file moves), `--partial-dir`,
+per-directory filter files, and `-s`. Copies aren't atomic as a set, only file by file, as in rsync.
 
 ## Compared with rsync
 

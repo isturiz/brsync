@@ -213,6 +213,43 @@ relative_without_implied.sources = lambda s: [f"{s}/./sub/deep/c"]
 def new_destination(s, d): basic(s)
 new_destination.target = lambda d: f"{d}/new/"
 
+def snapshots(s, d):
+    """prev/ is an earlier copy: some files unchanged, some not."""
+    p = os.path.dirname(d) + "/prev"; basic(s); shutil.copytree(s, p, symlinks=True)
+    write(f"{s}/a.txt", "changed\n", T0 + 50); write(f"{s}/sub/new", "new"); write(f"{p}/script", "#!/bin/sh\n", mode=0o700)
+    write(f"{p}/big", text(300_000)[:-9] + b"different", T0 - 50); os.utime(f"{p}/sub/b", (T0 + 99, T0 + 99))
+    settle(p)
+
+# What stock lists for directories depends on whether prev/ has them too, which brsync doesn't look at.
+@scenario("-a --link-dest=../prev", protocols=True, itemize=False)
+def link_dest(s, d): snapshots(s, d)
+
+@scenario("-aH --no-whole-file --link-dest=../nope --link-dest=../prev", itemize=False)
+def link_dest_twice(s, d): snapshots(s, d); os.link(f"{s}/big", f"{s}/big2")
+
+@scenario("-ac --copy-dest=../prev --no-whole-file", protocols=True, itemize=False)
+def copy_dest(s, d): snapshots(s, d)
+
+@scenario("-a --compare-dest=../prev", protocols=True, itemize=False)
+def compare_dest(s, d): snapshots(s, d)
+
+@scenario("-a --link-dest=../prev --delete", itemize=False)
+def link_dest_over_files(s, d): snapshots(s, d); write(f"{d}/a.txt", "old"); write(f"{d}/extra"); write(f"{d}/sub/b", "bee\n", T0 + 5, 0o600)
+
+NAMES = "a.txt\n# comment\n; another\n\nsub/deep/c\n/sub.x\nsub-dash/\n../../climb\nabsent\n"
+
+@scenario("-a --files-from=NAMES", files_from=NAMES)
+def files_from(s, d): basic(s)
+
+@scenario("-ar --files-from=NAMES", files_from="sub\nvoid\n")
+def files_from_recursive(s, d): basic(s)
+
+@scenario("-a --no-R -0 --files-from=NAMES", files_from="sub/b\0#odd\0sub/deep/c\0")
+def files_from_flat(s, d): basic(s); write(f"{s}/#odd", "odd")
+
+@scenario("-a --files-from=NAMES --delete-excluded --exclude=b", files_from="sub/\n", itemize=False)
+def files_from_excluded(s, d): basic(s); write(f"{d}/sub/b"); write(f"{d}/kept")
+
 @scenario("-a --mkpath --fsync")
 def mkpath(s, d): write(f"{s}/f", "f")
 mkpath.sources = lambda s: [f"{s}/f"]
@@ -377,7 +414,9 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     elif direction == "push": target = "h:" + target
     elif direction == "pull": sources = ["h:" + x for x in sources]
     else: remote = [f"--rsync-path={server}"] if server != client else []
-    argv = [client] + sc["args"] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
+    if "files_from" in sc:
+        with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
+    argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names") for a in sc["args"]] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
         status, out, err = p.returncode, p.stdout, p.stderr
@@ -385,6 +424,11 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
         status, out, err = "HANG", e.stdout or b"", e.stderr or b""
     opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False))
     result = dict(status=status, files=snapshot(d, opts), out=sorted(l for l in out.split(b"\n") if l), err=err, argv=argv)
+    prev = f"{work}/prev"
+    if os.path.isdir(prev):
+        # Which files share their inode with the earlier copy.
+        result["shared"] = sorted(os.path.relpath(f"{b}/{f}", d) for b, _, fs in os.walk(d) for f in fs
+                                  if os.path.isfile(p := f"{prev}/{os.path.relpath(f'{b}/{f}', d)}") and not os.path.islink(p) and os.path.samefile(p, f"{b}/{f}"))
     if getattr(fn, "compare_source", False): result["source"] = snapshot(s, dict(opts, check_times=False))
     if sc.get("only_status_and_count"): result["files"] = len(result["files"])
     return result
@@ -454,7 +498,10 @@ def daemon_checks(ours, ref, ctx):
     results = []
     def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL daemon {name}\n    {detail}")
     try:
-        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source")]
+        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source", "link_dest", "files_from")]
+        # Without chroot, a stock 3.5.0 daemon finds none of the files that --files-from names, and says
+        # they vanished. It can't be the measure of that.
+        if os.geteuid() != 0: chosen = [s for s in chosen if s["name"] != "files_from"]
         for sc in chosen:
             for protocol in (27, 29, 30, 31) if sc["protocols"] else (None,):
                 for direction in ("push", "pull"):
@@ -500,6 +547,7 @@ def daemon_checks(ours, ref, ctx):
 def differences(want, got, itemize):
     out = []
     if want["status"] != got["status"]: out.append(f"exit status {got['status']}, not {want['status']}")
+    if want.get("shared") != got.get("shared"): out.append(f"linked to the earlier copy: {got.get('shared')}, not {want.get('shared')}")
     for part in ("files", "source"):
         a, b = want.get(part), got.get(part)
         if a == b: continue
@@ -513,6 +561,7 @@ def differences(want, got, itemize):
 
 # What openrsync does its own way, or fails at with stock rsync too.
 OPENRSYNC_DIFFERS = {
+    "files_from": "reads names its own way", "files_from_recursive": "the same", "files_from_flat": "the same", "files_from_excluded": "the same",
     "relative_without_implied": "has no /./", "mkpath": "has no such option", "modify_window": "has no such option",
     "chosen_zlib_md5": "doesn't negotiate", "chosen_zlibx_xxh64": "doesn't negotiate", "chosen_zstd_md4": "doesn't negotiate",
     "delete_excluded": "breaks the protocol, against stock rsync as well", "protect_and_hide": "ignores the side of a rule",

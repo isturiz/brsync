@@ -11,6 +11,8 @@ pub struct Source {
     pub base: Vec<u8>
     /// `.` when the argument means a directory's contents.
     pub name: Vec<u8>
+    /// Without recursion, a directory still brings what's directly in it.
+    pub contents: bool = false
 }
 
 /// Drops `.` components and doubled slashes.
@@ -115,18 +117,55 @@ priv struct Walker {
     groups: Map<(u64, u64), u64>
 }
 
-/// Builds the unsorted list for `o.paths`.
-pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
+/// The sources that `paths` name. With `--files-from`, the names it gave, inside the one path.
+priv fn list_sources(o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>) -> Vec<Source> {
+    if o.files_from.is_empty() { return [Source.parse(p, o.relative) for p in paths] }
+    let base: Vec<u8> = if paths.is_empty() { b".".to_vec() } else { paths[0].clone() }
+    let out: Vec<Source> = []
+    for n in names {
+        // The list can't lead out of the source: ".." has nowhere to go.
+        let inside: Vec<u8> = path_in_module(n, "", false)
+        let slash: bool = inside[inside.len() - 1] == '/'
+        let s = Source { base: base.clone(), name: tidy(inside), contents: slash }
+        if !o.relative && s.name.len() > 1 {
+            s.base = join_path(base, parent_of(s.name))
+            if s.base.is_empty() { s.base = b".".to_vec() }
+            s.name = leaf_of(s.name).to_vec()
+        }
+        out.push(move s)
+    }
+    out
+}
+
+/// Splits the names in a `--files-from` file. `;` and `#` start comments.
+pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let start: u64 = at
+        let end: u64 = 0
+        if from0 {
+            end = std.bytes.find_byte(data, at, data.len(), 0)
+            at = end + 1
+        } else {
+            end = std.bytes.next_line(data, mut at)
+        }
+        if end > start && !(comments && (data[start] == '#' || data[start] == ';')) { out.push(data[start..end].to_vec()) }
+    }
+    out
+}
+
+/// Builds the unsorted list for `paths`.
+pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
     let w = Walker { list: Vec.new(), io_error: 0, groups: Map.new() }
     let bases: Vec<Vec<u8>> = []
-    for arg in paths {
-        let s = Source.parse(arg, o.relative)
+    for s in list_sources(o, paths, names) {
         let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
         if index == bases.len() { bases.push(s.base.clone()) }
         try { w.walk_source(mut c, o, s, index, kind)? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
-                c.complain("link_stat \"${shown(arg)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+                c.complain("link_stat \"${shown(join_path(s.base, s.name))}\" failed: ${std.os.Errno { code }.message()} ($code)")?
             },
             Fault { code, message } => fail Fault { code, message },
         }
@@ -162,7 +201,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, in
     let before: u64 = w.list.len()
     w.add(mut c, o, mut tree, s.name, meta, index, kind)?
     if !is_dir(meta.mode) || w.list.len() == before { return }
-    let descend: bool = o.recursive || root
+    let descend: bool = o.recursive || root || s.contents
     w.list[before].top = descend
     w.list[before].content = descend
     if !descend { return }
