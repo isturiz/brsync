@@ -322,8 +322,9 @@ pub fn Logger.fill(l: Logger, format: str, e: Entry, code: str, op: str, other_n
         let piece: Vec<u8> = match b[at] {
             'i' => std.bytes.of_str(code),
             'n' => join_bytes(l.name(e.name), slash),
-            'L' => if is_link(e.mode) && !e.target.is_empty() { join_bytes(b" -> ", l.name(e.target)) }
-                else if !other_name.is_empty() { join_bytes(b" => ", l.name(other_name)) } else { Vec.new() },
+            // Another name of a symlink is a hard link first.
+            'L' => if !other_name.is_empty() { join_bytes(b" => ", l.name(other_name)) }
+                else if is_link(e.mode) && !e.target.is_empty() { join_bytes(b" -> ", l.name(e.target)) } else { Vec.new() },
             'f' => l.name(l.full_name(e)),
             'l' => std.bytes.of_str(if groups { grouped(e.size.to_u64()) } else { "${e.size}" }),
             'o' => std.bytes.of_str(op),

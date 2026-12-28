@@ -47,6 +47,8 @@ pub struct Receiver {
     groups_of: Map<u64, Vec<u64>>
     ready: std.Set<u64>
     late_links: Vec<u64>
+    /// Some group got its file since they were last looked at.
+    linkable: bool
     /// Directories to finish last: what goes on inside changes their times.
     dirs: Vec<DirFix>
     /// Every name in the list. The other side chose them, hence the keyed hash.
@@ -152,7 +154,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         dir_list, retried: std.Set.new(), lost: std.Set.new(),
         list, extras: move extras, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: o.super_user ?? (o.fake_super || Posix.geteuid() == 0), fake: o.fakes(), reach: o.reach(o.super_user ?? (Posix.geteuid() == 0)), unhindered: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
-        leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
+        leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), linkable: false, dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
         seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, made: Kinds {}, delete_refused: false, delete_unsafe: false, salt: random_number()?,
@@ -545,6 +547,13 @@ priv fn Receiver.exchange_files(
             c.write_ndx(NDX_DONE)?
             asked_all = true
         }
+        // A file that was here, or that needs no contents, has nothing more to come that would wake
+        // up its other names. Waiting for the sender, who waits for them, would be the end.
+        if r.linkable && c.recurses && !r.late_links.is_empty() && !c.has(1)? {
+            r.linkable = false
+            r.finish_links(mut c, o, mut tree, true)?
+            continue
+        }
         let item: Item = read_item(mut c, r.list.len())?
         if item.ndx == NDX_DONE {
             // The sender says so for each piece too, except the last.
@@ -603,7 +612,7 @@ priv fn Receiver.exchange_files(
         c.progress.left = r.list.len() - 1 - i
         match r.receive_file(mut c, o, mut tree, mut others, i, mut totals)? {
             .Good => if !o.delay_updates {
-                if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group) }
+                r.mark_ready(i)
                 confirm(mut c, o, i)?
             },
             .Failed => { if r.list[i].hard is .Some(group) { let _ = r.lost.insert(group) } },
@@ -787,7 +796,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
                 else if r.differences(o, r.list[i], m) != 0 { "attr change" } else { "uptodate" }
             c.inform("${shown(path)} exists${if o.info.skip > 1 { " ($how)" } else { "" }}")?
         }
-        if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+        r.mark_ready(i)
         return
     }
     if mode == 0 { return r.delete_missing(mut c, o, mut tree, path, there)? }
@@ -806,7 +815,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         return r.make_dir(mut c, o, mut tree, i, path, there, false)?
     }
     if r.list[i].hard is .Some(group) {
-        if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, group, i)) }
+        if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, mut others, group, i)) }
         if r.leaders.lookup(group) != Option.Some(i) {
             // Another name of a file handled before. It may still be on its way.
             if r.ready.contains(group) || o.dry_run { r.link_to_leader(mut c, o, mut tree, i, true)? } else {
@@ -849,7 +858,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         if !o.dry_run && !r.place_special(mut c, o, mut tree, i, path, there)? { return }
     }
     confirm(mut c, o, i)?
-    if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+    r.mark_ready(i)
 }
 
 /// Whether what's at `path` is the symlink, device, pipe or socket that `e` describes. Its
@@ -1109,13 +1118,13 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
         if is_reg(m.mode) {
             if o.update && m.mtime > r.list[i].mtime + o.modify_window {
                 if o.info.skip > 0 { c.inform("${shown(path)} is newer")? }
-                if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+                r.mark_ready(i)
                 return
             }
             if r.is_current(o, mut tree, i, path, m) {
                 r.settle(mut c, o, mut tree, i, path, m)?
                 confirm(mut c, o, i)?
-                if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+                r.mark_ready(i)
                 return
             }
         } else {
@@ -1180,7 +1189,7 @@ priv fn Receiver.find_elsewhere(
     if current && differs == 0 && !(o.alt_use is .Copy) {
         if o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut others[k], path)? {
             confirm(mut c, o, i)?
-            if !(o.alt_use is .Skip) { if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) } }
+            if !(o.alt_use is .Skip) { r.mark_ready(i) }
             return .Settled
         }
     }
@@ -1240,7 +1249,7 @@ priv fn Receiver.replaced_from_elsewhere(mut r: Receiver, mut c: Conn, o: Option
         }
     }
     confirm(mut c, o, i)?
-    if o.alt_use is .Link && r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+    if o.alt_use is .Link { r.mark_ready(i) }
     true
 }
 
@@ -1630,7 +1639,7 @@ priv fn Receiver.release_delayed(mut r: Receiver, mut c: Conn, o: Options, mut t
             },
         }
         if which.is_none() { remove_if_empty(mut tree, parent_of(held)) }
-        if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
+        r.mark_ready(i)
         confirm(mut c, o, i)?
     }
 }
@@ -1825,6 +1834,11 @@ priv fn Receiver.clear_way(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
 
 // ---- hard links
 
+/// The file of entry `i` is in place, so its other names can be linked to it.
+priv fn Receiver.mark_ready(mut r: Receiver, i: u64) {
+    if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group); r.linkable = true }
+}
+
 /// Links the names whose file wasn't there yet when their turn came.
 priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, early: bool) needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     for i in std.mem.take(mut r.late_links) {
@@ -1838,7 +1852,7 @@ priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree
 
 /// Which name of a group gets the contents, and the others a link to it. The first that's here
 /// already is the one to update, or not even that. Entry `i` is the first of the group to come.
-priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, group: u64, i: u64) -> u64 needs { std.os.Libc } {
+priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64, i: u64) -> u64 needs { std.os.Libc } {
     let last: u64 = i
     for k in r.groups_of.lookup(group) ?? Vec.new() {
         if k < i { continue }
@@ -1846,7 +1860,11 @@ priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, group: u
         let here: bool = if there is .Some(m) { (m.mode & S_IFMT) == (r.list[k].mode & S_IFMT) } else { false }
         // What's here is nobody's business with --ignore-existing, and what isn't, with --existing.
         if here && !o.ignore_existing { return k }
-        if !here && !o.existing { last = k }
+        if here || o.existing { continue }
+        // It can come from --link-dest and its relatives.
+        for n in 0..r.alternatives { if is_reg(r.list[k].mode) && (try { others[n].stat(r.path(k))? } catch { std.os.Errno { .. } => .None }) is .Some(m) && is_reg(m.mode) { return k } }
+        // Anything but a file is made at once, without waiting to see if another name is here.
+        if k == i || is_reg(r.list[k].mode) { last = k }
     }
     last
 }

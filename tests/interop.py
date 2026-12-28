@@ -201,6 +201,28 @@ def hard_links_again(s, d): hard_links_here(s, d); write(f"{s}/x"); os.link(f"{s
 @scenario("-anH --no-inc-recursive")
 def hard_links_dry(s, d): hard_links_here(s, d)
 
+def linked_nodes(s, d):
+    os.makedirs(f"{s}/d"); os.mkfifo(f"{s}/pipe"); os.symlink("pipe", f"{s}/link"); os.utime(f"{s}/pipe", (T0, T0))
+    for n in ("pipe", "link"): os.link(f"{s}/{n}", f"{s}/{n}2", follow_symlinks=False); os.link(f"{s}/{n}", f"{s}/d/{n}3", follow_symlinks=False)
+
+@scenario("-aH", protocols=(29, 31), itemize=False, linux=True)
+def hard_links_of_nodes(s, d): linked_nodes(s, d)
+
+@scenario("-aH --no-inc-recursive", linux=True)
+def hard_links_of_nodes_listed(s, d): linked_nodes(s, d)
+
+@scenario("-aH", linux=True)
+def hard_links_of_nodes_again(s, d): linked_nodes(s, d); subprocess.run(["cp", "-a", f"{s}/.", d], check=True)
+
+# Nothing is sent here, so nothing wakes up whoever waits for it.
+@scenario("-aH", itemize=False)
+def hard_links_without_data(s, d):
+    write(f"{s}/a", "same"); os.link(f"{s}/a", f"{s}/b"); os.makedirs(f"{s}/d"); os.link(f"{s}/a", f"{s}/d/c"); write(f"{d}/d/c", "same")
+
+@scenario("-aH --link-dest=../prev", itemize=False)
+def hard_links_elsewhere(s, d):
+    p = os.path.dirname(d) + "/prev"; hard_links_without_data(s, d); shutil.rmtree(f"{d}/d"); write(f"{p}/d/c", "same"); write(f"{p}/a", "same"); settle(p)
+
 @scenario("-a")
 def types_change(s, d):
     write(f"{s}/f2d/x", "x"); write(f"{d}/f2d", "file")
