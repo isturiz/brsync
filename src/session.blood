@@ -32,6 +32,9 @@ pub const ITEM_NAME_FOLLOWS: u32 = 1 << 12
 pub const ITEM_NEW: u32 = 1 << 13
 pub const ITEM_LOCAL: u32 = 1 << 14
 pub const ITEM_TRANSFER: u32 = 1 << 15
+/// Never sent. `ITEM_PERMS` is because of what a daemon's module says, and nobody asked for that:
+/// as in stock rsync, it's done without telling.
+pub const ITEM_UNSAID: u32 = 1 << 16
 
 /// Agrees on the version and the checksum seed. `greeted` when a daemon's text greeting has
 /// already settled the version.
@@ -299,7 +302,8 @@ pub struct Item {
 }
 
 pub fn Item.new(ndx: u64, flags: u32) -> Item {
-    Item { ndx: ndx.to_i32(), flags, basis: 0, other_name: Vec.new(), wants: Vec.new() }
+    let said: u32 = if flags & ITEM_UNSAID == 0 { flags } else { flags & ~(ITEM_UNSAID | ITEM_PERMS) }
+    Item { ndx: ndx.to_i32(), flags: said, basis: 0, other_name: Vec.new(), wants: Vec.new() }
 }
 
 /// A file number no list has: the peer reports how much it deleted.

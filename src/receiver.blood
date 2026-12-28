@@ -767,7 +767,8 @@ priv fn same_time(o: Options, a: i64, b: i64) -> bool {
 priv fn same_mtime(o: Options, e: Entry, m: Meta) -> bool { if o.modify_window < 0 { e.mtime == m.mtime && e.nsec == m.nsec } else { same_time(o, e.mtime, m.mtime) } }
 
 pub fn keeps_time(o: Options, mode: u32) -> bool {
-    o.times && !(is_dir(mode) && o.omit_dir_times) && !(is_link(mode) && o.omit_link_times)
+    // A file that stands for a symlink isn't one.
+    o.times && !(is_dir(mode) && o.omit_dir_times) && !(is_link(mode) && o.omit_link_times && !(o.fakes() && !links_have_attributes()))
 }
 
 /// What differs between an entry and the file that is there.
@@ -775,9 +776,11 @@ priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 
     let flags: u32 = 0
     if is_reg(e.mode) && e.size != m.size { flags = flags | ITEM_SIZE }
     if keeps_time(o, e.mode) && !same_mtime(o, e, m) { flags = flags | ITEM_TIME }
-    let decides: bool = o.perms || !o.own_chmod.is_empty()
-    if decides && (!is_link(e.mode) || links_have_attributes()) && (r.final_mode(o, e, .Some(m)) ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
-    if !decides && o.executability && is_reg(e.mode) && (e.mode & 0o111 == 0) != (m.mode & 0o111 == 0) { flags = flags | ITEM_PERMS }
+    let wanted: u32 = if o.own_chmod.is_empty() { e.mode } else { r.final_mode(o, e, .Some(m)) }
+    let runs: bool = !o.perms && o.executability && is_reg(e.mode) && (wanted & 0o111 == 0) != (m.mode & 0o111 == 0)
+    if o.perms || !o.own_chmod.is_empty() {
+        if (!is_link(e.mode) || links_have_attributes()) && (r.final_mode(o, e, .Some(m)) ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS | (if o.perms || runs { 0 } else { ITEM_UNSAID }) }
+    } else if runs { flags = flags | ITEM_PERMS }
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
     if o.group && e.gid != m.gid && r.may_give(e.gid) { flags = flags | ITEM_GROUP }
     if o.atimes && !is_dir(e.mode) && !is_link(e.mode) && !same_time(o, e.atime, m.atime) { flags = flags | ITEM_ATIME }
@@ -1058,6 +1061,7 @@ priv fn new_atime(o: Options, e: Entry) -> Option<i64> { if o.atimes && !is_dir(
 priv fn Receiver.announce(mut r: Receiver, mut c: Conn, o: Options, i: u64, flags: u32, move other_name: Vec<u8>, wants: Option<Vec<u64>>)
     needs { std.os.Libc } fails { Fault }
 {
+    if flags == ITEM_UNSAID | ITEM_PERMS && other_name.is_empty() && wants.is_none() && !o.itemize_all && o.info.name < 2 { return }
     if c.playing {
         // No echo is going to come.
         let item = Item.new(i, if other_name.is_empty() { flags } else { flags | ITEM_NAME_FOLLOWS })
@@ -1320,7 +1324,11 @@ priv struct Found {
 }
 
 /// Access times change by looking, so they don't count.
-priv fn Found.exact(f: Found) -> bool { f.current && f.differs & ~ITEM_ATIME == 0 }
+priv fn Found.exact(f: Found) -> bool {
+    // Nobody asked for the permissions then, and changing them would change the other copy.
+    let unasked: u32 = if f.differs & ITEM_UNSAID != 0 { ITEM_PERMS | ITEM_UNSAID } else { 0 }
+    f.current && f.differs & ~(ITEM_ATIME | unasked) == 0
+}
 
 /// The version to use of what's at `path` in those directories: the first that's right in every
 /// way, or else the first with the right contents, or else the first at all.
