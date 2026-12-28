@@ -63,6 +63,12 @@ pub struct Conn {
     /// This side was started by the other: its messages go through the connection.
     pub is_server: bool
     pub protocol: i32
+    /// With --iconv both sides number the files as they were sent. `theirs` has that number for
+    /// each file of the sorted list, and `ours` the other way round.
+    pub theirs: Vec<i32>
+    pub ours: Vec<i32>
+    /// The targets of symlinks are converted too.
+    pub converts_targets: bool
     /// The flags of a list entry are one variable-length number.
     pub varint_flags: bool
     pub timeout_ms: i32
@@ -124,6 +130,9 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         ndx_out: NdxCodec.new(),
         is_server: false,
         protocol: PROTOCOL_MAX,
+        theirs: Vec.new(),
+        ours: Vec.new(),
+        converts_targets: false,
         varint_flags: false,
         timeout_ms: -1,
         bytes_in: 0,
@@ -217,6 +226,11 @@ pub fn Conn.use_socket(mut c: Conn, fd: i32) {
     c.in_fd = fd
     c.out_fd = fd
 }
+
+/// The number the other side knows file `ndx` by, and back.
+pub fn Conn.number_out(c: Conn, ndx: i32) -> i32 { if c.theirs.is_empty() { ndx } else { c.theirs[ndx.to_u64()] } }
+
+pub fn Conn.number_in(c: Conn, ndx: i32) -> i32 { if c.ours.is_empty() { ndx } else { c.ours[ndx.to_u64()] } }
 
 pub fn Conn.start_mux_out(mut c: Conn) { c.mux_out = true }
 

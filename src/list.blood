@@ -36,6 +36,8 @@ pub struct Entry {
     pub root: u64
     /// Dropped as a duplicate. It keeps its number.
     pub skipped: bool
+    /// Its place in the list as it was sent, when that's what the two sides number files by.
+    pub sent_as: i32
 }
 
 pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
@@ -44,7 +46,7 @@ pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
         major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
         minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
         target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, xattrs: .None, acls: .None, root: 0,
-        skipped: false,
+        skipped: false, sent_as: 0,
     }
 }
 

@@ -8,5 +8,6 @@ Package {
         "readlinkat", "symlinkat", "utimensat", "fchmodat", "fchownat", "fchmod", "fchown", "mknodat", "mkfifoat",
         "umask", "geteuid", "getegid", "getgroups", "getpwuid", "getpwnam",
         "getgrgid", "getgrnam", "posix_spawnp", "flistxattr", "fgetxattr", "fsetxattr", "fremovexattr", "chdir", "freadlink", "initgroups", "getcwd", "setuid", "setgid", "setgroups",
-    ] }
+        "iconv_open", "iconv", "setlocale", "nl_langinfo", "malloc", "free",
+    ], macos: Link { libs: ["iconv"] } }
 }

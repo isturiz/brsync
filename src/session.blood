@@ -4,6 +4,7 @@ namespace brsync
 /// Bits of the byte a server of protocol 30 or later sends about itself.
 priv const CF_INC_RECURSE: i32 = 1
 priv const CF_SYMLINK_TIMES: i32 = 2
+priv const CF_SYMLINK_ICONV: i32 = 4
 priv const CF_SAFE_LIST: i32 = 8
 priv const CF_AVOID_XATTR: i32 = 16
 priv const CF_SEED_FIRST: i32 = 32
@@ -14,8 +15,7 @@ priv const CF_VARINT: i32 = 128
 priv const CHECKSUMS: str = "xxh64 md5 md4"
 priv const COMPRESSIONS: str = "zstd zlibx zlib"
 
-/// What a request or answer says about its file.
-/// The access time.
+/// What a request or answer says about its file. The first is about the access time.
 pub const ITEM_ATIME: u32 = 1 << 0
 pub const ITEM_CHANGE: u32 = 1 << 1
 pub const ITEM_SIZE: u32 = 1 << 2
@@ -60,6 +60,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         let flags: i32 = 0
         if o.server {
             flags = CF_SYMLINK_TIMES
+            if o.client_info.contains('s') { flags = flags | CF_SYMLINK_ICONV }
             if o.client_info.contains('f') { flags = flags | CF_SAFE_LIST }
             if o.client_info.contains('x') { flags = flags | CF_AVOID_XATTR }
             if o.client_info.contains('C') { flags = flags | CF_SEED_FIRST }
@@ -70,6 +71,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
             if flags & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_PROTOCOL, "the other side insists on incremental recursion") }
         }
         seed_first = flags & CF_SEED_FIRST != 0
+        c.converts_targets = flags & CF_SYMLINK_ICONV != 0
         c.varint_flags = flags & CF_VARINT != 0
         if c.varint_flags {
             let ask_zip: bool = o.compress && o.zip_choice.is_none()
@@ -209,18 +211,23 @@ pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix
     o.from_names = .Some(split_names(read_patterns(o.trust(), o.files_from)?, o.from0, !(pulling && o.from0)))
 }
 
-/// Whoever has the list of names isn't always who has the files.
-pub fn send_from_names(mut c: Conn, names: Vec<Vec<u8>>) needs { std.os.Libc } fails { Fault } {
-    for n in names { if !n.is_empty() { c.write_name(n)? } }
+/// Whoever has the list of names isn't always who has the files. Like the arguments, names are only
+/// converted to the other side's character set with -s.
+pub fn send_from_names(mut c: Conn, codec: Option<NameCodec>, names: Vec<Vec<u8>>) needs { std.os.Libc, Charsets } fails { Fault } {
+    for n in names {
+        // A name that can't be converted goes as it is, and isn't found.
+        let wired: Vec<u8> = if codec is .Some(k) { k.to_wire(n) ?? n.clone() } else { n.clone() }
+        if !wired.is_empty() { c.write_name(wired)? }
+    }
     c.write_name(b"")?
 }
 
-pub fn receive_from_names(mut c: Conn) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+pub fn receive_from_names(mut c: Conn, codec: Option<NameCodec>) -> Vec<Vec<u8>> needs { std.os.Libc, Charsets } fails { Fault } {
     let out: Vec<Vec<u8>> = []
     loop {
         let name: Vec<u8> = c.read_name()?
         if name.is_empty() { return out }
-        out.push(move name)
+        out.push(if codec is .Some(k) { k.from_wire(name) ?? name } else { name })
     }
 }
 
@@ -277,12 +284,13 @@ pub fn read_item(mut c: Conn, count: u64) -> Item needs { std.os.Libc } fails { 
             if len & 0x80 != 0 { len = ((len & 0x7f) << 8) | c.read_u8()?.to_u64() }
             item.other_name = c.take(len)?.to_vec()
         }
+        item.ndx = c.number_in(item.ndx)
         return item
     }
 }
 
 pub fn write_item(mut c: Conn, item: Item) needs { std.os.Libc } fails { Fault } {
-    c.write_ndx(item.ndx)?
+    c.write_ndx(c.number_out(item.ndx))?
     if c.protocol < 29 { return }
     c.write_u16((item.flags & 0xffff).to_u16())?
     if item.flags & ITEM_BASIS_FOLLOWS != 0 { c.write_u8(item.basis)? }

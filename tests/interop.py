@@ -703,6 +703,46 @@ def files_from_there_flat(s, d): basic(s); write(f"{s}/../names", "a.txt\0#x\0su
 @scenario("-a -s --files-from=:{W}/names", remote=True, itemize=False)
 def files_from_there_secluded(s, d): files_from_there(s, d)
 
+def foreign_names(s, d, charset="utf-8"):
+    """Names that sort differently, or don't exist, in another character set."""
+    n = lambda x: os.fsencode(s) + b"/" + x.encode(charset)
+    for x in ("b", "z", "y~", "éa", "ñ/fñ", "ñ/x", "über", "a\xa0b"):
+        os.makedirs(os.path.dirname(n(x)), exist_ok=True); open(n(x), "wb").write(x.encode()); os.utime(n(x), (T0, T0))
+    os.symlink("ñ/x".encode(charset), n("link")); os.link(n("éa"), n("ñ/same"))
+
+@scenario("-aH --iconv=utf-8,iso-8859-1", protocols=(29, 30, 31), linux=True, itemize=False)
+def iconv(s, d): foreign_names(s, d)
+
+@scenario("-a --iconv=utf-8,iso-8859-1 --delete --no-whole-file", linux=True, itemize=False)
+def iconv_changes(s, d):
+    foreign_names(s, d)
+    for x in ("éa", "über", "ö"): open(os.fsencode(d) + b"/" + x.encode("latin-1"), "wb").write(b"old"); open(os.fsencode(d) + b"/" + x.encode(), "wb").write(b"old")
+
+@scenario("-a --iconv=utf-8,iso-8859-1", linux=True, itemize=False)
+def iconv_impossible(s, d): foreign_names(s, d); write(f"{s}/日本", "x"); open(os.fsencode(s) + b"/\xff\xfe", "wb").close(); os.symlink("日", f"{s}/l2")
+
+@scenario("-a -s --iconv=utf-8,iso-8859-1", linux=True, itemize=False)
+def iconv_secluded(s, d): foreign_names(s, d)
+iconv_secluded.sources = lambda s: [f"{s}/ñ", f"{s}/é*"]
+iconv_secluded.local = "expanded"
+
+@scenario("-a -s --iconv=utf-8,iso-8859-1", linux=True, itemize=False, remote=True, pull_only=True)
+def iconv_secluded_pull(s, d): foreign_names(s, d, "latin-1")
+iconv_secluded_pull.sources = lambda s: [f"{s}/ñ", f"{s}/é*"]
+
+@scenario("-a -s --iconv=utf-8,iso-8859-1 --files-from=NAMES", files_from="ñ/x\néa\n", protocols=(29, 30, 31), linux=True, itemize=False, push_only=True)
+def iconv_files_from(s, d): foreign_names(s, d)
+
+@scenario("-a -s --iconv=utf-8,iso-8859-1 --files-from=NAMES", files_from="ñ/x\néa\n", protocols=(29, 30, 31), linux=True, itemize=False, remote=True, pull_only=True)
+def iconv_files_from_pull(s, d): foreign_names(s, d, "latin-1")
+
+@scenario("-a --iconv=utf-8,iso-8859-1 --files-from=:{W}/names", linux=True, itemize=False, remote=True)
+def iconv_files_from_there(s, d): foreign_names(s, d); open(f"{s}/../names", "wb").write("ñ/x\néa\n".encode())
+
+@scenario("-a --remove-source-files --iconv=utf-8,utf-8", linux=True)
+def iconv_remove_source(s, d): foreign_names(s, d)
+iconv_remove_source.compare_source = True
+
 @scenario("-a --drop-D -M--drop-D", linux=True)
 def drop_nodes(s, d): basic(s); os.mkfifo(f"{s}/pipe"); os.mkfifo(f"{d}/pipe"); os.mkfifo(f"{s}/new"); os.geteuid() == 0 and os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3))
 
@@ -1152,6 +1192,10 @@ path = {work}
 path = {work}
 use chroot = no
 read only = no
+[latin]
+path = {work}
+read only = no
+charset = iso-8859-1
 [munged]
 path = {work}
 read only = no
@@ -1278,6 +1322,13 @@ def daemon_checks(ours, ref, ctx):
             links = [os.readlink(f"{w}/{x}/link") for x in ("k", "back")]
             check(f"munged module {program} {server}", codes == (0, 0) and links == ["/rsyncd-munged/a.txt", "a.txt"], (codes, links))
         shutil.rmtree(w); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
+        if sys.platform == "linux":
+            foreign_names(f"{w}/names", None); seen = {}
+            for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                shutil.rmtree(f"{w}/there", ignore_errors=True); shutil.rmtree(f"{w}/here", ignore_errors=True); url = f"rsync://127.0.0.1:{ports[server]}"
+                codes = go(program, "-a", "--iconv=utf-8", f"{w}/names/", f"{url}/latin/there/")[0], go(program, "-a", "--iconv=utf-8", f"{url}/latin/there/", f"{w}/here/")[0], go(program, "-a", "--iconv=utf-8", f"{url}/open/f", f"{w}/refused")[0] == 0
+                seen[program, server] = codes, snapshot(f"{w}/there", dict(check_times=False)), snapshot(f"{w}/here", dict(check_times=False))
+            for who, what in seen.items(): check(f"module with a charset {who}", what == seen[ref, ref] and len(what[2]) > 9, f"{what}, not {seen[ref, ref]}")
         # Ours never follows a symlink out of a module, in any part of a path.
         url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
         for path in ("escape/secret", "escape/", "../out/secret", "dir/../../out/secret", "/../out/"):
@@ -1357,7 +1408,7 @@ def main():
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         asked = [int(p) for p in ctx.protocols.split(",")]
         for protocol in [p for p in asked if sc["protocols"] is True or p in sc["protocols"]] if sc["protocols"] and stock else [None]:
-            for direction in ("push",) if sc.get("push_only") else ("push", "pull"):
+            for direction in ("push",) if sc.get("push_only") else ("pull",) if sc.get("pull_only") else ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29
                 want = run(sc, ref, ref, direction, protocol, ctx, itemize)

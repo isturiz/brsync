@@ -1,11 +1,12 @@
 /// The sending side: offers a list of files and answers requests for them.
 namespace brsync
 
-pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys } fails { Fault } {
+pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets } fails { Fault } {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
+    let codec: Option<NameCodec> = o.name_codec()?
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
-        else if o.awaits_names() { receive_from_names(mut c)? }
+        else if o.awaits_names() { receive_from_names(mut c, if o.secluded ?? false { codec } else { .None })? }
         else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
     let w: Walked = walk_sources(mut c, mut o, paths, names, seeding.kind)?
@@ -15,7 +16,10 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
-    send_list(mut c, w.list, f, w.io_error, mut w.extras)?
+    if codec is .Some(n) {
+        let wired: Vec<Entry> = n.send(mut c, mut w.list, mut w.io_error)?
+        send_list(mut c, wired, f, w.io_error, mut w.extras)?
+    } else { send_list(mut c, w.list, f, w.io_error, mut w.extras)? }
     if f.ids_by_name {
         if f.uid || f.acls { send_names(mut c, w.list, .User, f.uid, w.extras.acls.ids(.User))? }
         if f.gid || f.acls { send_names(mut c, w.list, .Group, f.gid, w.extras.acls.ids(.Group))? }

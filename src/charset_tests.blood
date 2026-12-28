@@ -1,0 +1,22 @@
+namespace brsync
+
+test "names go to UTF-8 and back" {
+    provide { IconvSys, std.Unsafe } { provide { Charsets.Live } {
+        let latin: NameCodec = NameCodec.open(b"ISO-8859-1")?
+        let name: Vec<u8> = [100, 0xf1, 47, 120]
+        assert latin.to_wire(name) is .Some(w) && w == std.bytes.of_str("dñ/x")
+        assert latin.from_wire("dñ/x") is .Some(back) && back == name
+        assert latin.from_wire("日本").is_none()
+        assert latin.to_wire(b"") is .Some(empty) && empty.is_empty()
+        // A failure doesn't spoil the next one.
+        assert latin.from_wire(b"plain") is .Some(p) && p == b"plain".to_vec()
+        let utf8: NameCodec = NameCodec.open(b"UTF-8")?
+        assert utf8.to_wire([0xf1, 0x41]).is_none()
+        assert (try NameCodec.open(b"no-such-set")).is_err()
+    } }
+}
+
+test "a pair of character sets names both sides" {
+    assert std.bytes.eq(local_charset(b"utf8,latin1"), b"utf8") && std.bytes.eq(remote_charset(b"utf8,latin1"), b"latin1")
+    assert std.bytes.eq(local_charset(b"."), b".") && std.bytes.eq(remote_charset(b"."), b".")
+}

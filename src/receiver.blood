@@ -84,14 +84,15 @@ priv struct DirFix {
 priv enum Outcome { Good, Damaged, Failed }
 
 pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], local: bool, mut totals: Totals)
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock }
     fails { Fault }
 {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
+    let codec: Option<NameCodec> = o.name_codec()?
     exchange_rules(mut c, mut o, false)?
     if !o.files_from.is_empty() && o.names_there.is_empty() {
         read_from_names(mut o, true)?
-        send_from_names(mut c, o.from_names ?? Vec.new())?
+        send_from_names(mut c, if o.secluded ?? false { codec } else { .None }, o.from_names ?? Vec.new())?
     }
     let f = Fields.of(o, seeding.kind)
     let got: Received = receive_list(mut c, f)?
@@ -117,9 +118,11 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         let theirs: i32 = c.read_i32()?
         if !o.ignore_errors { c.io_error = c.io_error | theirs }
     }
+    if codec is .Some(n) { n.receive(mut c, mut list)? }
     if o.munge_links { for i in 0..list.len() { if is_link(list[i].mode) { list[i].target = join_bytes(std.bytes.of_str(MUNGED), list[i].target) } } }
     if !o.wanted.is_empty() && !o.trust_sender { refuse_uninvited(mut c, o, mut list)? }
     sort_list(mut list, c.protocol)
+    if codec.is_some() { c.number_as_sent(list) }
     if c.protocol < 30 { spread_content(mut list) }
     if o.prune_empty { prune_empty_dirs(o, mut list) }
     count_totals(list, mut totals)
@@ -591,7 +594,7 @@ priv fn is_same_special(mut tree: Tree, path: Vec<u8>, e: Entry, m: Meta) -> boo
 priv fn confirm(mut c: Conn, o: Options, i: u64) needs { std.os.Libc } fails { Fault } {
     if !o.remove_source || o.dry_run { return }
     let body = std.bytes.Bytes.new()
-    put_i32(mut body, i.to_i32())
+    put_i32(mut body, c.number_out(i.to_i32()))
     c.write_message(MSG_SUCCESS, body)?
 }
 

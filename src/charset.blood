@@ -1,0 +1,144 @@
+/// File names in another character set, for `--iconv`. On the wire they're always UTF-8. The
+/// conversions are the system's own.
+namespace brsync
+
+pub shareable extern service IconvSys {
+    fn iconv_open(to: std.ffi.CStr, from: std.ffi.CStr) -> i64 = "iconv_open";
+    /// Four addresses: of the input's address, how much is left of it, and the same for the output.
+    fn iconv(handle: i64, input: u64, input_left: u64, output: u64, output_left: u64) -> i64 = "iconv";
+    fn setlocale(category: i32, name: std.ffi.CStr) -> u64 = "setlocale";
+    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo";
+    fn malloc(size: std.ffi.CSize) -> u64 = "malloc";
+    fn free(block: u64) = "free";
+}
+
+pub service Charsets {
+    /// A converter between two character sets, if the system has one. It's never closed: a run
+    /// uses two at most.
+    fn open(from: [u8], to: [u8]) -> Option<i64>;
+    /// `.None` when `text` isn't valid, or has something the other set lacks.
+    fn convert(handle: i64, text: [u8]) -> Option<Vec<u8>>;
+    /// The one that the environment asks for.
+    fn of_locale() -> Vec<u8>;
+}
+
+pub layer Charsets.Live: Charsets needs { IconvSys, std.Unsafe } {
+    fn open(from: [u8], to: [u8]) -> Option<i64> {
+        provide { std.mem.Arena } {
+            let handle: i64 = try { IconvSys.iconv_open(std.ffi.CStr.from_bytes(to)?, std.ffi.CStr.from_bytes(from)?) } catch { std.Malformed { .. } => -1 }
+            if handle == -1 { .None } else { .Some(handle) }
+        }
+    }
+    fn convert(handle: i64, text: [u8]) -> Option<Vec<u8>> {
+        // The two addresses and lengths, then the input, then the output.
+        let room: u64 = text.len() * 4 + 32
+        let block: u64 = IconvSys.malloc(std.ffi.CSize.from_u64(32 + text.len() + room))
+        if block == 0 { return .None }
+        defer IconvSys.free(block)
+        let cells = std.ffi.MutPtr.from_raw<u64>(block)
+        let bytes = std.ffi.MutPtr.from_raw<u8>(block + 32)
+        for i in 0..text.len() { bytes.write_at(i, text[i]) }
+        cells.write_at(0, block + 32)
+        cells.write_at(1, text.len())
+        cells.write_at(2, block + 32 + text.len())
+        cells.write_at(3, room)
+        // Forget what an earlier name left undone.
+        let _ = IconvSys.iconv(handle, 0, 0, 0, 0)
+        if IconvSys.iconv(handle, block, block + 8, block + 16, block + 24) == -1 { return .None }
+        if IconvSys.iconv(handle, 0, 0, block + 16, block + 24) == -1 { return .None }
+        let out: Vec<u8> = []
+        for i in 0..room - cells.read_at(3) { out.push(bytes.read_at(text.len() + i)) }
+        .Some(move out)
+    }
+    fn of_locale() -> Vec<u8> {
+        provide { std.mem.Arena } {
+            // LC_CTYPE and CODESET.
+            let _ = IconvSys.setlocale(if std.os.macos() { 2 } else { 0 }, std.ffi.cstr_static(""))
+            let name: u64 = IconvSys.nl_langinfo(if std.os.macos() { 0 } else { 14 })
+            let out: Vec<u8> = []
+            if name != 0 {
+                let at = std.ffi.Ptr.from_raw<u8>(name)
+                while out.len() < 64 && at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
+            }
+            if out.is_empty() { b"UTF-8".to_vec() } else { out }
+        }
+    }
+}
+
+/// The two converters of one side.
+@derive(Copy)
+pub struct NameCodec { to_wire: i64, from_wire: i64 }
+
+/// For the character set `name`, where `.` is that of the locale.
+pub fn NameCodec.open(name: [u8]) -> NameCodec needs { Charsets } fails { Fault } {
+    let local: Vec<u8> = if std.bytes.eq(name, b".") { Charsets.of_locale() } else { name.to_vec() }
+    let (to_wire, from_wire) = (Charsets.open(local, b"UTF-8"), Charsets.open(b"UTF-8", local))
+    if to_wire is .Some(a) && from_wire is .Some(b) { return NameCodec { to_wire: a, from_wire: b } }
+    fail Fault.new(EXIT_UNSUPPORTED, "--iconv: the system can't convert names from ${shown(local)} to UTF-8")
+}
+
+pub fn NameCodec.to_wire(n: NameCodec, name: [u8]) -> Option<Vec<u8>> needs { Charsets } { Charsets.convert(n.to_wire, name) }
+
+pub fn NameCodec.from_wire(n: NameCodec, name: [u8]) -> Option<Vec<u8>> needs { Charsets } { Charsets.convert(n.from_wire, name) }
+
+/// What `--iconv` asks for on this side.
+pub fn Options.name_codec(o: Options) -> Option<NameCodec> needs { Charsets } fails { Fault } {
+    if o.iconv is .Some(spec) && !spec.is_empty() { .Some(NameCodec.open(local_charset(spec))?) } else { .None }
+}
+
+/// Converts the names of a list that arrived, before it's sorted. The numbers that both sides
+/// know the files by are the ones of this moment.
+pub fn NameCodec.receive(n: NameCodec, mut c: Conn, mut list: Vec<Entry>) needs { std.os.Libc, Charsets } fails { Fault } {
+    for i in 0..list.len() {
+        list[i].sent_as = i.to_i32()
+        let name: Option<Vec<u8>> = n.from_wire(list[i].name)
+        let target: Option<Vec<u8>> = if c.converts_targets && is_link(list[i].mode) { n.from_wire(list[i].target) } else { .Some(list[i].target.clone()) }
+        if name is .Some(local) && target is .Some(leads_to) {
+            check_name(local)?
+            list[i].name = local.clone()
+            list[i].target = leads_to.clone()
+        } else {
+            c.complain("can't convert the name \"${shown(list[i].name)}\"")?
+            c.io_error = c.io_error | IOERR_GENERAL
+            list[i].skipped = true
+        }
+    }
+}
+
+/// Call once the list is sorted.
+pub fn Conn.number_as_sent(mut c: Conn, list: Vec<Entry>) {
+    c.theirs = [e.sent_as for e in list]
+    c.ours = std.Vec.filled(list.len(), 0)
+    for i in 0..list.len() { c.ours[list[i].sent_as.to_u64()] = i.to_i32() }
+}
+
+/// A copy of the list with the names that go on the wire. The entries whose names can't be
+/// converted are taken out of `list` itself.
+pub fn NameCodec.send(n: NameCodec, mut c: Conn, mut list: Vec<Entry>, mut io_error: i32) -> Vec<Entry> needs { std.os.Libc, Charsets } fails { Fault } {
+    let kept: Vec<Entry> = []
+    let out: Vec<Entry> = []
+    for e in list {
+        let name: Option<Vec<u8>> = n.to_wire(e.name)
+        let target: Option<Vec<u8>> = if c.converts_targets && is_link(e.mode) { n.to_wire(e.target) } else { .Some(e.target.clone()) }
+        if name is .Some(wired) && target is .Some(leads_to) {
+            kept.push(e.clone())
+            let copy: Entry = e.clone()
+            copy.name = wired.clone()
+            copy.target = leads_to.clone()
+            out.push(move copy)
+        } else {
+            c.complain("cannot convert filename: ${shown(e.name)}")?
+            io_error = io_error | IOERR_GENERAL
+        }
+    }
+    list = move kept
+    out
+}
+
+/// The character set of this side in `LOCAL,REMOTE`. A server only gets its own.
+pub fn local_charset(spec: [u8]) -> [u8] { spec[0..std.bytes.find_byte(spec, 0, spec.len(), ',')] }
+
+pub fn remote_charset(spec: [u8]) -> [u8] {
+    let comma: u64 = std.bytes.find_byte(spec, 0, spec.len(), ',')
+    if comma == spec.len() { spec } else { spec[comma + 1..spec.len()] }
+}

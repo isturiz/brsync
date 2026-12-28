@@ -132,6 +132,9 @@ pub struct Options {
     pub secluded: Option<bool>
     /// The file with the names is on the other side, at this path.
     pub names_there: Vec<u8>
+    /// Character sets to convert names between, as `LOCAL,REMOTE`. Empty for none, and `.None`
+    /// leaves it to the environment.
+    pub iconv: Option<Vec<u8>>
     /// Make no devices, pipes or sockets here.
     pub drop_nodes: bool
     /// Times this many seconds apart count as equal.
@@ -232,7 +235,7 @@ pub fn Options.new() -> Options {
         munge_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
-        old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, modify_window: 0,
+        old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, iconv: .None, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
@@ -367,6 +370,8 @@ How to transfer
       --rsync-path=PROGRAM rsync to run on the other side
   -s, --secluded-args      keep arguments away from the remote shell
       --old-args           let it split and expand paths; twice, options too
+      --iconv=LOCAL,REMOTE  convert file names between character sets; "." is the
+                           locale's
       --protocol=N         speak an older protocol (27 to 31)
       --port=PORT          daemon port
       --sockopts=OPTIONS   set options such as SO_SNDBUF=65536 on a daemon connection
@@ -448,7 +453,7 @@ priv fn takes_value(name: str) -> bool {
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
-            | "partial-dir" | "temp-dir" | "copy-as" | "confine-root" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
+            | "partial-dir" | "temp-dir" | "copy-as" | "confine-root" | "iconv" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
             | "skip-compress" | "max-alloc" | "early-input" | "compress-threads" | "zt" | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
@@ -531,6 +536,7 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "old-args" => o.old_args = .Some(if on { (o.old_args ?? 0) + 1 } else { 0 }),
         "secluded-args" | "protect-args" => o.secluded = .Some(on),
         "drop-D" => o.drop_nodes = on,
+        "iconv" => o.iconv = .Some(Vec.new()),
         "delete" => o.delete = if on { .Default } else { .Never },
         "del" | "delete-during" => o.delete = if on { .During } else { .Never },
         "delete-before" => o.delete = if on { .Before } else { .Never },
@@ -619,6 +625,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         },
         "files-from" => o.files_from = value.to_vec(),
         "copy-as" => o.copy_as = value.to_vec(),
+        "iconv" => o.iconv = .Some(if text == "-" { Vec.new() } else { value.to_vec() }),
         "confine-root" => {
             if value.is_empty() || value[0] != '/' { fail Fault.new(EXIT_SYNTAX, "--confine-root must be an absolute path") }
             // A daemon's module is a limit already.
@@ -946,11 +953,13 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.sparse { short.push_byte('S') }
     if o.backup { short.push_byte('b') }
     if o.compress { short.push_byte('z') }
-    // L: symlinks can take times. f: read errors travel in the file list. C: the seed goes
+    // L: symlinks can take times. s: their targets can be converted. f: read errors travel in the file list. C: the seed goes
     // before the data in block checksums. v: checksums are negotiated. Nothing here asks for
     // incremental recursion.
-    if o.protocol >= 30 { short.push_str("e.LfxCv") }
+    if o.protocol >= 30 { short.push_str("e.LsfxCv") }
     if short.len() > 1 { out.push(short.into_vec()) }
+    // Beside the first ones, so that it's known when the others arrive with -s.
+    if o.iconv is .Some(spec) && !spec.is_empty() { out.push(join_bytes(b"--iconv=", remote_charset(spec))) }
     for (on, text) in [
         (o.devices && !o.specials, "--devices"), (o.specials && !o.devices, "--specials"),
         (o.numeric_ids, "--numeric-ids"), (o.size_only, "--size-only"),

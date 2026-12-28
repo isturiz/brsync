@@ -116,7 +116,7 @@ priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, Posix, std.sys
 pub fn run_with_daemon(
     mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>, deadline: u64,
 ) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
 {
     let at: u64 = 0
@@ -177,7 +177,7 @@ pub fn run_with_daemon(
         c.write(stop)?
     }
     c.write(stop)?
-    if !hidden.is_empty() { c.write_secluded(hidden)? }
+    if !hidden.is_empty() { c.write_secluded(o.name_codec()?, hidden)? }
     c.flush()?
     copy_as(o)?
     if !sending { ask_for(mut o, [path_in_module(p, as_text(module), o.relative) for p in far_paths])? }
@@ -205,6 +205,8 @@ pub struct Module {
     /// rsync, where that decides whether other programs share the module's idea of the root.
     pub munge: Option<bool>
     pub chroot: Option<bool>
+    /// The character set of the names here. Without one there's no `--iconv`.
+    pub charset: Vec<u8>
 }
 
 pub struct DaemonConfig {
@@ -223,7 +225,7 @@ pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
     let defaults = Module {
         name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
         users: Vec.new(), secrets: Vec.new(), rules: Filter.new(),
-        user: "nobody", group: "", munge: .None, chroot: .None,
+        user: "nobody", group: "", munge: .None, chroot: .None, charset: Vec.new(),
     }
     let number: u64 = 0
     for raw in text.lines() {
@@ -273,6 +275,7 @@ priv fn set_module(mut m: Module, key: str, value: str) -> bool {
         "uid" => m.user = value.clone(),
         "gid" => m.group = value.clone(),
         "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
+        "charset" => m.charset = std.bytes.of_str(value),
         "mungesymlinks" => m.munge = .Some(yes(value)),
         // It never leaves the module's directory anyway, whatever symlinks there are.
         "usechroot" => m.chroot = if value == "unset" { .None } else { .Some(yes(value)) },
@@ -290,7 +293,7 @@ priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc, Posix } fai
 /// Waits for connections and starts a process for each. With a connection as standard input, as
 /// inetd gives it, serves that one.
 pub fn run_daemon(o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
     fails { Fault }
 {
     let config: DaemonConfig = load_config(o)?
@@ -333,7 +336,7 @@ priv fn refuse(mut c: Conn, why: str) -> u8 needs { std.os.Libc } fails { Fault 
 }
 
 priv fn serve_connection(config: DaemonConfig) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
 {
     let c = Conn.new(0, 1)
     c.is_server = true
@@ -398,11 +401,17 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     let o: Options = try { Options.parse_from(args, true)? } catch {
         Fault { message, .. } => { refusal = message; Options.new() },
     }
+    if o.iconv is .Some(_) {
+        if module.charset.is_empty() { refusal = "module ${module.name} has no charset for --iconv" }
+        o.iconv = .Some(module.charset.clone())
+    }
     if o.secluded ?? false {
+        let codec: Option<NameCodec> = o.name_codec()?
         // Older clients repeat the paths, which are among the rest too.
         let all: Vec<Vec<u8>> = [a.clone() for a in args if a[0] == '-']
-        all.append_move(c.read_secluded()?)
+        all.append_move(c.read_secluded(codec)?)
         o = try { Options.parse_from(all, true)? } catch { Fault { message, .. } => { refusal = message; Options.new() } }
+        if o.iconv is .Some(_) { o.iconv = .Some(module.charset.clone()) }
     }
     o.server = true
     o.munge_links = munge

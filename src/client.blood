@@ -165,7 +165,7 @@ pub fn set_nonblocking(fd: i32) needs { std.os.Libc } { std.os.fcntl_nonblocking
 
 /// Runs a client. Answers the exit status.
 pub fn run_client(mut o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
 {
     if o.paths.is_empty() { fail Fault.new(EXIT_SYNTAX, "nothing to copy: see brsync --help") }
@@ -197,6 +197,7 @@ pub fn run_client(mut o: Options) -> u8
         }
     }
     settle_quoting(mut o)?
+    if o.iconv.is_none() && std.os.env_bytes("RSYNC_ICONV") is .Some(spec) { o.iconv = .Some(if std.bytes.eq(spec, b"-") { Vec.new() } else { spec.into_vec() }) }
     find_names_there(mut o, if sending { dest } else { places[0] })?
     // The user it copies as may not be able to read this.
     if o.names_there.is_empty() && !o.copy_as.is_empty() && !o.files_from.is_empty() { read_from_names(mut o, !sending)? }
@@ -263,7 +264,7 @@ pub fn run_client(mut o: Options) -> u8
     if !sending { ask_for(mut o, paths)? }
     o.paths = move paths
     let totals = Totals {}
-    if !hidden.is_empty() { c.write_secluded(hidden)? }
+    if !hidden.is_empty() { c.write_secluded(o.name_codec()?, hidden)? }
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
     // After a failure the pipes may still be open, and the peer waiting for more.
     c.abandon()
@@ -318,18 +319,25 @@ priv fn env_number(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(s
 pub fn split_secluded(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = [b"rsync".to_vec()]
     let end: u64 = args.find_index({ a => a.len() > 1 && a[0] == '-' && a[1] != '-' }) ?? return Vec.new()
+    // The character set has to be known before names arrive.
+    let iconv: [u8] = b"--iconv="
+    if end + 1 < args.len() && args[end + 1].len() > iconv.len() && std.bytes.eq(args[end + 1][0..iconv.len()], iconv) { end += 1 }
     for i in end + 1..args.len() { out.push(args[i].clone()) }
     args.truncate(end + 1)
     out
 }
 
-pub fn Conn.write_secluded(mut c: Conn, args: Vec<Vec<u8>>) needs { std.os.Libc } fails { Fault } {
-    for a in args { c.write(a)?; c.write("\0")? }
+pub fn Conn.write_secluded(mut c: Conn, codec: Option<NameCodec>, args: Vec<Vec<u8>>) needs { std.os.Libc, Charsets } fails { Fault } {
+    for a in args {
+        let wired: Vec<u8> = if codec is .Some(n) { n.to_wire(a) ?? a.clone() } else { a.clone() }
+        c.write(wired)?
+        c.write("\0")?
+    }
     c.write("\0")?
 }
 
 /// The rest of a server's arguments, when its client keeps them off the command line.
-pub fn Conn.read_secluded(mut c: Conn) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+pub fn Conn.read_secluded(mut c: Conn, codec: Option<NameCodec>) -> Vec<Vec<u8>> needs { std.os.Libc, Charsets } fails { Fault } {
     let out: Vec<Vec<u8>> = []
     loop {
         let arg: Vec<u8> = []
@@ -341,24 +349,24 @@ pub fn Conn.read_secluded(mut c: Conn) -> Vec<Vec<u8>> needs { std.os.Libc } fai
         }
         if arg.is_empty() { break }
         if out.len() >= 1_000_000 { fail Fault.stream("too many arguments") }
-        out.push(move arg)
+        out.push(if codec is .Some(n) { n.from_wire(arg) ?? arg } else { arg })
     }
     // The first one is the program's name.
     if out.is_empty() { out } else { out.slice(1, out.len()) }
 }
 
 /// Notes what a pull is to bring, so that anything else can be refused.
-pub fn ask_for(mut o: Options, paths: Vec<Vec<u8>>) needs { std.os.Libc, Posix } fails { Fault } {
+pub fn ask_for(mut o: Options, paths: Vec<Vec<u8>>) needs { std.os.Libc, Posix, Charsets } fails { Fault } {
     // Only the other side knows what the list says.
     if !o.names_there.is_empty() { return }
     if o.files_from.is_empty() {
-        o.wanted = [Source.parse(p, o.relative) for p in paths]
+        o.wanted = [Source.parse(p, o.relative) for p in with_translations(o, paths)?]
         return
     }
     read_from_names(mut o, true)?
     // An empty list asks for nothing, which isn't the same as asking for anything.
     o.wanted = [Source { base: Vec.new(), name: b"/".to_vec() }]
-    for n in o.from_names ?? Vec.new() {
+    for n in with_translations(o, o.from_names ?? Vec.new())? {
         let inside: Vec<u8> = path_in_module(n, "", false)
         let s = Source.parse(inside, true)
         if !o.relative { s.name = leaf_of(s.name).to_vec() }
@@ -366,9 +374,21 @@ pub fn ask_for(mut o: Options, paths: Vec<Vec<u8>>) needs { std.os.Libc, Posix }
     }
 }
 
+/// Paths that went to the other side as they are were in its character set, and what comes back
+/// is in ours: both are to be expected.
+priv fn with_translations(o: Options, paths: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { Charsets } fails { Fault } {
+    let out: Vec<Vec<u8>> = paths.clone()
+    let spec: Vec<u8> = o.iconv ?? Vec.new()
+    if spec.is_empty() || (o.secluded ?? false) { return out }
+    let theirs: NameCodec = NameCodec.open(remote_charset(spec))?
+    let ours: NameCodec = NameCodec.open(local_charset(spec))?
+    for p in paths { if theirs.to_wire(p) is .Some(wired) && ours.from_wire(wired) is .Some(here) { out.push(move here) } }
+    out
+}
+
 /// Everything from the handshake to the summary, on a connection that's open.
 pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest: Vec<u8>, mut totals: Totals) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock }
     fails { Fault }
 {
     set_nonblocking(c.in_fd)
@@ -448,13 +468,13 @@ priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
 
 /// Runs the side a client started. Answers the exit status.
 pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Signals }
     fails { Fault }
 {
     let c: Conn = Conn.new(in_fd, out_fd)
     if o.secluded ?? false {
         let all: Vec<Vec<u8>> = args.clone()
-        all.append_move(c.read_secluded()?)
+        all.append_move(c.read_secluded(o.name_codec()?)?)
         o = Options.parse(all)?
         o.expand_paths(false)
     }
@@ -479,7 +499,7 @@ pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc 
 ///
 /// A daemon passes the reason why a request is refused, which the client can only be told after
 /// the handshake.
-pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock } {
+pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock } {
     let totals = Totals {}
     let sending: bool = o.sender
     try {
