@@ -62,6 +62,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         let flags: i32 = 0
         if o.server {
             flags = CF_SYMLINK_TIMES
+            if o.client_info.contains('i') && o.in_pieces { flags = flags | CF_INC_RECURSE }
             if o.client_info.contains('s') { flags = flags | CF_SYMLINK_ICONV }
             if o.client_info.contains('f') { flags = flags | CF_SAFE_LIST }
             if o.client_info.contains('x') { flags = flags | CF_AVOID_XATTR }
@@ -70,7 +71,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
             c.write_varint(flags)?
         } else {
             flags = c.read_varint()?
-            if flags & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_PROTOCOL, "the other side insists on incremental recursion") }
+            if flags & CF_INC_RECURSE != 0 && !o.in_pieces { fail Fault.new(EXIT_PROTOCOL, "the other side insists on incremental recursion") }
         }
         seed_first = c.use_abilities(flags)
         if c.varint_flags {
@@ -127,6 +128,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
 /// Takes over what the first flags say. Answers whether the seed goes first in block checksums.
 pub fn Conn.use_abilities(mut c: Conn, flags: i32) -> bool {
     c.abilities = flags
+    c.recurses = flags & CF_INC_RECURSE != 0
     c.converts_targets = flags & CF_SYMLINK_ICONV != 0
     c.varint_flags = flags & CF_VARINT != 0
     c.names_zero = flags & CF_ZERO_NAMES != 0
@@ -273,10 +275,16 @@ pub fn write_deleted(mut c: Conn, k: Kinds) needs { std.os.Libc } fails { Fault 
     for n in [k.reg, k.dir, k.link, k.dev, k.special] { c.write_varint(n.to_i32())? }
 }
 
+/// Instead of a file: a piece of the list follows. Counting down from this one, it says which
+/// directory's.
+pub const NDX_PIECE: i32 = -101
+/// There are no more pieces.
+pub const NDX_LAST_PIECE: i32 = -2
+
 pub fn read_item(mut c: Conn, count: u64) -> Item needs { std.os.Libc } fails { Fault } {
     loop {
         let item = Item { ndx: c.read_ndx()?, flags: ITEM_TRANSFER, basis: 0, other_name: Vec.new(), wants: Vec.new() }
-        if item.ndx == NDX_DONE { return item }
+        if item.ndx == NDX_DONE || (c.recurses && (item.ndx <= NDX_PIECE || item.ndx == NDX_LAST_PIECE)) { return item }
         if item.ndx == NDX_DEL_STATS {
             let n: Vec<u64> = []
             for _ in 0u64..5 { n.push(c.read_varint()?.to_u32().to_u64()) }
@@ -288,9 +296,9 @@ pub fn read_item(mut c: Conn, count: u64) -> Item needs { std.os.Libc } fails { 
         if c.protocol >= 29 {
             item.flags = c.read_u16()?.to_u32()
             // One past the end, and new: a keep-alive.
-            if item.ndx.to_i64() == count.to_i64() && item.flags == ITEM_NEW { continue }
+            if item.ndx.to_i64() == count.to_i64() && item.flags == ITEM_NEW && !c.recurses { continue }
         }
-        if item.ndx < 0 || item.ndx.to_i64() >= count.to_i64() { fail Fault.stream("there is no file number ${item.ndx}") }
+        if item.ndx < 0 || item.ndx.to_i64() >= (if c.recurses { c.ours.len() } else { count }).to_i64() || c.number_in(item.ndx) < 0 { fail Fault.stream("there is no file number ${item.ndx}") }
         if item.flags & ITEM_BASIS_FOLLOWS != 0 { item.basis = c.read_u8()? }
         if item.flags & ITEM_NAME_FOLLOWS != 0 {
             let len: u64 = c.read_u8()?.to_u64()
@@ -387,7 +395,7 @@ pub struct Totals {
 }
 
 pub fn count_totals(list: Vec<Entry>, mut t: Totals) {
-    t.files = list.len()
+    t.files += list.len()
     for e in list {
         t.kinds.add(e.mode)
         if is_reg(e.mode) || is_link(e.mode) { t.size += e.size }

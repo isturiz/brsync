@@ -814,6 +814,44 @@ def iconv_files_from_there(s, d): foreign_names(s, d); open(f"{s}/../names", "wb
 def iconv_remove_source(s, d): foreign_names(s, d)
 iconv_remove_source.compare_source = True
 
+def branches(s, d, dirs=40, files=3):
+    """Many directories, some inside others, some empty."""
+    for i in range(dirs):
+        p = f"{s}/{i % 7}/{i}" if i % 3 else f"{s}/{i}/deep/er"; os.makedirs(p, exist_ok=True)
+        for j in range(files if i % 5 else 0): write(f"{p}/f{j}", f"{i} {j}")
+
+@scenario("-aH --delete", protocols=(29, 30, 31))
+def piecewise(s, d):
+    branches(s, d); shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True); settle(d)
+    shutil.rmtree(f"{d}/3"); write(f"{d}/1/1/extra"); write(f"{d}/1/gone/x"); write(f"{d}/9/deep/er/f1", "old", T0 - 5); write(f"{d}/zz/y"); write(f"{s}/new/one/two/three", "3")
+
+# Which name of a group comes first depends on the order of the pieces.
+@scenario("-aH", protocols=(30, 31), itemize=False)
+def piecewise_links(s, d):
+    branches(s, d)
+    for i, p in enumerate((f"{s}/1/1/f0", f"{s}/9/deep/er/f1", f"{s}/new")): os.link(f"{s}/2/2/f0", f"{p}.link{i}") if os.path.isdir(os.path.dirname(p)) else None
+    os.link(f"{s}/2/2/f1", f"{s}/2/2/again"); os.link(f"{s}/2/2/f1", f"{s}/top"); write(f"{d}/1/1/f0.link0", "in the way")
+
+@scenario("-a --no-inc-recursive")
+def in_one_piece(s, d): branches(s, d)
+
+@scenario("-a", itemize=False)
+def many_pieces(s, d): branches(s, d, 2500, 3)
+
+# How much is deleted before the error is known depends on how fast the list arrives.
+@scenario("-a --delete", linux=True, itemize=False, only="4/4/f1")
+def unreadable_directory(s, d):
+    branches(s, d); shutil.copytree(s, d, dirs_exist_ok=True); settle(d); write(f"{d}/1/1/extra"); write(f"{d}/4/4/extra"); os.chmod(f"{s}/2/2", 0o300); os.chmod(f"{d}/2/2", 0o300)
+
+@scenario("-a --append-verify --no-whole-file", itemize=False)
+def piecewise_damaged(s, d):
+    branches(s, d); whole = text(60_000, 3)
+    for n in ("1/1/f0", "2/2/f1", "9/deep/er/f2", "4/4/f0"): write(f"{s}/{n}", whole, T0 + 5); write(f"{d}/{n}", b"!" + whole[1:9000])
+    os.link(f"{s}/2/2/f1", f"{s}/2/2/other")
+
+@scenario("-rx --delete-during -u --exclude=er", itemize=False, check_times=False)
+def piecewise_rules(s, d): branches(s, d); write(f"{d}/3/deep/er/kept"); write(f"{d}/3/deep/gone"); write(f"{d}/1/1/f0", "newer", T0 + 9)
+
 @scenario("-a --drop-D -M--drop-D", linux=True)
 def drop_nodes(s, d): basic(s); os.mkfifo(f"{s}/pipe"); os.mkfifo(f"{d}/pipe"); os.mkfifo(f"{s}/new"); os.geteuid() == 0 and os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3))
 
@@ -1490,7 +1528,9 @@ def batch_checks(ours, ref, ctx):
         source = getattr(fn, "sources", lambda s: [s + "/"])(f"{w}/src"); target = getattr(fn, "target", lambda d: d + "/")(f"{w}/dst")
         remote = [] if direction == "local" else [f"--rsync-path={ref}", "-e", ctx.rsh]
         args = list(sc["args"]) + ["-i"] + ([f"--protocol={protocol}"] if protocol else [])
-        code, out, err = go(writer, *args, "--no-inc-recursive", f"--{'only-' * only}write-batch={batch}", *remote,
+        # Protocol 30 with the list in one piece, and the newer ones in many. Stock 3.5.0 waits forever
+        # for the end of its own batch when a file in pieces has to be sent again.
+        code, out, err = go(writer, *args, *(["--no-inc-recursive"] if protocol == 30 or sc["name"].startswith("append") else []), f"--{'only-' * only}write-batch={batch}", *remote,
                             *(["h:" + s for s in source] if direction == "pull" else source), ("h:" if direction == "push" else "") + target)
         bad = [] if code in sc.get("batch_codes", (0,)) else [f"writing ended with {code}"]
         if only and snapshot(f"{w}/dst", sc) != before: bad.append("the destination changed")
@@ -1590,6 +1630,7 @@ OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way",
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
 OPENRSYNC_DIFFERS.update({s["name"]: "speaks protocol 29, which has none" for s in SCENARIOS if s["name"].startswith("crtimes")})
 OPENRSYNC_DIFFERS.update({n: "has no --no-inc-recursive" for n in ("hard_links_listed", "hard_links_here", "hard_links_ignoring", "hard_links_existing", "hard_links_again", "hard_links_dry")})
+OPENRSYNC_DIFFERS.update({"in_one_piece": "has no such option", "piecewise_damaged": "not checked: its --append differs"})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 
@@ -1597,7 +1638,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default="rsync"); ap.add_argument("-k", default="")
     ap.add_argument("--protocols", default="27,28,29,30,31"); ap.add_argument("-v", action="store_true")
-    ctx = ap.parse_args(); ours = os.path.abspath(ctx.brsync); ref = shutil.which(ctx.rsync)
+    ctx = ap.parse_args(); ours = os.path.abspath(ctx.brsync); ref = os.path.abspath(shutil.which(ctx.rsync))
     ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-interop."))
     ctx.rsh = os.path.join(ctx.tmp, "rsh")
     with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\n[ "$1" = -l ] && shift 2\nshift\nexec sh -c "$*"\n')

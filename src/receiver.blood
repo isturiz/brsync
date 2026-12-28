@@ -4,6 +4,20 @@ namespace brsync
 
 pub struct Receiver {
     pub list: Vec<Entry>
+    /// The list in the pieces it came in. Without incremental recursion it's one.
+    pieces: Vec<Piece>
+    /// The next entry to look at, and the piece it's in.
+    piece: u64
+    at: u64
+    /// How many pieces the sender was told to forget.
+    finished: u64
+    /// No more pieces are coming.
+    all_here: bool
+    /// Every directory, by the number the sender gives its piece.
+    dir_list: Vec<u64>
+    /// Files asked for again because they arrived damaged, and hard links whose file didn't arrive.
+    retried: std.Set<u64>
+    lost: std.Set<u64>
     extras: Extras
     seeding: Seeding
     tokens: TokenReader
@@ -60,9 +74,23 @@ pub struct Receiver {
     removed_kinds: Kinds
     /// Made here while playing a batch.
     made: Kinds
+    /// `--max-delete` stopped it, or the sender couldn't read everything.
     delete_refused: bool
+    delete_unsafe: bool
     /// Makes the names of temporary files.
     salt: u64
+}
+
+/// A part of the list: what is directly in one directory.
+@derive(Copy)
+priv struct Piece {
+    from: u64
+    to: u64
+    /// The entry of the directory, which waits for this piece. The first piece has none.
+    dir: Option<u64>
+    /// Files that were asked for, and links that wait for one.
+    left: u64
+    opened: bool
 }
 
 /// A file to start from, instead of an old version with the same name.
@@ -104,62 +132,33 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     }
     let f = Fields.of(o, seeding.kind)
     c.start_tape(o, seeding)?
-    let got: Received = receive_list(mut c, f)?
-    c.io_error = c.io_error | got.io_error
-    let list: Vec<Entry> = std.mem.take(mut got.list)
-    let users: Map<u32, Vec<u8>> = if (f.uid || f.acls) && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
-    let groups: Map<u32, Vec<u8>> = if (f.gid || f.acls) && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
-    if f.uid || f.acls {
-        let here: Map<u32, u32> = settle_ids(mut c, mut list, .User, users, o.usermap, f.uid, got.extras.acls.ids(.User))?
-        got.extras.acls.access.translate(.User, here)
-        got.extras.acls.default.translate(.User, here)
+    let intake = Intake {
+        f, codec, reader: ListReader.new(c.recurses),
+        users: IdSettler.new(mut c, .User, if f.uid || f.acls { o.usermap } else { "" })?,
+        groups: IdSettler.new(mut c, .Group, if f.gid || f.acls { o.groupmap } else { "" })?,
     }
-    if f.gid || f.acls {
-        let here: Map<u32, u32> = settle_ids(mut c, mut list, .Group, groups, o.groupmap, f.gid, got.extras.acls.ids(.Group))?
-        got.extras.acls.access.translate(.Group, here)
-        got.extras.acls.default.translate(.Group, here)
-    }
-    if !o.server && !o.chmod.is_empty() {
-        let mask: u32 = current_umask()
-        for i in 0..list.len() { list[i].mode = change_mode(o.chmod, list[i].mode, mask) }
-    }
-    if c.protocol < 30 {
-        let theirs: i32 = c.read_i32()?
-        if !o.ignore_errors { c.io_error = c.io_error | theirs }
-    }
-    if codec is .Some(n) { n.receive(mut c, mut list)? }
-    if o.munge_links { for i in 0..list.len() { if is_link(list[i].mode) { list[i].target = join_bytes(std.bytes.of_str(MUNGED), list[i].target) } } }
-    if !o.wanted.is_empty() && !o.trust_sender { refuse_uninvited(mut c, o, mut list)? }
-    sort_list(mut list, c.protocol)
-    if codec.is_some() { c.number_as_sent(list) }
-    if c.protocol < 30 { spread_content(mut list) }
-    if o.prune_empty { prune_empty_dirs(o, mut list) }
-    count_totals(list, mut totals)
-    c.progress.total_files = list.len()
-    c.progress.total_size = totals.size.to_u64()
+    let extras = Extras { xattrs: XattrStore.new(), acls: AclStores.new() }
+    let list: Vec<Entry> = intake.next(mut c, o, o.filter, mut extras, mut totals)?
     if list.is_empty() && !c.is_server { return }
 
     let names: std.SecureMap<Vec<u8>, bool> = try { std.SecureMap.new()? } catch {
         e => { let _ = e; fail Fault.new(EXIT_IPC, "the system has no random numbers") },
     }
     let count: u64 = list.len()
+    let dir_list: Vec<u64> = if c.recurses { directories(list, 0) } else { Vec.new() }
+    if c.recurses { c.number_piece(root_of(list), count) }
     let r = Receiver {
-        list, extras: std.mem.replace(mut got.extras, Extras.new()), seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: o.super_user ?? (o.fake_super || Posix.geteuid() == 0), fake: o.fakes(), reach: o.reach(o.super_user ?? (Posix.geteuid() == 0)), unhindered: Posix.geteuid() == 0, groups: my_groups(),
+        pieces: [Piece { from: 0, to: count, dir: .None, left: 0, opened: false }], piece: 0, at: 0, finished: 0, all_here: !c.recurses,
+        dir_list, retried: std.Set.new(), lost: std.Set.new(),
+        list, extras: move extras, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: o.super_user ?? (o.fake_super || Posix.geteuid() == 0), fake: o.fakes(), reach: o.reach(o.super_user ?? (Posix.geteuid() == 0)), unhindered: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
-        seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, made: Kinds {}, delete_refused: false, salt: random_number()?,
+        seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, made: Kinds {}, delete_refused: false, delete_unsafe: false, salt: random_number()?,
     }
     r.asked = std.Vec.filled(count, false)
-    for i in 0..count {
-        if r.list[i].skipped { continue }
-        if r.list[i].hard is .Some(group) {
-            let members: Vec<u64> = r.groups_of.remove(group) ?? Vec.new()
-            members.push(i)
-            r.groups_of.insert(group, move members)
-        }
-    }
+    r.note_groups(0)
     let tree: Tree = r.open_destination(mut c, o, dest)?
     tree.follow_inside = o.keep_dirlinks
     defer Tree.close(move tree)
@@ -189,7 +188,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     }
     if o.delete is .Default { o.delete = if c.protocol < 30 { .Before } else { .During } }
     if o.delete is .Before { r.delete_everywhere(mut c, o, mut tree)? }
-    r.exchange_files(mut c, o, mut tree, mut others, mut totals)?
+    r.exchange_files(mut c, o, mut tree, mut others, mut intake, mut totals)?
     if c.playing { r.settle_batch(mut c, mut totals)? }
     if !c.is_server {
         totals.peer_in = c.read_varlong(3)?
@@ -212,10 +211,69 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     c.flush()?
 }
 
+/// What reads the list, whole or piece by piece, and makes it ours.
+priv struct Intake {
+    f: Fields
+    codec: Option<NameCodec>
+    reader: ListReader
+    users: IdSettler
+    groups: IdSettler
+}
+
+/// Reads the next piece, sorted and with the ids of this side.
+priv fn Intake.next(mut t: Intake, mut c: Conn, o: Options, filter: Filter, mut extras: Extras, mut totals: Totals) -> Vec<Entry>
+    needs { std.os.Libc, Posix, Accounts, Charsets } fails { Fault }
+{
+    let f: Fields = t.f
+    let before: (u64, u64) = (extras.acls.access.lists.len(), extras.acls.default.lists.len())
+    let (list, io_error) = t.reader.next(mut c, f, mut extras)?
+    c.io_error = c.io_error | io_error
+    if f.ids_by_name && !c.recurses {
+        if f.uid || f.acls { t.reader.users = receive_names(mut c)? }
+        if f.gid || f.acls { t.reader.groups = receive_names(mut c)? }
+    }
+    if f.uid || f.acls {
+        let here: Map<u32, u32> = t.users.settle(mut list, t.reader.users, f.uid, extras.acls.ids(.User, before))
+        extras.acls.access.translate(.User, here, before.0)
+        extras.acls.default.translate(.User, here, before.1)
+    }
+    if f.gid || f.acls {
+        let here: Map<u32, u32> = t.groups.settle(mut list, t.reader.groups, f.gid, extras.acls.ids(.Group, before))
+        extras.acls.access.translate(.Group, here, before.0)
+        extras.acls.default.translate(.Group, here, before.1)
+    }
+    if !o.server && !o.chmod.is_empty() {
+        let mask: u32 = current_umask()
+        for i in 0..list.len() { list[i].mode = change_mode(o.chmod, list[i].mode, mask) }
+    }
+    if c.protocol < 30 {
+        let theirs: i32 = c.read_i32()?
+        if !o.ignore_errors { c.io_error = c.io_error | theirs }
+    }
+    if t.codec is .Some(n) { n.receive(mut c, mut list)? }
+    if o.munge_links { for i in 0..list.len() { if is_link(list[i].mode) { list[i].target = join_bytes(std.bytes.of_str(MUNGED), list[i].target) } } }
+    if !o.wanted.is_empty() && !o.trust_sender { refuse_uninvited(mut c, o, filter, mut list)? }
+    sort_list(mut list, c.protocol)
+    if t.codec.is_some() { c.number_as_sent(list) }
+    if c.protocol < 30 { spread_content(mut list) }
+    if o.prune_empty { prune_empty_dirs(o, mut list) }
+    count_totals(list, mut totals)
+    c.progress.total_files += list.len()
+    c.progress.total_size = totals.size.to_u64()
+    list
+}
+
+/// Where the directories are in `list` from `from` on. That's the order they're numbered in.
+priv fn directories(list: Vec<Entry>, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..list.len() { if is_dir(list[i].mode) { out.push(i) } }
+    out
+}
+
 /// Sets aside what a server has no business sending: files nobody named, and files the user
 /// excluded. A server that knows the user's home directory is being filled would otherwise add
 /// whatever it likes to it.
-priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { std.os.Libc } fails { Fault } {
+priv fn refuse_uninvited(mut c: Conn, o: Options, filter: Filter, mut list: Vec<Entry>) needs { std.os.Libc } fails { Fault } {
     // Neighbours share their directory, so the verdict on the last one is worth keeping.
     let last_dir: Vec<u8> = []
     let last_verdict: bool = false
@@ -223,13 +281,13 @@ priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { 
         let e: Entry = list[i]
         let excluded: bool = false
         // The files that hold per-directory rules are there, not here: that has to be trusted.
-        if !o.relative && !e.is_root() && o.filter.merges.is_empty() {
+        if !o.relative && !e.is_root() && filter.merges.is_empty() {
             let dir: [u8] = parent_of(e.name)
             if !std.bytes.eq(dir, last_dir) {
                 last_dir = dir.to_vec()
-                last_verdict = o.filter.excludes_above(e.name, .Sending)
+                last_verdict = filter.excludes_above(e.name, .Sending)
             }
-            excluded = last_verdict || o.filter.excludes(e.name, is_dir(e.mode), .Sending)
+            excluded = last_verdict || filter.excludes(e.name, is_dir(e.mode), .Sending)
         }
         if !excluded && was_asked_for(o.wanted, e.name, o.relative) { continue }
         c.complain("refusing \"${shown(e.name)}\": the server sent it although ${if excluded { "it's excluded" } else { "nobody asked for it" }}")?
@@ -341,41 +399,155 @@ priv fn Receiver.path(r: Receiver, i: u64) -> Vec<u8> {
     if r.rename_to is .Some(name) { name.clone() } else { r.list[i].name.clone() }
 }
 
-priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, mut totals: Totals)
-    needs { std.os.Libc, Posix, XattrSys, std.sys.Clock } fails { Fault }
-{
+/// The piece that entry `i` is in.
+priv fn Receiver.piece_of(r: Receiver, i: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = r.pieces.len()
+    while high - low > 1 {
+        let middle: u64 = (low + high) / 2
+        if r.pieces[middle].from <= i { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// Nothing more will happen to entry `i`, which was waiting.
+priv fn Receiver.settled(mut r: Receiver, i: u64) {
+    let p: u64 = r.piece_of(i)
+    if r.pieces[p].left > 0 { r.pieces[p].left -= 1 }
+}
+
+/// Frees what only the files of a finished piece needed. Directories are finished at the end, and a
+/// file with several names may get another.
+priv fn Receiver.forget_names(mut r: Receiver, p: Piece) {
+    for i in p.from..p.to {
+        if is_dir(r.list[i].mode) || r.list[i].hard.is_some() { continue }
+        r.list[i].name = Vec.new()
+        r.list[i].target = Vec.new()
+    }
+}
+
+priv fn Receiver.has_next(r: Receiver) -> bool { r.piece < r.pieces.len() }
+
+/// Handles the next entry. A directory's turn comes when its own piece is here, and before what's
+/// in it. Only the root doesn't get one.
+priv fn Receiver.advance(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>) needs { std.os.Libc, Posix, XattrSys, std.sys.Clock } fails { Fault } {
+    let p: Piece = r.pieces[r.piece]
+    if !p.opened {
+        r.pieces[r.piece].opened = true
+        r.at = p.from
+        if p.dir is .Some(d) && !r.list[d].skipped { return r.generate(mut c, o, mut tree, mut others, d)? }
+    }
+    if r.at >= p.to { r.piece += 1; return }
+    let i: u64 = r.at
+    r.at += 1
+    if r.list[i].skipped || (c.recurses && is_dir(r.list[i].mode) && !r.list[i].is_root()) { return }
+    r.generate(mut c, o, mut tree, mut others, i)?
+    // The one the others of its group wait for may have been left out.
+    if c.recurses && r.list[i].hard is .Some(group) && r.leaders.lookup(group) == Option.Some(i) && !r.asked[i] && !r.ready.contains(group) {
+        let _ = r.lost.insert(group)
+        if !r.late_links.is_empty() { r.finish_links(mut c, o, mut tree, true)? }
+    }
+}
+
+/// Notes which entries from `from` on are names of one file.
+priv fn Receiver.note_groups(mut r: Receiver, from: u64) {
+    for i in from..r.list.len() {
+        if r.list[i].skipped { continue }
+        if r.list[i].hard is .Some(group) {
+            let members: Vec<u64> = r.groups_of.remove(group) ?? Vec.new()
+            members.push(i)
+            r.groups_of.insert(group, move members)
+        }
+    }
+}
+
+/// Reads the piece for directory number `number`.
+priv fn Receiver.take_piece(mut r: Receiver, mut c: Conn, o: Options, mut intake: Intake, number: u64, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, Charsets } fails { Fault } {
+    if r.all_here || number >= r.dir_list.len() || r.dir_list[number] == std.u64.MAX { fail Fault.stream("a list for directory number $number, which isn't expected") }
+    let dir: u64 = r.dir_list[number]
+    // Once is enough.
+    r.dir_list[number] = std.u64.MAX
+    let part: Vec<Entry> = intake.next(mut c, o, r.filter, mut r.extras, mut totals)?
+    let from: u64 = r.list.len()
+    c.number_piece(.Some(dir), part.len())
+    if !(o.delete is .Never) { for e in part { if !e.skipped { let _ = r.names.insert(e.name.clone(), true) } } }
+    r.list.append_move(move part)
+    while r.asked.len() < r.list.len() { r.asked.push(false) }
+    r.dir_list.append_move(directories(r.list, from))
+    r.note_groups(from)
+    r.pieces.push(Piece { from, to: r.list.len(), dir: .Some(dir), left: 0, opened: false })
+}
+
+/// Asks for a file that arrived damaged.
+priv fn Receiver.ask_again(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, i: u64) needs { std.os.Libc, XattrSys } fails { Fault } {
+    // What the first try left behind differs in its own way.
+    let there: Option<Meta> = try { tree.stat_as(r.path(i), r.fake)? } catch { std.os.Errno { .. } => .None }
+    let flags: u32 = if there is .Some(m) { r.differences(o, r.list[i], m) } else { ITEM_NEW }
+    r.request(mut c, o, mut tree, mut others, i, ITEM_TRANSFER | flags, true)?
+}
+
+/// Tells the sender which pieces it can forget. Never about the last one there is: that would
+/// mean that there won't be more.
+priv fn Receiver.finish_pieces(mut r: Receiver, mut c: Conn) needs { std.os.Libc } fails { Fault } {
+    for ndx in std.mem.take(mut c.unsent) {
+        if ndx < 0 || ndx.to_u64() >= c.ours.len() { continue }
+        let i: i32 = c.number_in(ndx)
+        if i < 0 || !r.asked[i.to_u64()] { continue }
+        r.asked[i.to_u64()] = false
+        if r.list[i.to_u64()].hard is .Some(g) { let _ = r.lost.insert(g) }
+        r.settled(i.to_u64())
+    }
+    while r.finished + 1 < r.pieces.len() && r.finished < r.piece && r.pieces[r.finished].left == 0 {
+        c.write_ndx(NDX_DONE)?
+        r.finished += 1
+    }
+}
+
+priv fn Receiver.exchange_files(
+    mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, mut intake: Intake, mut totals: Totals,
+) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Clock } fails { Fault } {
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
-    let at: u64 = 0
+    let echoes: u64 = 0
     let asked_all: bool = false
     loop {
         // Ask as long as there's nothing to read, so requests and data overlap.
         // A batch is there from the start, and says less when nobody knows what to look for.
-        if at < r.list.len() && (c.playing || c.queued().len() < 32768 && !c.has(1)?) {
-            if !r.list[at].skipped { r.generate(mut c, o, mut tree, mut others, at)? }
-            at += 1
+        if r.has_next() && (c.playing || c.queued().len() < 32768 && !c.has(1)?) {
+            r.advance(mut c, o, mut tree, mut others)?
             continue
         }
-        if at == r.list.len() && !asked_all {
+        if c.recurses {
+            if !r.late_links.is_empty() && !c.unsent.is_empty() { r.finish_pieces(mut c)?; r.finish_links(mut c, o, mut tree, true)? }
+            r.finish_pieces(mut c)?
+        }
+        // With incremental recursion the sender forgets the files by then, so they have to be here.
+        if !r.has_next() && r.all_here && !asked_all && (!c.recurses || (r.finished + 1 == r.pieces.len() && r.pieces[r.finished].left == 0)) {
             c.write_ndx(NDX_DONE)?
             asked_all = true
         }
         let item: Item = read_item(mut c, r.list.len())?
         if item.ndx == NDX_DONE {
+            // The sender says so for each piece too, except the last.
+            if c.recurses && echoes + 1 < r.pieces.len() {
+                if !c.playing { r.forget_names(r.pieces[echoes]) }
+                echoes += 1
+                continue
+            }
             phase += 1
             if phase > last_phase { return }
             if phase == 1 {
                 r.again = true
                 r.finish_links(mut c, o, mut tree, true)?
-                for i in std.mem.take(mut r.redo) {
-                    // What the first try left behind differs in its own way.
-                    let there: Option<Meta> = try { tree.stat_as(r.path(i), r.fake)? } catch { std.os.Errno { .. } => .None }
-                    let flags: u32 = if there is .Some(m) { r.differences(o, r.list[i], m) } else { ITEM_NEW }
-                    r.request(mut c, o, mut tree, mut others, i, ITEM_TRANSFER | flags, true)?
-                }
+                for i in std.mem.take(mut r.redo) { r.ask_again(mut c, o, mut tree, mut others, i)? }
                 c.write_ndx(NDX_DONE)?
                 if last_phase == 2 { c.write_ndx(NDX_DONE)? }
             }
+            continue
+        }
+        if item.ndx == NDX_LAST_PIECE { r.all_here = true; continue }
+        if item.ndx <= NDX_PIECE {
+            r.take_piece(mut c, o, mut intake, (NDX_PIECE - item.ndx).to_u64(), mut totals)?
             continue
         }
         let i: u64 = item.ndx.to_u64()
@@ -406,6 +578,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         totals.sent_size += r.list[i].size
         if o.dry_run {
             if discards { r.discard_file(mut c)? }
+            r.settled(i)
             continue
         }
         c.progress.left = r.list.len() - 1 - i
@@ -414,12 +587,21 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
                 if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group) }
                 confirm(mut c, o, i)?
             },
-            .Failed => {},
+            .Failed => { if r.list[i].hard is .Some(group) { let _ = r.lost.insert(group) } },
             .Damaged => {
-                if phase == 0 { r.redo.push(i) }
-                else { c.complain("${shown(r.list[i].name)} failed verification: update discarded")? }
+                if c.recurses && r.retried.insert(i) {
+                    r.ask_again(mut c, o, mut tree, mut others, i)?
+                    continue
+                }
+                if phase == 0 && !c.recurses { r.redo.push(i) }
+                else {
+                    c.complain("${shown(r.list[i].name)} failed verification: update discarded")?
+                    if r.list[i].hard is .Some(group) { let _ = r.lost.insert(group) }
+                }
             },
         }
+        r.settled(i)
+        if c.recurses && r.list[i].hard.is_some() && !r.late_links.is_empty() { r.finish_links(mut c, o, mut tree, true)? }
     }
 }
 
@@ -603,7 +785,11 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, group, i)) }
         if r.leaders.lookup(group) != Option.Some(i) {
             // Another name of a file handled before. It may still be on its way.
-            if r.ready.contains(group) || o.dry_run { r.link_to_leader(mut c, o, mut tree, i, true)? } else { r.late_links.push(i) }
+            if r.ready.contains(group) || o.dry_run { r.link_to_leader(mut c, o, mut tree, i, true)? } else {
+                let p: u64 = r.piece_of(i)
+                r.pieces[p].left += 1
+                r.late_links.push(i)
+            }
             return
         }
     }
@@ -1144,6 +1330,10 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     needs { std.os.Libc, XattrSys } fails { Fault }
 {
     r.asked[i] = true
+    if !again {
+        let p: u64 = r.piece_of(i)
+        r.pieces[p].left += 1
+    }
     let path: Vec<u8> = r.path(i)
     // After a damaged first try, start from what's at the destination.
     if again { let _ = r.basis_of.remove(i) }
@@ -1283,7 +1473,7 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
     let outcome: Outcome = try {
         provide { std.os.FdAtSys } {
             let w = Output { fd: out_raw, at: 0, waiting: std.bytes.Bytes.new(), sparse: o.sparse && !o.inplace, device, trouble }
-            let append: Append = if r.again { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
+            let append: Append = if r.again || r.retried.contains(i) { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
             let good: bool = rebuild_contents(mut c, mut r.tokens, o, append, r.seeding, head, r.list[i].size.to_u64(), basis_raw, basis_size, mut w, mut totals)?
             trouble = w.trouble
             if trouble != 0 { .Failed } else if good { .Good } else { .Damaged }
@@ -1604,10 +1794,10 @@ priv fn Receiver.clear_way(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
 priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, early: bool) needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     for i in std.mem.take(mut r.late_links) {
         let group: u64 = r.list[i].hard ?? continue
-        if r.ready.contains(group) { r.link_to_leader(mut c, o, mut tree, i, early)? }
+        if r.ready.contains(group) { r.link_to_leader(mut c, o, mut tree, i, early)?; r.settled(i) }
         // Its file may be among those asked for again.
-        else if early { r.late_links.push(i) }
-        else { c.complain("can't link \"${shown(r.list[i].name)}\": its file didn't arrive")? }
+        else if early && !r.lost.contains(group) { r.late_links.push(i) }
+        else { r.settled(i); c.complain("can't link \"${shown(r.list[i].name)}\": its file didn't arrive")? }
     }
 }
 
@@ -1674,8 +1864,8 @@ priv fn Receiver.delete_everywhere(mut r: Receiver, mut c: Conn, o: Options, mut
 priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64) needs { std.os.Libc, Posix } fails { Fault } {
     if r.nowhere { return }
     if c.io_error & IOERR_GENERAL != 0 && !o.ignore_errors {
-        if !r.delete_refused { warn(mut c, "IO error encountered: skipping file deletion")? }
-        r.delete_refused = true
+        if !r.delete_unsafe { warn(mut c, "IO error encountered: skipping file deletion")? }
+        r.delete_unsafe = true
         return
     }
     let dir: Vec<u8> = r.list[i].name.clone()

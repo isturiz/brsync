@@ -165,6 +165,8 @@ pub fn run_with_daemon(
             c.log.say("$line\n")
         }
     }
+    o.sender = sending
+    o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in local]))
     let args: Vec<Vec<u8>> = o.server_args(sending)
     let hidden: Vec<Vec<u8>> = if o.secluded ?? false { split_secluded(mut args) } else { Vec.new() }
     let there: Vec<Vec<u8>> = [b".".to_vec()]

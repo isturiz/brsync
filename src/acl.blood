@@ -222,7 +222,7 @@ pub fn AclStore.add(mut s: AclStore, move a: Acl) -> u64 {
     s.lists.len() - 1
 }
 
-pub fn AclStore.write(mut s: AclStore, mut c: Conn, at: u64) needs { std.os.Libc } fails { Fault } {
+pub fn AclStore.write(mut s: AclStore, mut c: Conn, at: u64, named: bool) needs { std.os.Libc, Accounts } fails { Fault } {
     if s.sent[at] is .Some(number) { return c.write_varint(number + 1)? }
     s.sent[at] = .Some(s.count)
     s.count += 1
@@ -238,14 +238,18 @@ pub fn AclStore.write(mut s: AclStore, mut c: Conn, at: u64) needs { std.os.Libc
     if a.other is .Some(p) { c.write_u8(p)? }
     if a.names.is_empty() { return }
     c.write_varint(a.names.len().to_i32())?
-    // The names of these ids go with those of the owners, after the list of files.
+    // The names of these ids go with those of the owners after the list of files, or here when the
+    // list comes in pieces.
     for n in a.names {
+        let name: Vec<u8> = if named { Accounts.name_of(if n.user { .User } else { .Group }, n.id) ?? Vec.new() } else { Vec.new() }
+        let given: bool = !name.is_empty() && name.len() <= 255
         c.write_varint(n.id.to_i32())?
-        c.write_varint((n.perms.to_i32() << 2) | (if n.user { 2 } else { 0 }))?
+        c.write_varint((n.perms.to_i32() << 2) | (if n.user { 2 } else { 0 }) | (if given { 1 } else { 0 }))?
+        if given { c.write_u8(name.len().to_u8())?; c.write(name)? }
     }
 }
 
-pub fn AclStore.read(mut s: AclStore, mut c: Conn) -> u64 needs { std.os.Libc } fails { Fault } {
+pub fn AclStore.read(mut s: AclStore, mut c: Conn, mut users: Map<u32, Vec<u8>>, mut groups: Map<u32, Vec<u8>>) -> u64 needs { std.os.Libc } fails { Fault } {
     let number: i32 = c.read_varint()?
     if number < 0 || number.to_u64() > s.lists.len() { fail Fault.stream("access list number $number, which wasn't sent") }
     if number > 0 { return number.to_u64() - 1 }
@@ -261,8 +265,11 @@ pub fn AclStore.read(mut s: AclStore, mut c: Conn) -> u64 needs { std.os.Libc } 
         for _ in 0..count {
             let id: u32 = c.read_varint()?.to_u32()
             let bits: i32 = c.read_varint()?
-            // Only a sender that recurses as it goes puts names here.
-            if bits & 1 != 0 { let len: u64 = c.read_u8()?.to_u64(); let _ = c.take(len)? }
+            if bits & 1 != 0 {
+                let len: u64 = c.read_u8()?.to_u64()
+                let name: Vec<u8> = c.take(len)?.to_vec()
+                if bits & 2 != 0 { users.insert(id, move name) } else { groups.insert(id, move name) }
+            }
             a.names.push(AclName { id, user: bits & 2 != 0, perms: ((bits >> 2) & 7).to_u8() })
         }
     }
@@ -271,16 +278,16 @@ pub fn AclStore.read(mut s: AclStore, mut c: Conn) -> u64 needs { std.os.Libc } 
     s.lists.len() - 1
 }
 
-/// The ids of one kind in every list.
-pub fn AclStore.ids(s: AclStore, kind: IdKind) -> Vec<u32> {
+/// The ids of one kind in the lists from number `from` on.
+pub fn AclStore.ids(s: AclStore, kind: IdKind, from: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    for a in s.lists { for n in a.names { if n.user == (kind is .User) { out.push(n.id) } } }
+    for a in s.lists[from..s.lists.len()] { for n in a.names { if n.user == (kind is .User) { out.push(n.id) } } }
     out
 }
 
-/// Replaces ids of the sender with ours.
-pub fn AclStore.translate(mut s: AclStore, kind: IdKind, here: Map<u32, u32>) {
-    for i in 0..s.lists.len() {
+/// Replaces ids of the sender with ours, in the lists from number `from` on.
+pub fn AclStore.translate(mut s: AclStore, kind: IdKind, here: Map<u32, u32>, from: u64) {
+    for i in from..s.lists.len() {
         for k in 0..s.lists[i].names.len() {
             if s.lists[i].names[k].user != (kind is .User) { continue }
             if here.lookup(s.lists[i].names[k].id) is .Some(id) { s.lists[i].names[k].id = id }
@@ -294,8 +301,8 @@ pub struct AclStores { pub access: AclStore, pub default: AclStore }
 pub fn AclStores.new() -> AclStores { AclStores { access: AclStore.new(), default: AclStore.new() } }
 
 /// Every id of one kind, for the names that go with them.
-pub fn AclStores.ids(s: AclStores, kind: IdKind) -> Vec<u32> {
-    let out: Vec<u32> = s.access.ids(kind)
-    out.append_move(s.default.ids(kind))
+pub fn AclStores.ids(s: AclStores, kind: IdKind, from: (u64, u64)) -> Vec<u32> {
+    let out: Vec<u32> = s.access.ids(kind, from.0)
+    out.append_move(s.default.ids(kind, from.1))
     out
 }

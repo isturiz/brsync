@@ -165,26 +165,32 @@ pub fn mapped_id(rules: Vec<IdRule>, id: u32, name: [u8]) -> Option<u32> {
     .None
 }
 
-/// Gives every entry the number its owner or group has here: by the user's map first, then by
-/// name, and by number when neither knows it.
-///
-/// `owners` is false when the list keeps its ids and only `more`, the ones in access control
-/// lists, are wanted. Answers what became of each id.
-pub fn settle_ids(
-    mut c: Conn, mut list: Vec<Entry>, kind: IdKind, names: Map<u32, Vec<u8>>, map: str, owners: bool, more: Vec<u32>,
-) -> Map<u32, u32> needs { std.os.Libc, Accounts } fails { Fault } {
+/// Finds the numbers that owners or groups have here: by the user's map first, then by name, and
+/// by number when neither knows it.
+pub struct IdSettler {
+    kind: IdKind
+    rules: Vec<IdRule>
+    known: Map<u32, u32>
+}
+
+pub fn IdSettler.new(mut c: Conn, kind: IdKind, map: str) -> IdSettler needs { std.os.Libc, Accounts } fails { Fault } {
     let (rules, unknown) = parse_id_map(kind, map)?
     for u in unknown { warn(mut c, "Unknown ${if kind is .User { "--usermap" } else { "--groupmap" }} name on receiver: $u")? }
-    let known: Map<u32, u32> = Map.new()
-    if rules.is_empty() && names.is_empty() { return known }
+    IdSettler { kind, rules, known: Map.new() }
+}
+
+/// Gives every entry its number here. `owners` is false when the list keeps its ids and only `more`,
+/// the ones in access control lists, are wanted. Answers what became of each id so far.
+pub fn IdSettler.settle(mut s: IdSettler, mut list: Vec<Entry>, names: Map<u32, Vec<u8>>, owners: bool, more: Vec<u32>) -> Map<u32, u32> needs { Accounts } {
+    if s.rules.is_empty() && names.is_empty() { return s.known.clone() }
     if owners {
         for i in 0..list.len() {
-            let here: u32 = id_here(mut known, kind, rules, names, if kind is .User { list[i].uid } else { list[i].gid })
-            if kind is .User { list[i].uid = here } else { list[i].gid = here }
+            let here: u32 = id_here(mut s.known, s.kind, s.rules, names, if s.kind is .User { list[i].uid } else { list[i].gid })
+            if s.kind is .User { list[i].uid = here } else { list[i].gid = here }
         }
     }
-    for id in more { let _ = id_here(mut known, kind, rules, names, id) }
-    known
+    for id in more { let _ = id_here(mut s.known, s.kind, s.rules, names, id) }
+    s.known.clone()
 }
 
 priv fn id_here(mut known: Map<u32, u32>, kind: IdKind, rules: Vec<IdRule>, names: Map<u32, Vec<u8>>, id: u32) -> u32 needs { Accounts } {

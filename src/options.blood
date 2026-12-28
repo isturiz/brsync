@@ -141,6 +141,10 @@ pub struct Options {
     pub iconv: Option<Vec<u8>>
     /// Make no devices, pipes or sockets here.
     pub drop_nodes: bool
+    /// Build the whole list before copying anything.
+    pub whole_list: bool
+    /// This client offers to get or send the list in pieces.
+    pub in_pieces: bool
     /// Both sides are here.
     pub local: bool
     /// Times this many seconds apart count as equal.
@@ -249,7 +253,7 @@ pub fn Options.new() -> Options {
         munge_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
-        old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, local: false, iconv: .None, modify_window: 0,
+        old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, whole_list: false, in_pieces: false, local: false, iconv: .None, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
@@ -275,6 +279,7 @@ usage: brsync [OPTION]... SRC... DEST
 What to copy
   -a, --archive            same as -rlptgoD
   -r, --recursive          descend into directories
+      --no-inc-recursive   read all of them before copying anything
   -d, --dirs               copy directories without descending
   -R, --relative           keep the whole source path
       --no-implied-dirs    without the attributes of the directories on the way
@@ -588,7 +593,7 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         // the shell drops standard error. The client puts them where its user wants.
         "msgs2stderr" => if !o.server { o.all_to_stderr = on },
         // Defaults of ours, or hints that change nothing on the wire.
-        "inc-recursive" | "i-r" => return !on,
+        "inc-recursive" | "i-r" => o.whole_list = !on,
         "blocking-io" => {},
         _ => return false,
     }
@@ -976,6 +981,12 @@ pub fn Options.local_args(o: Options) -> Vec<Vec<u8>> {
     out
 }
 
+/// Whether the list can come in pieces, while files are copied. Some options need all of it first.
+pub fn Options.may_recurse_in_pieces(o: Options) -> bool {
+    o.recursive && !o.whole_list && !(o.delete is .Before) && !(o.delete is .After) && !o.delay_updates && !o.prune_empty
+        && (o.iconv ?? Vec.new()).is_empty()
+}
+
 /// Whether files may be reached through symlinks on the sending side.
 pub fn Options.follows_links(o: Options) -> bool { o.copy_links || o.copy_unsafe_links || o.copy_dirlinks }
 
@@ -1020,9 +1031,9 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.backup { short.push_byte('b') }
     if o.compress { short.push_byte('z') }
     // L: symlinks can take times. s: their targets can be converted. f: read errors travel in the file list. C: the seed goes
-    // before the data in block checksums. v: checksums are negotiated. Nothing here asks for
-    // incremental recursion.
-    if o.protocol >= 30 { short.push_str("e.LsfxCv") }
+    // before the data in block checksums. v: checksums are negotiated. i: the list may come in
+    // pieces.
+    if o.protocol >= 30 { short.push_str(if o.in_pieces { "e.iLsfxCv" } else { "e.LsfxCv" }) }
     if short.len() > 1 { out.push(short.into_vec()) }
     // Beside the first ones, so that it's known when the others arrive with -s.
     if o.iconv is .Some(spec) && !spec.is_empty() { out.push(join_bytes(b"--iconv=", remote_charset(spec))) }

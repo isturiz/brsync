@@ -50,11 +50,25 @@ test "a tree becomes a list" {
         o.filter.add_pattern(false, b"*.o")
         let c = Conn.new(-1, -1)
         let root: str = tmp.join("src/")?
-        let w = walk_sources(mut c, mut o, [std.bytes.of_str(root)], [], .Md5)?
+        let w = Walker.start(mut c, mut o, [std.bytes.of_str(root)], [], .Md5)?
         sort_list(mut w.list, 31)
         assert std.text.join([shown(e.name) for e in w.list], " ") == ". a a2 d d/b d/e d/e/c"
         assert w.list[1].hard.is_some() && w.list[1].hard == w.list[2].hard && w.list[4].hard.is_none()
         assert w.io_error == 0 && w.list[0].top && w.list[3].content
+
+        // In pieces, a directory only brings what's directly in it.
+        let whole: Vec<Entry> = std.mem.take(mut w.list)
+        c.recurses = true
+        let q = Walker.start(mut c, mut o, [std.bytes.of_str(root)], [], .Md5)?
+        sort_list(mut q.list, 31)
+        assert std.text.join([shown(e.name) for e in q.list], " ") == ". a a2 d"
+        let tree: Tree = q.bases[0].open(o)?
+        defer Tree.close(move tree)
+        q.next_piece(mut c, mut o, mut tree, whole[3])?
+        assert std.text.join([shown(e.name) for e in q.list[4..q.list.len()]], " ") == "d/b d/e" || std.text.join([shown(e.name) for e in q.list[4..q.list.len()]], " ") == "d/e d/b"
+        let size: u64 = q.list.len()
+        q.next_piece(mut c, mut o, mut tree, whole[3])?
+        assert q.list.len() == size
     }
 }
 

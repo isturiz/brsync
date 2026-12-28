@@ -241,6 +241,8 @@ pub fn run_client(mut o: Options) -> u8
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
         if dest is .Local { path } { far_paths.push(path.clone()) }
     }
+    o.sender = sending
+    o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in paths]))
     let args: Vec<Vec<u8>> = o.server_args(sending)
     if !(far is .Shell) {
         // Before the ones meant for the other side alone, which have the last word.
@@ -524,6 +526,7 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
         c.debug = o.debug
         c.max_alloc = o.max_alloc
         c.log.setup(o)
+        o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in paths]))
         let seeding: Seeding = handshake(mut c, o, greeted)?
         if refusal != "" { fail Fault.new(EXIT_SYNTAX, refusal) }
         if sending {

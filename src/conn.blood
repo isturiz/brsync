@@ -67,6 +67,10 @@ pub struct Conn {
     /// each file of the sorted list, and `ours` the other way round.
     pub theirs: Vec<i32>
     pub ours: Vec<i32>
+    /// The list comes in pieces, one for each directory, while files are already on their way.
+    pub recurses: bool
+    /// Files the other side was asked for and can't send.
+    pub unsent: Vec<i32>
     /// The targets of symlinks are converted too.
     pub converts_targets: bool
     /// The flags of a list entry are one variable-length number.
@@ -139,6 +143,8 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         protocol: PROTOCOL_MAX,
         theirs: Vec.new(),
         ours: Vec.new(),
+        recurses: false,
+        unsent: Vec.new(),
         converts_targets: false,
         varint_flags: false,
         timeout_ms: -1,
@@ -246,6 +252,22 @@ pub fn Conn.number_in(c: Conn, ndx: i32) -> i32 { if c.ours.is_empty() { ndx } e
 /// Records what has arrived and nobody has read.
 pub fn Conn.tape_unread(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     c.tape.record(c.input.view_range(c.input_at, c.input.len()).to_vec())?
+}
+
+/// Numbers the entries of another piece of the list. Between two pieces there's one number more. It
+/// stands for `dir`, the directory of the second one. So does the one before the first piece, if
+/// that brings the root.
+pub fn Conn.number_piece(mut c: Conn, dir: Option<u64>, count: u64) {
+    let between: u64 = c.ours.len()
+    c.ours.push(-1)
+    for _ in 0..count {
+        c.theirs.push(c.ours.len().to_i32())
+        c.ours.push(c.theirs.len().to_i32() - 1)
+    }
+    if dir is .Some(d) {
+        c.ours[between] = d.to_i32()
+        c.theirs[d] = between.to_i32()
+    }
 }
 
 pub fn Conn.start_mux_out(mut c: Conn) { c.mux_out = true }
@@ -526,10 +548,12 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
             let dir: bool = body[body.len() - 1] == 0
             c.tell_deletion(if dir { body[0..body.len() - 1] } else { body }, if dir { S_IFDIR } else { S_IFREG })
         }
+    } else if tag == MSG_NO_SEND {
+        c.unsent.push(message_number(body))
     } else if tag == MSG_SUCCESS {
         c.confirmed.push(message_number(body))
     }
-    // MSG_LOG, MSG_NOOP, MSG_REDO, MSG_NO_SEND and MSG_IO_TIMEOUT need no answer: the phases
+    // MSG_LOG, MSG_NOOP, MSG_REDO and MSG_IO_TIMEOUT need no answer: the phases
     // already account for files that never arrive.
 }
 

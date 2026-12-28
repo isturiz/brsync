@@ -10,21 +10,22 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         else if o.awaits_names() { receive_from_names(mut c, if o.secluded ?? false { codec } else { .None })? }
         else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
-    let w: Walked = walk_sources(mut c, mut o, paths, names, seeding.kind)?
+    let w: Walker = Walker.start(mut c, mut o, paths, names, seeding.kind)?
+    let mask: u32 = current_umask()
     if !o.server && !o.chmod.is_empty() {
-        let mask: u32 = current_umask()
         for i in 0..w.list.len() { w.list[i].mode = change_mode(o.chmod, w.list[i].mode, mask) }
     }
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
     c.start_tape(o, seeding)?
+    let writer = ListWriter.new(c.recurses)
     if codec is .Some(n) {
         let wired: Vec<Entry> = n.send(mut c, mut w.list, mut w.io_error)?
-        send_list(mut c, wired, f, w.io_error, mut w.extras)?
-    } else { send_list(mut c, w.list, f, w.io_error, mut w.extras)? }
-    if f.ids_by_name {
-        if f.uid || f.acls { send_names(mut c, w.list, .User, f.uid, w.extras.acls.ids(.User))? }
-        if f.gid || f.acls { send_names(mut c, w.list, .Group, f.gid, w.extras.acls.ids(.Group))? }
+        writer.send(mut c, wired, 0, f, w.io_error, mut w.extras)?
+    } else { writer.send(mut c, w.list, 0, f, w.io_error, mut w.extras)? }
+    if f.ids_by_name && !c.recurses {
+        if f.uid || f.acls { send_names(mut c, w.list, .User, f.uid, w.extras.acls.ids(.User, (0, 0)))? }
+        if f.gid || f.acls { send_names(mut c, w.list, .Group, f.gid, w.extras.acls.ids(.Group, (0, 0)))? }
     }
     if c.protocol < 30 { c.write_i32(w.io_error)? }
     c.flush()?
@@ -40,7 +41,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     for base in w.bases {
         let opened: Result<Tree, std.os.Errno> = try base.open(o)
         match move opened {
-            .Ok(t) => trees.push_linear(move t),
+            .Ok(t) => { t.report_links = true; trees.push_linear(move t) },
             // The walk already complained, and no entry has this base.
             .Err(_) => trees.push_linear(try { Tree.open(b".")? } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't open the current directory", e) }),
         }
@@ -50,9 +51,48 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     let out = TokenWriter.new(seeding.zip, o.compress_level)
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
+    // Whatever is asked for again arrived damaged.
+    let sent: std.Set<i32> = std.Set.new()
+    let p = Pieces { ends: [w.list.len()], done: 0, now: 0, dirs: 0, stack: Vec.new() }
+    if c.recurses {
+        c.number_piece(root_of(w.list), w.list.len())
+        p.line_up(w.list, 0)
+        if p.stack.is_empty() { c.write_ndx(NDX_LAST_PIECE)? }
+    }
     loop {
+        // Look into more directories while the other side is busy with what it has.
+        while c.recurses && !p.stack.is_empty() && p.ahead(w.list.len()) < LOOK_AHEAD && !c.has(1)? {
+            let (dir, number) = p.stack.pop() ?? break
+            let from: u64 = w.list.len()
+            let e: Entry = w.list[dir].clone()
+            w.io_error = 0
+            // The piece is sorted by itself.
+            let before: Vec<Entry> = std.mem.take(mut w.list)
+            w.next_piece(mut c, mut o, mut trees[e.root], e)?
+            if !o.server && !o.chmod.is_empty() { for i in 0..w.list.len() { w.list[i].mode = change_mode(o.chmod, w.list[i].mode, mask) } }
+            sort_list(mut w.list, c.protocol)
+            count_totals(w.list, mut totals)
+            before.append_move(std.mem.take(mut w.list))
+            w.list = move before
+            c.write_ndx(NDX_PIECE - number)?
+            writer.send(mut c, w.list, from, f, w.io_error, mut w.extras)?
+            c.io_error = c.io_error | w.io_error
+            c.number_piece(.Some(dir), w.list.len() - from)
+            c.progress.total_files = w.list.len()
+            c.progress.total_size = totals.size.to_u64()
+            p.ends.push(w.list.len())
+            p.line_up(w.list, from)
+            if p.stack.is_empty() { c.write_ndx(NDX_LAST_PIECE)? }
+        }
         remove_confirmed(mut c, o, w.list, mut trees)?
         let item: Item = read_item(mut c, w.list.len())?
+        // The other side is done with a piece, and it isn't the last.
+        if item.ndx == NDX_DONE && c.recurses && p.done + 1 < p.ends.len() {
+            remove_confirmed(mut c, o, w.list, mut trees)?
+            p.forget(mut w.list)
+            c.write_ndx(NDX_DONE)?
+            continue
+        }
         if item.ndx == NDX_DONE {
             phase += 1
             if phase > last_phase { break }
@@ -60,6 +100,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             continue
         }
         let e: Entry = w.list[item.ndx.to_u64()]
+        while p.now + 1 < p.ends.len() && item.ndx.to_u64() >= p.ends[p.now] { p.now += 1 }
         if item.flags & ITEM_NEW != 0 { totals.created.add(e.mode) }
         let asks: bool = o.xattrs && (!o.dry_run || o.only_batch) && item.flags & ITEM_XATTR != 0
         if asks { item.wants = read_wants(mut c)? }
@@ -79,7 +120,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             continue
         }
         // Files asked for again are sent the ordinary way.
-        let append: Append = if phase > 0 { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
+        let again: bool = phase > 0 || !sent.insert(item.ndx)
+        let append: Append = if again { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
         let sums: Sums = read_sums(mut c, seeding.kind.len(), !(append is .Off))?
         let trouble: i32 = try {
             let dir = trees[e.root].parent(e.name)?
@@ -122,7 +164,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             }
             if c.protocol >= 30 {
                 let body = std.bytes.Bytes.new()
-                put_i32(mut body, item.ndx)
+                put_i32(mut body, c.number_out(item.ndx))
                 c.write_message(MSG_NO_SEND, body)?
             }
         }
@@ -162,13 +204,59 @@ pub fn warn(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
     if c.is_server { c.write_message(MSG_WARNING, line)? } else { c.log.protest(line) }
 }
 
+/// How many files to list beyond the piece that the other side is at.
+priv const LOOK_AHEAD: u64 = 5000
+
+/// How far the pieces of the list have got.
+priv struct Pieces {
+    /// Where each one ends in the list.
+    ends: Vec<u64>
+    /// How many the other side is done with, and the one it last asked for a file of.
+    done: u64
+    now: u64
+    /// Every directory gets a number, and later a piece. The next one is at the end.
+    dirs: i32
+    stack: Vec<(u64, i32)>
+}
+
+/// Numbers the directories from entry `from` on, and puts them before the ones that wait.
+priv fn Pieces.line_up(mut p: Pieces, list: Vec<Entry>, from: u64) {
+    let found: Vec<(u64, i32)> = []
+    for i in from..list.len() {
+        if !is_dir(list[i].mode) { continue }
+        // The root's contents are in the first piece, with it.
+        if !list[i].is_root() { found.push((i, p.dirs)) }
+        p.dirs += 1
+    }
+    found.reverse()
+    p.stack.append_move(move found)
+}
+
+/// How many files the other side has yet to get to. At least one piece is always ahead: until it
+/// arrives, it doesn't say that it's done with the one before.
+priv fn Pieces.ahead(p: Pieces, total: u64) -> u64 { total - p.ends[std.num.max(p.now, p.done)] }
+
+/// Frees what the entries of the oldest piece hold.
+priv fn Pieces.forget(mut p: Pieces, mut list: Vec<Entry>) {
+    let from: u64 = if p.done == 0 { 0 } else { p.ends[p.done - 1] }
+    for i in from..p.ends[p.done] {
+        // A directory whose piece is still to come needs its name.
+        if is_dir(list[i].mode) { continue }
+        list[i].name = Vec.new()
+        list[i].target = Vec.new()
+    }
+    p.done += 1
+}
+
 /// `--remove-source-files`: deletes what the receiver says it has.
 priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: Vec<Tree>) needs { std.os.Libc } fails { Fault } {
     if c.confirmed.is_empty() { return }
     let done: Vec<i32> = std.mem.take(mut c.confirmed)
     if !o.remove_source || o.dry_run { return }
-    for ndx in done {
-        if ndx < 0 || ndx.to_u64() >= list.len() { continue }
+    for number in done {
+        if number < 0 || number.to_u64() >= (if c.recurses { c.ours.len() } else { list.len() }) { continue }
+        let ndx: i32 = c.number_in(number)
+        if ndx < 0 { continue }
         let e: Entry = list[ndx.to_u64()]
         if is_dir(e.mode) { continue }
         try {

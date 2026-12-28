@@ -179,7 +179,6 @@ pub fn read_batch_head(mut c: Conn, mut o: Options) -> Seeding needs { std.os.Li
     let seed_first: bool = false
     if c.protocol >= 30 {
         let abilities: i32 = c.read_varint()?
-        if abilities & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_UNSUPPORTED, "this batch was written with incremental recursion, which isn't supported: write it with --no-inc-recursive") }
         seed_first = c.use_abilities(abilities)
     }
     for (bit, name, short) in [

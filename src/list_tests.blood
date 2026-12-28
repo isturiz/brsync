@@ -53,7 +53,7 @@ test "the order is a total order" (seed: u64) {
 }
 
 test "a list survives the wire in every protocol" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix, std.Unsafe } { provide { Accounts.Live } {
         for protocol in [27i32, 28, 29, 30, 31] {
             for digest in [0u64, 8, 16] {
                 let f = Fields {
@@ -65,28 +65,83 @@ test "a list survives the wire in every protocol" {
                 out.protocol = protocol
                 out.varint_flags = protocol == 31 && digest == 8
                 let store = Extras.new()
-                send_list(mut out, list, f, 0, mut store)?
+                let writer = ListWriter.new(false)
+                writer.send(mut out, list, 0, f, 0, mut store)?
                 let back = Conn.over(out.queued())
                 back.protocol = protocol
                 back.varint_flags = out.varint_flags
-                let got = receive_list(mut back, f)?
-                assert got.list.len() == list.len()
+                let reader = ListReader.new(false)
+                let theirs = Extras { xattrs: XattrStore.new(), acls: AclStores.new() }
+                let (got, _) = reader.next(mut back, f, mut theirs)?
+                assert got.len() == list.len()
                 for i in 0..list.len() {
                     let a: Entry = list[i]
-                    let b: Entry = got.list[i]
+                    let b: Entry = got[i]
                     assert a.name == b.name && a.mode == b.mode && a.size == b.size
                     assert a.mtime == b.mtime && a.nsec == b.nsec && (is_dir(a.mode) || protocol < 30 || a.atime == b.atime) && a.uid == b.uid && a.gid == b.gid
                     assert a.target == b.target
                     if a.hard.is_some() { assert b.hard.is_some() }
                 }
-                assert got.list[3].hard == got.list[7].hard
+                assert got[3].hard == got[7].hard
                 assert !back.has(1)?
             }
         }
-    }
+    } }
 }
 
 test "names that climb out are refused" {
     for bad in ["..", "../x", "a/../b", "a/..", "/etc/passwd", ""] { assert (try check_name(bad)).is_err() }
     for good in ["a", "a..b", "..a/b", "a/b.."] { assert (try check_name(good)).is_ok() }
+}
+
+test "a list survives in pieces, with links between them" {
+    provide { std.os.Libc, Posix, std.Unsafe } { provide { Accounts.Live } {
+        let f = Fields {
+            uid: true, gid: true, devices: false, specials: false, links: true, hard: true, xattrs: false, acls: false, atimes: false, crtimes: false,
+            digest: 0, ids_by_name: true,
+        }
+        let out = Conn.new(-1, -1)
+        out.varint_flags = true
+        let list: Vec<Entry> = []
+        let writer = ListWriter.new(true)
+        let store = Extras.new()
+        let pieces: Vec<str> = [". f d", "d/g d/h", "d/h/i d/h/j"]
+        for piece in pieces {
+            let from: u64 = list.len()
+            for word in piece.split(" ") {
+                let name: str = word.clone()
+                let e = Entry.new(std.bytes.of_str(name), meta_of(if name == "." || name == "d" || name == "d/h" { S_IFDIR | 0o755 } else { S_IFREG | 0o644 }, 7, 1_700_000_000))
+                e.uid = 0
+                if name == "f" || name == "d/g" || name == "d/h/j" { e.hard = .Some(9) }
+                if name == "d/h/i" { e.size = 8 }
+                list.push(move e)
+            }
+            writer.send(mut out, list, from, f, if from == 0 { 1 } else { 0 }, mut store)?
+        }
+        let back = Conn.over(out.queued())
+        back.varint_flags = true
+        let reader = ListReader.new(true)
+        let theirs = Extras { xattrs: XattrStore.new(), acls: AclStores.new() }
+        let got: Vec<Entry> = []
+        for k in 0u64..3 {
+            let (part, io_error) = reader.next(mut back, f, mut theirs)?
+            assert io_error == (if k == 0 { 1 } else { 0 })
+            got.append_move(move part)
+        }
+        assert !back.has(1)? && got.len() == list.len()
+        for i in 0..got.len() { assert got[i].name == list[i].name && got[i].mode == list[i].mode && got[i].size == list[i].size && got[i].uid == 0 }
+        // The first name has number 2: the root is 1.
+        for i in [1u64, 3, 6] { assert got[i].hard == Option.Some(2) }
+        assert got[4].hard.is_none()
+    } }
+}
+
+test "between two pieces there's a number for the directory" {
+    let c = Conn.new(-1, -1)
+    c.number_piece(.Some(0), 3)
+    c.number_piece(.Some(2), 2)
+    c.number_piece(.Some(4), 0)
+    assert c.ours == [0, 0, 1, 2, 2, 3, 4, 4]
+    assert c.theirs == [0, 2, 4, 5, 7]
+    for i in 0i32..5 { assert c.number_in(c.number_out(i)) == i }
 }

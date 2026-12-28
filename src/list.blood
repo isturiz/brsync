@@ -98,6 +98,9 @@ pub fn sort_list(mut list: Vec<Entry>, protocol: i32) {
     }
 }
 
+/// Where the root is in a sorted list, if it's there.
+pub fn root_of(list: Vec<Entry>) -> Option<u64> { list.find_index({ e => e.is_root() && !e.skipped }) }
+
 // ---- wire
 
 priv const X_TOP_DIR: u32 = 1
@@ -181,19 +184,39 @@ pub fn Extras.new() -> Extras {
     x
 }
 
-pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32, mut extras: Extras) needs { std.os.Libc } fails { Fault } {
-    let last = Last { name: Vec.new() }
-    // For protocol 30 on: which entry was the first name of each file.
-    let firsts: Map<u64, i32> = Map.new()
-    for i in 0..list.len() {
-        send_entry(mut c, list[i], i.to_i32(), f, mut last, mut firsts)?
+/// What carries over from one piece of the list to the next.
+///
+/// With incremental recursion every directory has a piece of its own, and the names of users and
+/// groups go with the first entry that has them. Otherwise there's one piece, and they follow it.
+pub struct ListWriter {
+    priv last: Last
+    /// For protocol 30 on: which entry was the first name of each file.
+    priv firsts: Map<u64, i32>
+    /// The number of the first entry of the next piece.
+    priv start: i32
+    priv in_pieces: bool
+    priv users: std.Set<u32>
+    priv groups: std.Set<u32>
+}
+
+pub fn ListWriter.new(in_pieces: bool) -> ListWriter {
+    ListWriter { last: Last { name: Vec.new() }, firsts: Map.new(), start: if in_pieces { 1 } else { 0 }, in_pieces, users: std.Set.new(), groups: std.Set.new() }
+}
+
+/// Sends the entries of `list` from `from` on.
+pub fn ListWriter.send(mut w: ListWriter, mut c: Conn, list: Vec<Entry>, from: u64, f: Fields, io_error: i32, mut extras: Extras) needs { std.os.Libc, Accounts } fails { Fault } {
+    for i in from..list.len() {
+        w.send_entry(mut c, list[i], w.start + (i - from).to_i32(), f)?
         if f.acls && !is_link(list[i].mode) {
             let (access, default) = list[i].acls ?? (0, 0)
-            extras.acls.access.write(mut c, access)?
-            if is_dir(list[i].mode) { extras.acls.default.write(mut c, default)? }
+            let named: bool = w.in_pieces && f.ids_by_name
+            extras.acls.access.write(mut c, access, named)?
+            if is_dir(list[i].mode) { extras.acls.default.write(mut c, default, named)? }
         }
         if f.xattrs { extras.xattrs.write(mut c, list[i].xattrs ?? 0)? }
     }
+    // The number between two pieces stands for the directory of the second.
+    w.start += (list.len() - from).to_i32() + 1
     if c.varint_flags {
         c.write_varint(0)?
         c.write_varint(io_error)?
@@ -210,9 +233,15 @@ pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32, mut ex
     }
 }
 
-priv fn send_entry(
-    mut c: Conn, e: Entry, index: i32, f: Fields, mut last: Last, mut firsts: Map<u64, i32>,
-) needs { std.os.Libc } fails { Fault } {
+/// The name to send with an id that hasn't been sent yet.
+priv fn ListWriter.name_for(mut w: ListWriter, f: Fields, kind: IdKind, id: u32) -> Option<Vec<u8>> needs { Accounts } {
+    if !w.in_pieces || !f.ids_by_name { return .None }
+    if !(if kind is .User { w.users.insert(id) } else { w.groups.insert(id) }) { return .None }
+    let name: Vec<u8> = Accounts.name_of(kind, id) ?? return .None
+    if name.is_empty() || name.len() > 255 { .None } else { .Some(move name) }
+}
+
+priv fn ListWriter.send_entry(mut w: ListWriter, mut c: Conn, e: Entry, index: i32, f: Fields) needs { std.os.Libc, Accounts } fails { Fault } {
     let modern: bool = c.protocol >= 30
     let flags: u32 = 0
     if is_dir(e.mode) {
@@ -222,17 +251,19 @@ priv fn send_entry(
             flags = X_TOP_DIR
         }
     }
-    if e.mode == last.mode { flags = flags | X_SAME_MODE }
-    if e.mtime == last.mtime { flags = flags | X_SAME_TIME }
+    if e.mode == w.last.mode { flags = flags | X_SAME_MODE }
+    if e.mtime == w.last.mtime { flags = flags | X_SAME_TIME }
     if c.protocol >= 31 && e.nsec != 0 { flags = flags | X_NSEC }
     let atime: bool = f.atimes && !is_dir(e.mode)
-    if atime && e.atime == last.atime { flags = flags | X_SAME_ATIME }
+    if atime && e.atime == w.last.atime { flags = flags | X_SAME_ATIME }
     if f.crtimes && e.birth == e.mtime { flags = flags | X_BIRTH_IS_MTIME }
-    if f.uid && e.uid == last.uid { flags = flags | X_SAME_UID }
-    if f.gid && e.gid == last.gid { flags = flags | X_SAME_GID }
+    // The first entry brings the names of its owner and group, even if that's root.
+    let first_one: bool = w.in_pieces && w.last.name.is_empty()
+    if f.uid && e.uid == w.last.uid && !first_one { flags = flags | X_SAME_UID }
+    if f.gid && e.gid == w.last.gid && !first_one { flags = flags | X_SAME_GID }
     let rdev: bool = f.has_rdev(e.mode, c.protocol)
     if rdev && c.protocol >= 28 {
-        if e.major == last.major || is_special(e.mode) { flags = flags | X_SAME_MAJOR }
+        if e.major == w.last.major || is_special(e.mode) { flags = flags | X_SAME_MAJOR }
         if !modern && e.minor <= 255 { flags = flags | X_MINOR_8_OLD }
     }
     let first: Option<i32> = .None
@@ -242,16 +273,20 @@ priv fn send_entry(
     if hard is .Some(id) {
         flags = flags | X_HARD
         if modern {
-            first = firsts.lookup(id)
-            if first.is_none() { flags = flags | X_HARD_FIRST; firsts.insert(id, index) }
-        } else if last.dev == HARD_DEV {
+            first = w.firsts.lookup(id)
+            if first.is_none() { flags = flags | X_HARD_FIRST; w.firsts.insert(id, index) }
+        } else if w.last.dev == HARD_DEV {
             flags = flags | X_SAME_DEV_OLD
         }
     }
-    let shared: u64 = std.num.min(std.bytes.common_prefix_len(last.name, e.name), 255)
+    let shared: u64 = std.num.min(std.bytes.common_prefix_len(w.last.name, e.name), 255)
     let rest: u64 = e.name.len() - shared
     if shared > 0 { flags = flags | X_SAME_NAME }
     if rest > 255 { flags = flags | X_LONG_NAME }
+    let user: Option<Vec<u8>> = if f.uid && flags & X_SAME_UID == 0 { w.name_for(f, .User, e.uid) } else { .None }
+    let group: Option<Vec<u8>> = if f.gid && flags & X_SAME_GID == 0 { w.name_for(f, .Group, e.gid) } else { .None }
+    if user.is_some() { flags = flags | X_UID_NAME }
+    if group.is_some() { flags = flags | X_GID_NAME }
 
     // A zero byte ends the list, so an entry's flags are never zero.
     if c.varint_flags {
@@ -271,15 +306,16 @@ priv fn send_entry(
     if flags & X_SAME_NAME != 0 { c.write_u8(shared.to_u8())? }
     if flags & X_LONG_NAME != 0 { c.write_number(rest.to_i32())? } else { c.write_u8(rest.to_u8())? }
     c.write(e.name[shared..e.name.len()])?
-    last.name = e.name.clone()
-    last.mode = e.mode
-    last.mtime = e.mtime
-    if atime { last.atime = e.atime }
-    if f.uid { last.uid = e.uid }
-    if f.gid { last.gid = e.gid }
+    w.last.name = e.name.clone()
+    w.last.mode = e.mode
+    w.last.mtime = e.mtime
+    if atime { w.last.atime = e.atime }
+    if f.uid { w.last.uid = e.uid }
+    if f.gid { w.last.gid = e.gid }
     if first is .Some(at) {
         c.write_varlong(at.to_i64(), 1)?
-        return
+        // The rest is known, unless it went with an earlier piece.
+        if at >= w.start { return }
     }
     c.write_varlong(e.size, 3)?
     if flags & X_SAME_TIME == 0 {
@@ -290,12 +326,14 @@ priv fn send_entry(
     if flags & X_SAME_MODE == 0 { c.write_i32(e.mode.to_i32())? }
     if atime && flags & X_SAME_ATIME == 0 { c.write_prefixed(e.atime, 4)? }
     if f.uid && flags & X_SAME_UID == 0 { c.write_number(e.uid.to_i32())? }
+    if user is .Some(name) { c.write_u8(name.len().to_u8())?; c.write(name)? }
     if f.gid && flags & X_SAME_GID == 0 { c.write_number(e.gid.to_i32())? }
+    if group is .Some(name) { c.write_u8(name.len().to_u8())?; c.write(name)? }
     if rdev {
         if c.protocol < 28 {
             c.write_i32(((e.minor & 0xff) | ((e.major & 0xfff) << 8) | ((e.minor & 0xf_ff00) << 12)).to_i32())?
         } else {
-            if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())?; last.major = e.major }
+            if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())?; w.last.major = e.major }
             if !modern && flags & X_MINOR_8_OLD != 0 { c.write_u8(e.minor.to_u8())? }
             else { c.write_number(e.minor.to_i32())? }
         }
@@ -306,7 +344,7 @@ priv fn send_entry(
     }
     if !modern {
         if hard is .Some(id) {
-            if flags & X_SAME_DEV_OLD == 0 { c.write_varlong(HARD_DEV, 3)?; last.dev = HARD_DEV }
+            if flags & X_SAME_DEV_OLD == 0 { c.write_varlong(HARD_DEV, 3)?; w.last.dev = HARD_DEV }
             c.write_varlong(id.to_i64() + 1, 3)?
         } else if f.hard && c.protocol < 28 && is_reg(e.mode) {
             c.write_varlong(0, 3)?
@@ -343,15 +381,26 @@ pub fn check_name(name: [u8]) fails { Fault } {
     if bad { fail Fault.new(EXIT_UNSUPPORTED, "refusing an unsafe name from the other side: ${shown(name)}") }
 }
 
-pub struct Received { pub list: Vec<Entry>, pub io_error: i32, pub extras: Extras }
+/// The counterpart of [[ListWriter]].
+pub struct ListReader {
+    priv last: Last
+    priv hard_ids: Map<(i64, i64), u64>
+    priv start: i32
+    priv in_pieces: bool
+    /// The names that came with ids, on the entries or in access control lists.
+    pub users: Map<u32, Vec<u8>>
+    pub groups: Map<u32, Vec<u8>>
+}
 
-/// Reads the list in the order it was sent. The caller sorts it.
-pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fails { Fault } {
+pub fn ListReader.new(in_pieces: bool) -> ListReader {
+    ListReader { last: Last { name: Vec.new() }, hard_ids: Map.new(), start: if in_pieces { 1 } else { 0 }, in_pieces, users: Map.new(), groups: Map.new() }
+}
+
+/// Reads a piece of the list in the order it was sent, and the sender's `IOERR_` flags. The caller
+/// sorts it.
+pub fn ListReader.next(mut r: ListReader, mut c: Conn, f: Fields, mut extras: Extras) -> (Vec<Entry>, i32) needs { std.os.Libc } fails { Fault } {
     let list: Vec<Entry> = []
-    let extras = Extras { xattrs: XattrStore.new(), acls: AclStores.new() }
-    let last = Last { name: Vec.new() }
     let io_error: i32 = 0
-    let hard_ids: Map<(i64, i64), u64> = Map.new()
     loop {
         let flags: u32 = if c.varint_flags { c.read_varint()?.to_u32() } else { c.read_u8()?.to_u32() }
         if flags == 0 {
@@ -363,29 +412,27 @@ pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fa
             io_error = c.read_varint()?
             break
         }
-        let e: Entry = receive_entry(mut c, flags, f, mut last, list, mut hard_ids)?
+        let e: Entry = r.next_entry(mut c, flags, f, list)?
         if f.acls && !is_link(e.mode) {
-            let access: u64 = extras.acls.access.read(mut c)?
-            e.acls = .Some((access, if is_dir(e.mode) { extras.acls.default.read(mut c)? } else { 0 }))
+            let access: u64 = extras.acls.access.read(mut c, mut r.users, mut r.groups)?
+            e.acls = .Some((access, if is_dir(e.mode) { extras.acls.default.read(mut c, mut r.users, mut r.groups)? } else { 0 }))
         }
         if f.xattrs { e.xattrs = .Some(extras.xattrs.read(mut c)?) }
         list.push(move e)
     }
-    Received { list, io_error, extras }
+    r.start += list.len().to_i32() + 1
+    (list, io_error)
 }
 
-priv fn receive_entry(
-    mut c: Conn, flags: u32, f: Fields, mut last: Last, list: Vec<Entry>,
-    mut hard_ids: Map<(i64, i64), u64>,
-) -> Entry needs { std.os.Libc } fails { Fault } {
+priv fn ListReader.next_entry(mut r: ListReader, mut c: Conn, flags: u32, f: Fields, list: Vec<Entry>) -> Entry needs { std.os.Libc } fails { Fault } {
     let modern: bool = c.protocol >= 30
     let shared: u64 = if flags & X_SAME_NAME != 0 { c.read_u8()?.to_u64() } else { 0 }
     let rest: u64 = if flags & X_LONG_NAME != 0 { c.read_number()?.to_u32().to_u64() } else { c.read_u8()?.to_u64() }
-    if shared > last.name.len() || shared + rest > NAME_MAX { fail Fault.stream("a file name of impossible length") }
+    if shared > r.last.name.len() || shared + rest > NAME_MAX { fail Fault.stream("a file name of impossible length") }
     let name: Vec<u8> = Vec.with_capacity(shared + rest)
-    name.push_bytes(last.name[0..shared])
+    name.push_bytes(r.last.name[0..shared])
     name.push_bytes(c.take(rest)?)
-    last.name = name.clone()
+    r.last.name = name.clone()
     // With --relative a sender may start with "./" or "/".
     while name.len() > 2 && name[0] == '.' && name[1] == '/' { name = name[2..name.len()].to_vec() }
     while name.len() > 1 && name[0] == '/' { name = name[1..name.len()].to_vec() }
@@ -396,10 +443,14 @@ priv fn receive_entry(
     let e = Entry.new(move name, blank)
 
     if modern && f.hard && flags & X_HARD != 0 && flags & X_HARD_FIRST == 0 {
-        // Another name of an entry already sent, which has all the rest.
+        // Another name of an entry already sent.
         let at: i32 = c.read_varint()?
-        if at < 0 || at.to_u64() >= list.len() { fail Fault.stream("a hard link to an entry that isn't there") }
-        let first: Entry = list[at.to_u64()]
+        if at < (if r.in_pieces { 1 } else { 0 }) || at >= r.start + list.len().to_i32() { fail Fault.stream("a hard link to an entry that isn't there") }
+        e.hard = .Some(at.to_u64())
+    }
+    if e.hard is .Some(at) && at.to_i32() >= r.start {
+        // One of this piece, which has all the rest.
+        let first: Entry = list[at - r.start.to_u64()]
         e.mode = first.mode
         e.size = first.size
         e.mtime = first.mtime
@@ -412,43 +463,42 @@ priv fn receive_entry(
         e.minor = first.minor
         e.target = first.target.clone()
         e.digest = first.digest
-        e.hard = .Some(at.to_u64())
-        last.mode = e.mode
-        last.mtime = e.mtime
-        last.uid = e.uid
-        last.gid = e.gid
+        r.last.mode = e.mode
+        r.last.mtime = e.mtime
+        r.last.uid = e.uid
+        r.last.gid = e.gid
         return e
     }
     e.size = c.read_varlong(3)?
     if e.size < 0 { fail Fault.stream("a file of negative size") }
     if flags & X_SAME_TIME == 0 {
-        last.mtime = if modern { c.read_varlong(4)? } else { c.read_i32()?.to_i64() }
+        r.last.mtime = if modern { c.read_varlong(4)? } else { c.read_i32()?.to_i64() }
     }
-    e.mtime = last.mtime
+    e.mtime = r.last.mtime
     if c.protocol >= 31 && flags & X_NSEC != 0 {
         let nsec: i32 = c.read_varint()?
         e.nsec = if nsec >= 0 && nsec < 1_000_000_000 { nsec.to_u32() } else { 0 }
     }
     if f.crtimes { e.birth = if flags & X_BIRTH_IS_MTIME != 0 { e.mtime } else { c.read_varlong(4)? } }
-    if flags & X_SAME_MODE == 0 { last.mode = c.read_i32()?.to_u32() & 0xffff }
-    e.mode = last.mode
+    if flags & X_SAME_MODE == 0 { r.last.mode = c.read_i32()?.to_u32() & 0xffff }
+    e.mode = r.last.mode
     if f.atimes && !is_dir(e.mode) {
-        if flags & X_SAME_ATIME == 0 { last.atime = c.read_prefixed(4)?.to_i64() }
-        e.atime = last.atime
+        if flags & X_SAME_ATIME == 0 { r.last.atime = c.read_prefixed(4)?.to_i64() }
+        e.atime = r.last.atime
     }
     if f.uid {
         if flags & X_SAME_UID == 0 {
-            last.uid = c.read_number()?.to_u32()
-            if modern && flags & X_UID_NAME != 0 { let n = c.read_u8()?.to_u64(); let _ = c.take(n)? }
+            r.last.uid = c.read_number()?.to_u32()
+            if modern && flags & X_UID_NAME != 0 { let n = c.read_u8()?.to_u64(); r.users.insert(r.last.uid, c.take(n)?.to_vec()) }
         }
-        e.uid = last.uid
+        e.uid = r.last.uid
     }
     if f.gid {
         if flags & X_SAME_GID == 0 {
-            last.gid = c.read_number()?.to_u32()
-            if modern && flags & X_GID_NAME != 0 { let n = c.read_u8()?.to_u64(); let _ = c.take(n)? }
+            r.last.gid = c.read_number()?.to_u32()
+            if modern && flags & X_GID_NAME != 0 { let n = c.read_u8()?.to_u64(); r.groups.insert(r.last.gid, c.take(n)?.to_vec()) }
         }
-        e.gid = last.gid
+        e.gid = r.last.gid
     }
     if f.has_rdev(e.mode, c.protocol) {
         if c.protocol < 28 {
@@ -458,8 +508,8 @@ priv fn receive_entry(
                 e.minor = (rdev & 0xff) | ((rdev >> 12) & 0xf_ff00)
             }
         } else {
-            if flags & X_SAME_MAJOR == 0 { last.major = c.read_number()?.to_u32() }
-            e.major = last.major
+            if flags & X_SAME_MAJOR == 0 { r.last.major = c.read_number()?.to_u32() }
+            e.major = r.last.major
             e.minor = if !modern && flags & X_MINOR_8_OLD != 0 { c.read_u8()?.to_u32() } else { c.read_number()?.to_u32() }
         }
     }
@@ -469,12 +519,12 @@ priv fn receive_entry(
         e.target = c.take(len)?.to_vec()
     }
     if modern {
-        if f.hard && flags & X_HARD != 0 { e.hard = .Some(list.len()) }
+        if f.hard && flags & X_HARD_FIRST != 0 && flags & X_HARD != 0 { e.hard = .Some(r.start.to_u64() + list.len()) }
     } else if f.hard && (flags & X_HARD != 0 || (c.protocol < 28 && is_reg(e.mode))) {
-        if c.protocol < 28 || flags & X_SAME_DEV_OLD == 0 { last.dev = c.read_varlong(3)? }
-        let key: (i64, i64) = (last.dev, c.read_varlong(3)?)
-        if hard_ids.lookup(key) is .Some(id) { e.hard = .Some(id) } else {
-            hard_ids.insert(key, list.len())
+        if c.protocol < 28 || flags & X_SAME_DEV_OLD == 0 { r.last.dev = c.read_varlong(3)? }
+        let key: (i64, i64) = (r.last.dev, c.read_varlong(3)?)
+        if r.hard_ids.lookup(key) is .Some(id) { e.hard = .Some(id) } else {
+            r.hard_ids.insert(key, list.len())
             e.hard = .Some(list.len())
         }
     }

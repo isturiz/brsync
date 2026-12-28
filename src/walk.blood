@@ -127,14 +127,6 @@ pub fn was_asked_for(wanted: Vec<Source>, name: [u8], relative: bool) -> bool {
     false
 }
 
-pub struct Walked {
-    pub list: Vec<Entry>
-    /// The directories that `Entry.root` numbers.
-    pub bases: Vec<Base>
-    pub io_error: i32
-    pub extras: Extras
-}
-
 /// A symlink whose target leaves the tree it's in.
 pub fn is_unsafe_link(name: [u8], target: [u8]) -> bool {
     if target.is_empty() || target[0] == '/' { return true }
@@ -168,13 +160,21 @@ pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind, quiet:
 
 pub fn digest_kind(protocol: i32) -> HashKind { if protocol >= 30 { .Md5 } else { .Md4 } }
 
-priv struct Walker {
-    list: Vec<Entry>
-    io_error: i32
-    extras: Extras
+/// A directory to look into: its name, how many symlinks lead there, and the file system the
+/// source is on.
+priv struct Step { dir: Vec<u8>, hops: u32, dev: u64 }
+
+pub struct Walker {
+    pub list: Vec<Entry>
+    pub io_error: i32
+    pub extras: Extras
+    kind: HashKind
     /// Which group a (device, inode) pair is.
     groups: Map<(u64, u64), u64>
-    bases: Vec<Base>
+    /// The directories that `Entry.root` numbers.
+    pub bases: Vec<Base>
+    /// With incremental recursion: what to look into once the turn of a directory comes.
+    later: Map<Vec<u8>, Step>
 }
 
 /// The sources that `paths` name. With `--files-from`, the names it gave, inside the one path.
@@ -216,9 +216,9 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
     out
 }
 
-/// Builds the unsorted list for `paths`.
-pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
-    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), groups: Map.new(), bases: Vec.new() }
+/// Builds the unsorted list for `paths`. With incremental recursion, only its first piece.
+pub fn Walker.start(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walker needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
+    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), bases: Vec.new(), later: Map.new() }
     for s in list_sources(o, paths, names) {
         let index: u64 = w.bases.find_index({ b => b.path == s.base && b.given == s.given }) ?? w.bases.len()
         if index == w.bases.len() { w.bases.push(Base { path: s.base.clone(), given: s.given, through: Vec.new() }) }
@@ -230,7 +230,25 @@ pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec
             Fault { code, message } => fail Fault { code, message },
         }
     }
-    Walked { list: std.mem.take(mut w.list), bases: std.mem.take(mut w.bases), io_error: w.io_error, extras: std.mem.replace(mut w.extras, Extras.new()) }
+    w
+}
+
+/// Adds what is in the directory of entry `e` to the list, unless the options leave it alone.
+pub fn Walker.next_piece(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tree, e: Entry) needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
+    let kind: HashKind = w.kind
+    if w.later.remove(e.name) is .Some(step) {
+        let _ = w.walk_dir(mut c, mut o, mut tree, step, e.root, kind)?
+    }
+}
+
+/// Whether the sources can be listed one directory at a time. Not when they may share names, or
+/// depend on rules that each of them starts over.
+pub fn Options.sends_in_pieces(o: Options, sources: Vec<Source>) -> bool {
+    if o.relative || !o.files_from.is_empty() || sources.is_empty() { return false }
+    if sources.len() == 1 { return true }
+    let seen: std.Set<Vec<u8>> = std.Set.new()
+    for s in sources { if std.bytes.eq(s.name, b".") || !seen.insert(s.name.clone()) { return false } }
+    !o.filter.needs_root()
 }
 
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno, Fault } {
@@ -291,51 +309,67 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     w.list[before].content = descend
     if !descend { return }
 
-    // With each directory, how many symlinks lead there.
-    let pending: Vec<(Vec<u8>, u32)> = [(s.name.clone(), links)]
+    let steps: Vec<Step> = [Step { dir: s.name.clone(), hops: links, dev: meta.dev }]
+    if c.recurses {
+        // What's directly in the source belongs to the first piece. A directory's own piece comes later.
+        if root { steps = w.walk_dir(mut c, mut o, mut tree, steps[0], index, kind)? }
+        for step in steps { w.later.insert(step.dir.clone(), step.clone()) }
+        return
+    }
     loop {
-        let (dir, hops) = pending.pop() ?? break
-        let names: Vec<DirItem> = try {
-            if hops > most_links() { fail std.os.Errno { code: std.os.ELOOP } }
-            list_names(tree.dir(dir)?)?
-        } catch {
+        let step: Step = steps.pop() ?? break
+        steps.append_move(w.walk_dir(mut c, mut o, mut tree, step, index, kind)?)
+    }
+}
+
+/// Adds what is directly in one directory. Answers the directories in it to go into.
+priv fn Walker.walk_dir(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tree, step: Step, index: u64, kind: HashKind) -> Vec<Step>
+    needs { std.os.Libc, Posix, XattrSys } fails { Fault }
+{
+    let into: Vec<Step> = []
+    let (dir, hops) = (step.dir.clone(), step.hops)
+    let names: Vec<DirItem> = try {
+        if hops > most_links() { fail std.os.Errno { code: std.os.ELOOP } }
+        list_names(tree.dir(dir)?)?
+    } catch {
+        std.os.Errno { code } => {
+            w.io_error = w.io_error | (if code == std.os.ENOENT { IOERR_VANISHED } else { IOERR_GENERAL })
+            c.complain("opendir \"${shown(dir)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+            return into
+        },
+    }
+    o.filter.enter(mut tree, dir)?
+    for item in names {
+        let path: Vec<u8> = join_path(dir, item.name)
+        let through: u32 = hops
+        let found: Option<Meta> = try { w.find(mut c, o, mut tree, path, mut through)? } catch {
+            Fault { code, message } => fail Fault { code, message },
             std.os.Errno { code } => {
-                w.io_error = w.io_error | (if code == std.os.ENOENT { IOERR_VANISHED } else { IOERR_GENERAL })
-                c.complain("opendir \"${shown(dir)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+                // Nobody has to hear about what is excluded anyway.
+                if o.filter.excludes(path, false, .Sending) || o.filter.excludes(path, true, .Sending) { continue }
+                w.io_error = w.io_error | IOERR_GENERAL
+                c.complain("readlink_stat(\"${shown(path)}\") failed: ${std.os.Errno { code }.message()} ($code)")?
                 continue
             },
         }
-        o.filter.enter(mut tree, dir)?
-        for item in names {
-            let path: Vec<u8> = join_path(dir, item.name)
-            let through: u32 = hops
-            let found: Option<Meta> = try { w.find(mut c, o, mut tree, path, mut through)? } catch {
-                Fault { code, message } => fail Fault { code, message },
-                std.os.Errno { code } => {
-                    // Nobody has to hear about what is excluded anyway.
-                    if o.filter.excludes(path, false, .Sending) || o.filter.excludes(path, true, .Sending) { continue }
-                    w.io_error = w.io_error | IOERR_GENERAL
-                    c.complain("readlink_stat(\"${shown(path)}\") failed: ${std.os.Errno { code }.message()} ($code)")?
-                    continue
-                },
+        let .Some(m) = found else {
+            if through > hops && !o.filter.excludes(path, false, .Sending) && !o.filter.excludes(path, true, .Sending) {
+                w.io_error = w.io_error | IOERR_GENERAL
+                c.complain("symlink has no referent: \"${shown(path)}\"")?
             }
-            let .Some(m) = found else {
-                if through > hops && !o.filter.excludes(path, false, .Sending) && !o.filter.excludes(path, true, .Sending) {
-                    w.io_error = w.io_error | IOERR_GENERAL
-                    c.complain("symlink has no referent: \"${shown(path)}\"")?
-                }
-                continue
-            }
-            if c.filtered(o.filter, path, is_dir(m.mode), .Sending)? { continue }
-            let into: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == meta.dev)
-            let at: u64 = w.list.len()
-            w.add(mut c, o, mut tree, path, m, index, kind)?
-            if into && w.list.len() > at {
-                w.list[at].content = true
-                pending.push((move path, through))
-            }
+            continue
+        }
+        if c.filtered(o.filter, path, is_dir(m.mode), .Sending)? { continue }
+        let descend: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == step.dev)
+        let at: u64 = w.list.len()
+        w.add(mut c, o, mut tree, path, m, index, kind)?
+        if descend && w.list.len() > at {
+            w.list[at].content = true
+            let next = Step { dir: move path, hops: through, dev: step.dev }
+            if c.recurses && !std.bytes.eq(dir, b".") { w.later.insert(next.dir.clone(), move next) } else { into.push(move next) }
         }
     }
+    into
 }
 
 /// A directory behind more symlinks than this isn't opened: they must go in circles. The system
