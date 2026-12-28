@@ -177,6 +177,13 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if c.debug.flist > 0 { c.inform(if r.whole_file { "delta-transmission disabled for local transfer or --whole-file" } else { "delta-transmission enabled" })? }
     r.asked = std.Vec.filled(count, false)
     r.note_groups(0)
+    if c.recurses && count == 1 && is_dir(r.list[0].mode) && !r.list[0].is_root() && !(dest.len() > 0 && dest[dest.len() - 1] == '/') {
+        // A directory takes the destination's name if it's really alone. What's in it comes next.
+        let item: Item = read_item(mut c, count)?
+        if item.ndx == NDX_LAST_PIECE { r.all_here = true }
+        else if item.ndx <= NDX_PIECE { r.take_piece(mut c, o, mut intake, (NDX_PIECE - item.ndx).to_u64(), mut totals)? }
+        else { fail Fault.stream("something other than the rest of the list") }
+    }
     let tree: Tree = r.open_destination(mut c, o, dest)?
     // --ignore-existing keeps symlinks to directories too, and what goes inside goes through them. Not
     // in a module that hides something: it could be behind one.
@@ -186,19 +193,19 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     defer std.Vec.drain_with(move others) { move t => Tree.close(move t) }
     let single: bool = r.rename_to.is_some()
     for dir in o.alt_dirs {
-        match open_other(o, r.filter.hidden, dest, single, dir) {
-            .Ok(t) => { t.follow_inside = true; others.push_linear(move t); r.alternative_roots.push(alternative_path(o, dest, single, dir)) },
+        match open_other(o, r.filter.hidden, dest, single, r.nowhere, dir) {
+            .Ok(t) => { t.follow_inside = true; others.push_linear(move t); r.alternative_roots.push(alternative_path(o, dest, single, r.nowhere, dir)) },
             .Err(_) => warn(mut c, "${match o.alt_use { .Link => "--link-dest", .Copy => "--copy-dest", .Skip => "--compare-dest" }} arg does not exist: ${shown(dir)}")?,
         }
     }
     r.alternatives = others.len()
     if is_absolute(o.partial_dir) {
         // It's made when a file has to wait there.
-        if open_other(o, r.filter.hidden, dest, single, o.partial_dir) is .Ok(t) { r.partial_tree = .Some(others.len()); others.push_linear(move t) }
+        if open_other(o, r.filter.hidden, dest, single, r.nowhere, o.partial_dir) is .Ok(t) { r.partial_tree = .Some(others.len()); others.push_linear(move t) }
     }
     if !o.temp_dir.is_empty() {
         r.temp_tree = .Some(others.len())
-        match open_other(o, r.filter.hidden, dest, single, o.temp_dir) {
+        match open_other(o, r.filter.hidden, dest, single, r.nowhere, o.temp_dir) {
             .Ok(t) => others.push_linear(move t),
             .Err(e) => fail Fault.os(if e.code == std.os.ENOENT { EXIT_SYNTAX } else { EXIT_FILE_IO }, "can't open --temp-dir ${shown(o.temp_dir)}", e),
         }
@@ -386,11 +393,25 @@ priv fn Receiver.look_elsewhere(r: Receiver, mut others: Vec<Tree>, k: u64, path
     if there.is_some() && r.hides_inside(join_path(r.alternative_roots[k], path)) { .None } else { there }
 }
 
+/// How many directories `path` lacks, itself included.
+priv fn Receiver.count_missing(r: Receiver, o: Options, path: Vec<u8>) -> u64 needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if path.is_empty() { return 0 }
+    let there: Option<Meta> = if o.confined {
+        let here = Tree.open_inside(o.own_root, r.filter.hidden)?
+        defer Tree.close(move here)
+        here.stat(path)?
+    } else { stat_trusted(o.trust_dest(), path)? }
+    if there.is_some() { 0 } else { r.count_missing(o, parent_of(path).to_vec())? + 1 }
+}
+
+/// A destination as the user reads it. For a daemon that's confined to the module, it starts there.
+priv fn shown_place(o: Options, dest: [u8]) -> str { "${if o.own_root && !(dest.len() > 0 && dest[0] == '/') { "/" } else { "" }}${shown(dest)}" }
+
 /// Decides whether `dest` is a directory to fill or the name for a single file.
 priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest: [u8]) -> Tree
     needs { std.os.Libc, Posix } fails { Fault }
 {
-    let many: bool = r.list.len() > 1 || (r.list.len() == 1 && is_dir(r.list[0].mode))
+    let many: bool = r.list.len() > 1 || (r.list.len() == 1 && is_dir(r.list[0].mode) && !r.list[0].skipped)
     let ends_in_slash: bool = dest.len() > 0 && dest[dest.len() - 1] == '/'
     let bare: [u8] = if ends_in_slash { dest[0..dest.len() - 1] } else { dest }
     // Before anything is made or looked at.
@@ -412,19 +433,26 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         e => fail Fault.os(EXIT_FILE_SELECT, "can't look at ${shown(dest)}", e),
     }
     let folder: Vec<u8> = dest.to_vec()
-    if there.is_none() && o.mkpath && !o.dry_run {
+    // Whatever comes alone takes a name that isn't there yet. Otherwise that's where it all goes.
+    let single: bool = r.list.len() < 2 && !ends_in_slash
+    let missing: u64 = 0
+    if there.is_none() && o.mkpath && !o.list_only {
+        let target: Vec<u8> = if single { parent_of(bare).to_vec() } else { bare.to_vec() }
         try {
-            let made: u64 = if o.confined {
+            if o.dry_run {
+                missing = r.count_missing(o, target)?
+            } else if o.confined {
                 let here = Tree.open_inside(o.own_root, r.filter.hidden)?
                 defer Tree.close(move here)
-                make_dirs(mut here, parent_of(bare), r.mask)?
-            } else { make_dirs_trusted(o.trust_dest(), parent_of(bare), 0o777)? }
-            if made > 0 && (o.info.name > 0 || o.itemize) {
-                c.inform("created $made ${if made == 1 { "directory" } else { "directories" }} for ${shown(parent_of(bare))}")?
+                missing = make_dirs(mut here, target, r.mask)?
+            } else {
+                missing = make_dirs_trusted(o.trust_dest(), target, 0o777)?
             }
         } catch {
-            std.os.Errno { code } => fail Fault.os(EXIT_FILE_SELECT, "can't create the path to ${shown(dest)}", std.os.Errno { code }),
-            Fault { code, message } => fail Fault { code, message },
+            std.os.Errno { code } => fail Fault.os(EXIT_FILE_IO, "can't create the path to ${shown(dest)}", std.os.Errno { code }),
+        }
+        if missing > 0 && (o.info.name > 0 || o.itemize) {
+            c.inform("created $missing ${if missing == 1 { "directory" } else { "directories" }} for ${shown_place(o, target)}")?
         }
     }
     if there is .Some(m) {
@@ -435,13 +463,21 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
             r.rename_to = .Some(leaf_of(dest).to_vec())
             folder = parent_of(dest).to_vec()
         }
-    } else if !many && !ends_in_slash && !r.list.is_empty() {
-        r.rename_to = .Some(leaf_of(dest).to_vec())
-        folder = parent_of(dest).to_vec()
-    } else if o.dry_run || o.list_only {
+    } else if o.list_only {
         r.nowhere = true
         folder = b".".to_vec()
-    } else {
+    } else if single {
+        r.rename_to = .Some(leaf_of(dest).to_vec())
+        folder = parent_of(dest).to_vec()
+        if missing > 0 && o.dry_run {
+            r.nowhere = true
+            folder = b".".to_vec()
+        }
+    } else if o.dry_run {
+        if o.info.name > 0 || o.itemize { c.inform("created directory ${shown_place(o, bare)}")? }
+        r.nowhere = true
+        folder = b".".to_vec()
+    } else if missing == 0 {
         try {
             if o.confined {
                 let here = Tree.open_inside(o.own_root, r.filter.hidden)?
@@ -451,9 +487,9 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
                 make_dir_trusted(o.trust_dest(), dest, 0o777)?
             }
         } catch {
-            e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(dest)}", e),
+            e => fail Fault.os(EXIT_FILE_IO, "can't create ${shown(dest)}", e),
         }
-        if o.info.name > 0 || o.itemize { c.inform("created directory ${shown(bare)}")? }
+        if o.info.name > 0 || o.itemize { c.inform("created directory ${shown_place(o, bare)}")? }
         r.fresh = true
     }
     if r.rename_to.is_some() && folder.is_empty() { folder = if dest.len() > 0 && dest[0] == '/' { b"/".to_vec() } else { b".".to_vec() } }
@@ -543,6 +579,8 @@ priv fn Receiver.take_piece(mut r: Receiver, mut c: Conn, o: Options, mut intake
     // Once is enough.
     r.dir_list[number] = std.u64.MAX
     let part: Vec<Entry> = intake.next(mut c, o, r.filter, mut r.extras, mut totals)?
+    // They would all get the same name.
+    if r.rename_to.is_some() && !part.is_empty() { fail Fault.stream("more files after the only one") }
     let from: u64 = r.list.len()
     c.number_piece(.Some(dir), part.len())
     if !(o.delete is .Never) { for e in part { if !e.skipped { let _ = r.names.insert(e.name.clone(), true) } } }
@@ -877,7 +915,7 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     for b in r.barred {
         if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) {
             if !is_dir(mode) && !r.copies(o, mode) {
-                if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
+                if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(r.list[i].name)}\"")? }
                 return
             }
             c.complain("can't look at \"${shown(path)}\": ${std.os.Errno { code: std.os.ENOTDIR }.message()} (${std.os.ENOTDIR})")?
@@ -952,7 +990,7 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     // A symlink, device, pipe or socket: everything about it came with the list.
     let e: Entry = r.list[i]
     if !r.copies(o, mode) {
-        if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
+        if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(r.list[i].name)}\"")? }
         return
     }
     if is_link(mode) && o.safe_links && is_unsafe_link(path, e.target) {
@@ -1146,13 +1184,16 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     }
     let e: Entry = r.list[i]
     let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(o, mut others, i, path) } else { .None }
-    let wanted: u32 = r.final_mode(o, e, there)
+    // The destination that was made for this counts as new.
+    let made: bool = r.fresh && e.is_root()
+    let wanted: u32 = r.final_mode(o, e, if made { .None } else { there })
     let content: bool = e.content
     if there is .Some(m) {
         let flags: u32 = r.all_differences(o, mut tree, path, i, m)
-        let told: u32 = if r.fresh && e.is_root() { ITEM_LOCAL | ITEM_NEW } else { flags }
+        let told: u32 = if made { ITEM_LOCAL | ITEM_NEW } else { flags }
         let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
-        if told != 0 || wants.is_some() || (o.itemize && (o.itemize_all || o.info.name > 1)) { r.announce(mut c, o, i, told, Vec.new(), wants)? }
+        if made && r.alternatives > 0 && r.best_elsewhere(o, mut others, i, path) is .Some(f) { r.announce_found(mut c, o, mut others, i, path, f, ITEM_LOCAL)? }
+        else if told != 0 || wants.is_some() || (o.itemize && (o.itemize_all || o.info.name > 1)) { r.announce(mut c, o, i, told, Vec.new(), wants)? }
         if !o.dry_run {
             if r.fake { drop_privileges(mut tree, path) }
             // Work inside needs the owner's permissions, whatever the final ones are.
@@ -1648,17 +1689,34 @@ priv fn Receiver.link_from(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
     } catch { std.os.Errno { .. } => false }
 }
 
-priv fn open_other(o: Options, hidden: Vec<Rule>, dest: [u8], single: bool, dir: [u8]) -> Result<Tree, std.os.Errno> needs { std.os.Libc, Posix } {
-    let path: Vec<u8> = alternative_path(o, dest, single, dir)
+priv fn open_other(o: Options, hidden: Vec<Rule>, dest: [u8], single: bool, nowhere: bool, dir: [u8]) -> Result<Tree, std.os.Errno> needs { std.os.Libc, Posix } {
+    let path: Vec<u8> = alternative_path(o, dest, single, nowhere, dir)
     if o.confined { try Tree.open_confined(path, o.own_root, hidden) } else { try Tree.open_trusted(o.trust(), path) }
 }
 
 /// Relative ones start from the destination. For a daemon's client nothing is above the module.
-priv fn alternative_path(o: Options, dest: [u8], single: bool, dir: [u8]) -> Vec<u8> {
+priv fn alternative_path(o: Options, dest: [u8], single: bool, nowhere: bool, dir: [u8]) -> Vec<u8> {
     let from: Vec<u8> = if single { parent_of(dest).to_vec() } else { dest.to_vec() }
     if dir.len() > 0 && dir[0] == '/' { return if o.confined { path_in_module(dir, "", false) } else { dir.to_vec() } }
     let path: Vec<u8> = join_path(if from.is_empty() { b".".to_vec() } else { from }, dir)
-    if o.confined { path_in_module(path, "", false) } else { path }
+    if o.confined { path_in_module(path, "", false) } else if nowhere { without_climbing(path) } else { path }
+}
+
+/// `new/../prev` as `prev`: a dry run has to find what is beside a directory that it doesn't make.
+priv fn without_climbing(path: [u8]) -> Vec<u8> {
+    let kept: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from <= path.len() {
+        let to: u64 = std.bytes.find_byte(path, from, path.len(), '/')
+        let part: [u8] = path[from..to]
+        from = to + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") && !kept.is_empty() && kept[kept.len() - 1] != b"..".to_vec() { kept.truncate(kept.len() - 1); continue }
+        kept.push(part.to_vec())
+    }
+    let out: Vec<u8> = if is_absolute(path) { b"/".to_vec() } else { Vec.new() }
+    for k in 0..kept.len() { if k > 0 { out.push('/') }; out.push_bytes(kept[k]) }
+    if out.is_empty() { b".".to_vec() } else { out }
 }
 
 priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc, Posix } {
@@ -2442,10 +2500,11 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
     fixes.reverse()
     for d in fixes {
         let e: Entry = r.list[d.index]
+        let path: Vec<u8> = r.path(d.index)
         try {
-            let m: Meta = (if d.linked { tree.linked_dir(e.name) } else { tree.stat_as(e.name, r.fake)? }) ?? continue
-            let dir = if d.linked { tree.dir(e.name)? } else { tree.parent(e.name)? }
-            let leaf: Vec<u8> = if d.linked || e.is_root() { b".".to_vec() } else { leaf_of(e.name).to_vec() }
+            let m: Meta = (if d.linked { tree.linked_dir(path) } else { tree.stat_as(path, r.fake)? }) ?? continue
+            let dir = if d.linked { tree.dir(path)? } else { tree.parent(path)? }
+            let leaf: Vec<u8> = if d.linked || std.bytes.eq(path, b".") { b".".to_vec() } else { leaf_of(path).to_vec() }
             if m.mode & 0o7777 != d.mode { r.dress(dir, leaf, e, 0, .Some(d.mode))? }
             // As close as the user wants it, or else exact.
             let close: bool = o.modify_window > 0 && same_mtime(o, e, m)

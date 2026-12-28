@@ -1745,6 +1745,16 @@ for number, tail in enumerate(("./a", "././a", "./././a", "././a/f", "./a/", "a/
 for number, tail in enumerate(("./a", "././a", "./b")):
     setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s, tail=tail: [f"{s}/{tail}"]; setup.__name__ = f"dotted_path_unimplied_{number}"; scenario("-aR --no-implied-dirs", protocols=(28, 29, 31))(setup)
 
+# Whatever comes alone takes the name of a destination that isn't there, unless that ends in a slash.
+def plainly(s, d):
+    write(f"{s}/f"); write(f"{s}/g"); write(f"{s}/one/f"); write(f"{s}/two/f"); write(f"{s}/two/g"); os.makedirs(f"{s}/empty"); os.symlink("two", f"{s}/link"); write(f"{d}/there", "old")
+    settle(s); os.makedirs(f"{d}/prev"); subprocess.run(["cp", "-a", f"{s}/two/f", f"{d}/prev/f"], check=True)
+for number, options in enumerate(("-v", "-rv", "-dv", "-nv", "-anv", "-av --mkpath", "-anv --mkpath", "-rmv", "-aiv --link-dest=../prev", "-aniv --link-dest=../prev")):
+    for where, target in (("new", "new"), ("into", "new/"), ("deep", "new/deep"), ("deep_into", "new/deep/"), ("there", "there")):
+        for what, sources in (("file", ("f",)), ("files", ("f", "g")), ("dir", ("two",)), ("inside", ("two/",)), ("empty", ("empty",)), ("nothing", ("empty/",)), ("link", ("link",)), ("mixed", ("f", "empty"))):
+            setup = lambda s, d: plainly(s, d); setup.sources = lambda s, sources=sources: [f"{s}/{x}" for x in sources]; setup.target = lambda d, target=target: f"{d}/{target}"
+            setup.__name__ = f"plainly_{number}_{what}_{where}"; told(options, push_only=what in ("files", "mixed") or number > 2, any_failure=True)(setup)
+
 # The rules of a directory that's skipped don't matter.
 def ruled_badly(s, d): write(f"{s}/.rules", "nonsense\n"); write(f"{s}/f")
 for number, options in enumerate(("-v", "-t", "-vR", "-r")):
@@ -2685,7 +2695,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "plainly_", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})

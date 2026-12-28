@@ -178,7 +178,7 @@ def run(client, server, direction, options, work, case_seed, ctx):
     # Followed, a symlink to where it is grows without end.
     follows = any(w == "--copy-unsafe-links" or w[:1] == "-" and w[1:2] != "-" and set("LkK") & set(w) for o in options for w in o.split())
     build(work, case_seed, in_place, not follows, any("--no-R" in o for o in options)); r = random.Random(case_seed + 1)
-    s, d = f"{work}/src" + r.choice(["/", "/", "/", ""]), f"{work}/dst/"
+    s, d = f"{work}/src" + r.choice(["/", "/", "/", ""]), f"{work}/" + r.choice(["dst/", "dst/", "dst/", "dst", "new", "new/"])
     # With -R it matters how the source is written.
     if direction != "pull" and any("-R" in o.split() for o in options): s = r.choice([s, "./src", "src/", "./src/", "././src", "src/./a", "./src/a/"])
     remote, place = [f"--rsync-path={server}", "-e", ctx.rsh] if direction != "local" and not ctx.ports else [], work
@@ -209,6 +209,8 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if any(s.startswith(("exclude", "include", "filter")) for s in settings): result["hides"] = True
     # What the other names of a file are compared with, when only some are elsewhere, is a matter of taste too.
     if "-H" in flat and result.get("copies"): result["out"] = [l for l in result["out"] if not l.startswith(b"hf")]
+    # And whether one of them is asked for again when --compare-dest has another.
+    if "-H" in flat and any("--compare-dest" in o for o in options): result["out"] = [l for l in result["out"] if l[:2] not in (b"cf", b">f", b"<f")]
     # So is which name starts from something similar.
     if "-H" in flat and {"-y", "-yy"} & set(flat): result["out"] = [l for l in result["out"] if l[:2] not in (b"hf", b">f", b"<f")]
     # Before protocol 29 the two sides list different things, and which of a group of links a dry run names is a matter of taste.
@@ -251,6 +253,8 @@ def differences(want, got):
     # Without chroot, a stock daemon with "fake super" finds nothing behind a symlink.
     if b"file has vanished" in want["err"] and "fake super" in want["said"]: return out
     if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"unexpected tag", b"Unknown filter rule", b"rule has trailing characters", b"over-long filter", b"rejecting excluded file-list name")): return out
+    # It refuses some options with old protocols that brsync has no trouble with.
+    if b"requires protocol" in want["err"] and got["status"] == 0: return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
     # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
     if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}

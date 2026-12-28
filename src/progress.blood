@@ -19,7 +19,6 @@ pub struct Progress {
     /// While the list is made: 0 when nobody wants to know, 1 to say so, 2 to say how far it is.
     listing: u8 = 0
     ours: bool = false
-    quick: bool = false
     /// The line isn't over: other messages have to end it.
     pub midline: bool = false
 }
@@ -27,12 +26,11 @@ pub struct Progress {
 /// Says that the list of files is being made, or read when it isn't `ours`.
 pub fn Conn.list_begins(mut c: Conn, o: Options, ours: bool) needs { std.os.Libc } {
     if c.is_server || c.quiet || (o.info.flist == 0 && o.info.progress == 0) { return }
+    // Without directories to look into it's only the names that were given.
+    if !o.recursive && !o.dirs { return }
     if c.recurses || (o.may_recurse_in_pieces() && c.protocol >= 30) { return c.log.put("${if ours { "sending" } else { "receiving" }} incremental file list\n") }
     c.progress.listing = if o.info.flist > 1 || o.info.progress > 0 { 2 } else { 1 }
     c.progress.ours = ours
-    // Without directories to look into it's a matter of the names that were given, if any is left.
-    c.progress.quick = c.progress.listing == 1 && !o.recursive && !o.dirs
-    if c.progress.quick { return }
     c.log.put("${if ours { "building" } else { "receiving" }} file list ... ")
     if c.progress.listing == 2 { c.log.put("\n") } else { c.progress.midline = true }
     c.list_grows(0)
@@ -44,11 +42,6 @@ pub fn Conn.list_grows(mut c: Conn, count: u64) needs { std.os.Libc } {
 }
 
 pub fn Conn.list_ends(mut c: Conn, count: u64) needs { std.os.Libc } {
-    if c.progress.quick {
-        if count > 0 { c.log.put("${if c.progress.ours { "building" } else { "receiving" }} file list ... done\n") }
-        c.progress.quick = false
-        c.progress.listing = 0
-    }
     if c.progress.listing > 0 { c.log.put(if c.progress.listing == 2 { "$count file${if count == 1 { "" } else { "s" }} to consider\n" } else { "done\n" }) }
     c.progress.listing = 0
     c.progress.midline = false
