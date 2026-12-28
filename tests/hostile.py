@@ -142,7 +142,7 @@ class Prey:
     def __init__(self, ours, tmp):
         self.top = f"{tmp}/d"; self.ours = ours; shutil.rmtree(self.top, ignore_errors=True); self.fill()
         with socket.create_server(("127.0.0.1", 0)) as s: self.port = s.getsockname()[1]
-        with open(f"{self.top}/conf", "w") as f: f.write(f"port = {self.port}\naddress = 127.0.0.1\nuse chroot = no\nmunge symlinks = no\nlog file = {self.top}/log\ntimeout = 10\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {self.top}/mod\nread only = no\n[mro]\npath = {self.top}/mod\n")
+        with open(f"{self.top}/conf", "w") as f: f.write(f"port = {self.port}\naddress = 127.0.0.1\nuse chroot = no\nmunge symlinks = no\nlog file = {self.top}/log\ntimeout = 10\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {self.top}/mod\nread only = no\nexclude = /kept\n[mro]\npath = {self.top}/mod\n")
         self.said = open(f"{self.top}/said", "wb"); self.p = subprocess.Popen([ours, "--daemon", "--no-detach", f"--config={self.top}/conf"], stdin=subprocess.DEVNULL, stdout=self.said, stderr=self.said)
         for _ in range(100):
             try: socket.create_connection(("127.0.0.1", self.port), 1).close(); break
@@ -150,14 +150,14 @@ class Prey:
 
     def fill(self):
         t = self.top; [shutil.rmtree(f"{t}/{d}", ignore_errors=True) for d in ("mod", "secret", "dst", "src")]
-        for f, text in (("mod/a", "inside"), ("mod/sub/b", "inside"), ("secret/s", "SECRET"), ("secret/deep/s", "SECRET"), ("src/new", "planted"), ("src/a", "planted"), ("src/sub/b", "planted")):
+        for f, text in (("mod/a", "inside"), ("mod/sub/b", "inside"), ("secret/s", "SECRET"), ("secret/deep/s", "SECRET"), ("mod/kept/s", "SECRET"), ("mod/kept/deep/s", "SECRET"), ("src/new", "planted"), ("src/a", "planted"), ("src/sub/b", "planted")):
             os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True); open(f"{t}/{f}", "w").write(text)
         for name, target in (("out", "../secret"), ("absolute", f"{t}/secret"), ("file", "../secret/s"), ("sub/up", "../../secret"), ("twice", "out/deep")): os.symlink(target, f"{t}/mod/{name}")
         os.makedirs(f"{t}/dst")
 
     def shape(self, part): return sorted((os.path.join(d, f), os.lstat(os.path.join(d, f)).st_mode, os.lstat(os.path.join(d, f)).st_size) for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds)
 
-    def around(self): return {os.path.join(d, f): open(os.path.join(d, f)).read() if os.path.isfile(os.path.join(d, f)) else "" for part in ("secret", ) for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds} | {n: "" for n in os.listdir(self.top) if n not in ("log", "said", "conf")}
+    def around(self): return {os.path.join(d, f): open(os.path.join(d, f)).read() if os.path.isfile(os.path.join(d, f)) else "" for part in ("secret", "mod/kept") for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds} | {n: "" for n in os.listdir(self.top) if n not in ("log", "said", "conf")}
 
     def leaked(self): return [os.path.join(d, f) for d, _, fs in os.walk(f"{self.top}/dst") for f in fs if not os.path.islink(os.path.join(d, f)) and b"SECRET" in open(os.path.join(d, f), "rb").read()]
 
@@ -194,7 +194,7 @@ def trespassing(ours, tmp):
         prey.fill(); before = prey.around(); tried += 1
         code = prey.run(*args, **({"input": names} if args in lists else {}))
         # What was lent by --link-dest or --copy-dest would be inside by now.
-        inside = [f"{d}/{f}" for d, _, fs in os.walk(f"{prey.top}/mod") for f in fs if not os.path.islink(f"{d}/{f}") and "SECRET" in open(f"{d}/{f}", errors="replace").read()]
+        inside = [f"{d}/{f}" for d, _, fs in os.walk(f"{prey.top}/mod") for f in fs if not os.path.islink(f"{d}/{f}") and not d.startswith(f"{prey.top}/mod/kept") and "SECRET" in open(f"{d}/{f}", errors="replace").read()]
         if code == "HANG" or prey.around() != before or prey.leaked() or inside: bad += 1; print(f"FAIL {' '.join(args)}: exit {code}, {prey.leaked() or inside or 'changed something outside'}")
     # A module that can only be read stays as it is, whatever they ask for.
     for how in ([], ["--remove-source-files"], ["--remove-sent-files"], ["-M--remove-source-files"], ["-M--remove-sent-files"], ["--remove-source-files", "-s"], ["--remove-source-files", "--protocol=29"], ["--delete", "-M--delete"], ["-M--backup", "-M--backup-dir=/new"], ["-M--write-devices"], ["-M--log-file=/new"], ["-M--fake-super", "--remove-source-files"]):
@@ -234,9 +234,10 @@ def disturbed(ours, tmp, rounds, seed):
     return bad
 
 
-def raced(ours, tmp, seconds):
-    """Somebody with access to the module swaps a directory for a symlink while it's being copied."""
-    prey = Prey(ours, tmp); mod = f"{prey.top}/mod"; os.makedirs(f"{mod}/real"); open(f"{mod}/real/s", "w").write("inside"); os.symlink("../secret", f"{mod}/fake"); os.rename(f"{mod}/real", f"{mod}/swap"); going = [True]; swaps = [0]
+def raced(ours, tmp, seconds, way):
+    """Somebody with access to the module swaps a directory for a symlink while it's being copied. It leads out of the
+    module, or to what the module excludes."""
+    prey = Prey(ours, tmp); mod = f"{prey.top}/mod"; os.makedirs(f"{mod}/real"); open(f"{mod}/real/s", "w").write("inside"); os.symlink(way, f"{mod}/fake"); os.rename(f"{mod}/real", f"{mod}/swap"); going = [True]; swaps = [0]
     def swap():
         while going[0]:
             try: os.rename(f"{mod}/swap", f"{mod}/real"); os.rename(f"{mod}/fake", f"{mod}/swap"); os.rename(f"{mod}/swap", f"{mod}/fake"); os.rename(f"{mod}/real", f"{mod}/swap"); swaps[0] += 1
@@ -247,7 +248,7 @@ def raced(ours, tmp, seconds):
             code = prey.run(*args); runs += 1
             if code == "HANG" or prey.leaked() or prey.around() != before: bad += 1; print(f"FAIL race: {' '.join(args)}: exit {code}, {prey.leaked() or 'changed something outside'}"); break
     going[0] = False; t.join(); ok = prey.calm() and prey.end(); bad += not ok
-    print(f"directories swapped for symlinks: {runs} copies during {swaps[0]} swaps, {'nothing got out' if not bad else 'FAILED'}")
+    print(f"directories swapped for symlinks to {way}: {runs} copies during {swaps[0]} swaps, {'nothing got out' if not bad else 'FAILED'}")
     return bad
 
 
@@ -255,6 +256,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rounds", type=int, default=300); ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(); tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-hostile."))
     ours = os.path.abspath(a.brsync)
-    try: failures = malicious(ours, tmp) + trespassing(ours, tmp) + raced(ours, tmp, 15) + disturbed(ours, tmp, a.rounds, a.seed) + corrupted(ours, tmp, a.rounds, a.seed)
+    try: failures = malicious(ours, tmp) + trespassing(ours, tmp) + raced(ours, tmp, 15, "../secret") + raced(ours, tmp, 15, "kept") + disturbed(ours, tmp, a.rounds, a.seed) + corrupted(ours, tmp, a.rounds, a.seed)
     finally: shutil.rmtree(tmp, ignore_errors=True)
     sys.exit(1 if failures else 0)

@@ -274,8 +274,12 @@ pub fn Filter.hides_in_module(f: Filter, path: [u8], dir: bool) -> bool {
     to > from && f.hides_exactly(path[from..to], is_dir)
 }
 
-priv fn Filter.hides_exactly(f: Filter, path: [u8], dir: bool) -> bool {
-    for r in f.hidden {
+priv fn Filter.hides_exactly(f: Filter, path: [u8], dir: bool) -> bool { is_hidden(f.hidden, path, dir) }
+
+/// Whether the rules of a module keep `path`, from its root, to themselves. Says nothing about the
+/// directories above it.
+pub fn is_hidden(rules: Vec<Rule>, path: [u8], dir: bool) -> bool {
+    for r in rules {
         // What counts here are the rules that protect. Stock rsync passes over the others too.
         let found: Verdict = r.verdict(path, dir, .Receiving, b"/")
         if !(found is .Unmatched) { return found is .Excluded }

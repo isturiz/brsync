@@ -184,7 +184,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     defer std.Vec.drain_with(move others) { move t => Tree.close(move t) }
     let single: bool = r.rename_to.is_some()
     for dir in o.alt_dirs {
-        match open_other(o, dest, single, dir) {
+        match open_other(o, r.filter.hidden, dest, single, dir) {
             .Ok(t) => { t.follow_inside = true; others.push_linear(move t); r.alternative_roots.push(alternative_path(o, dest, single, dir)) },
             .Err(_) => warn(mut c, "${match o.alt_use { .Link => "--link-dest", .Copy => "--copy-dest", .Skip => "--compare-dest" }} arg does not exist: ${shown(dir)}")?,
         }
@@ -192,11 +192,11 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     r.alternatives = others.len()
     if is_absolute(o.partial_dir) {
         // It's made when a file has to wait there.
-        if open_other(o, dest, single, o.partial_dir) is .Ok(t) { r.partial_tree = .Some(others.len()); others.push_linear(move t) }
+        if open_other(o, r.filter.hidden, dest, single, o.partial_dir) is .Ok(t) { r.partial_tree = .Some(others.len()); others.push_linear(move t) }
     }
     if !o.temp_dir.is_empty() {
         r.temp_tree = .Some(others.len())
-        match open_other(o, dest, single, o.temp_dir) {
+        match open_other(o, r.filter.hidden, dest, single, o.temp_dir) {
             .Ok(t) => others.push_linear(move t),
             .Err(e) => fail Fault.os(if e.code == std.os.ENOENT { EXIT_SYNTAX } else { EXIT_FILE_IO }, "can't open --temp-dir ${shown(o.temp_dir)}", e),
         }
@@ -355,7 +355,7 @@ priv fn Receiver.hides_inside(r: Receiver, inside: [u8]) -> bool needs { std.os.
     let names: Vec<Vec<u8>> = [inside.to_vec()]
     // It may have another name, through a symlink on the way or at the end.
     try {
-        let t: Tree = Tree.open_module(b".", r.filter.own_root)?
+        let t: Tree = Tree.open_module(b".", r.filter.own_root, Vec.new())?
         defer Tree.close(move t)
         try { names.push(t.resolve(inside)?) } catch { std.os.Errno { .. } => {} }
         try { names.push(join_path(t.resolve(parent_of(inside))?, leaf_of(inside))) } catch { std.os.Errno { .. } => {} }
@@ -398,7 +398,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     for dir in o.alt_dirs { if o.confined && r.hides_option(dest, dir, true) { fail Fault.new(EXIT_SYNTAX, "this daemon refuses the directory ${shown(dir)}") } }
     let there: Option<Meta> = try {
         if o.confined {
-            let here = Tree.open_inside(o.own_root)?
+            let here = Tree.open_inside(o.own_root, r.filter.hidden)?
             defer Tree.close(move here)
             let m: Option<Meta> = here.stat(bare)?
             if m is .Some(l) && is_link(l.mode) && here.linked_dir(bare) is .Some(d) { .Some(d) } else { m }
@@ -412,7 +412,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     if there.is_none() && o.mkpath && !o.dry_run {
         try {
             let made: u64 = if o.confined {
-                let here = Tree.open_inside(o.own_root)?
+                let here = Tree.open_inside(o.own_root, r.filter.hidden)?
                 defer Tree.close(move here)
                 make_dirs(mut here, parent_of(bare), r.mask)?
             } else { make_dirs_trusted(o.trust_dest(), parent_of(bare), 0o777)? }
@@ -441,7 +441,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     } else {
         try {
             if o.confined {
-                let here = Tree.open_inside(o.own_root)?
+                let here = Tree.open_inside(o.own_root, r.filter.hidden)?
                 defer Tree.close(move here)
                 here.parent(bare)?.mkdir_at_bytes(leaf_of(bare), 0o777)?
             } else {
@@ -465,7 +465,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         r.filter.start(root, listed, o.confined)
         r.filter.locate(b".")
     }
-    try { if o.confined { Tree.open_confined(folder, o.own_root)? } else { Tree.open_trusted(o.trust_dest(), folder)? } } catch {
+    try { if o.confined { Tree.open_confined(folder, o.own_root, r.filter.hidden)? } else { Tree.open_trusted(o.trust_dest(), folder)? } } catch {
         e => fail Fault.os(EXIT_FILE_SELECT, "can't enter ${shown(folder)}", e),
     }
 }
@@ -1483,10 +1483,10 @@ priv fn Receiver.need_partial_dir(mut r: Receiver, o: Options, mut others: Vec<T
     if !is_absolute(o.partial_dir) || r.partial_tree.is_some() { return }
     let opened: Tree = if o.confined {
         let inside: Vec<u8> = path_in_module(o.partial_dir, "", false)
-        let here = Tree.open(b".")?
+        let here = Tree.open_confined(b".", false, r.filter.hidden)?
         defer Tree.close(move here)
         let _ = make_dirs(mut here, inside, 0o077)?
-        Tree.open_confined(inside, o.own_root)?
+        Tree.open_confined(inside, o.own_root, r.filter.hidden)?
     } else {
         if stat_trusted(o.trust(), o.partial_dir)?.is_none() { make_dir_trusted(o.trust(), o.partial_dir, 0o700)? }
         Tree.open_trusted(o.trust(), o.partial_dir)?
@@ -1613,9 +1613,9 @@ priv fn Receiver.link_from(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
     } catch { std.os.Errno { .. } => false }
 }
 
-priv fn open_other(o: Options, dest: [u8], single: bool, dir: [u8]) -> Result<Tree, std.os.Errno> needs { std.os.Libc, Posix } {
+priv fn open_other(o: Options, hidden: Vec<Rule>, dest: [u8], single: bool, dir: [u8]) -> Result<Tree, std.os.Errno> needs { std.os.Libc, Posix } {
     let path: Vec<u8> = alternative_path(o, dest, single, dir)
-    if o.confined { try Tree.open_confined(path, o.own_root) } else { try Tree.open_trusted(o.trust(), path) }
+    if o.confined { try Tree.open_confined(path, o.own_root, hidden) } else { try Tree.open_trusted(o.trust(), path) }
 }
 
 /// Relative ones start from the destination. For a daemon's client nothing is above the module.
@@ -2069,10 +2069,10 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
 
 priv fn Receiver.open_backups(r: Receiver, o: Options) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
     if o.confined {
-        let here = Tree.open_inside(o.own_root)?
+        let here = Tree.open_inside(o.own_root, r.filter.hidden)?
         defer Tree.close(move here)
         let _ = make_dirs(mut here, r.backup_root, r.mask)?
-        return Tree.open_confined(r.backup_root, o.own_root)?
+        return Tree.open_confined(r.backup_root, o.own_root, r.filter.hidden)?
     }
     if stat_trusted(o.trust(), r.backup_root)?.is_none() { make_dir_trusted(o.trust(), r.backup_root, 0o777)? }
     Tree.open_trusted(o.trust(), r.backup_root)?

@@ -36,7 +36,7 @@ test "a module's symlinks are followed inside it, and never by the system" {
         std.sys.write_text(tmp.join("secret/f"), "x")?
         let t = Tree.open(tmp.join("mod"))?
         defer Tree.close(move t)
-        t.confine(b".", false)
+        t.confine(b".", false, [])
         t.follow = true
         make_link(t.root_dir(), b"alias", b"real")?
         make_link(t.root_dir(), b"out", b"../secret")?
@@ -69,4 +69,30 @@ test "names can't write to the terminal" {
     assert shown("日本") == "日本"
     assert shown([97u8, 10u8, 27u8, 0xffu8]) == "a\\#012\\#033\\#377"
     assert shown(b"x\\#012") == "x\\#134#012"
+}
+
+test "a tree of a module has no way to what the module hides" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        for d in ["secret/deep", "half/b", "open"] { std.sys.Fs.make_dir_all(tmp.join(d))? }
+        for f in ["secret/f", "half/hidden", "half/seen", "open/b", "open/x.key"] { std.sys.write_text(tmp.join(f), "x")? }
+        let rules = Filter.new()
+        // The last one is only about directories, and open/b is a file.
+        for r in ["- /secret", "- /half/hidden", "- *.key", "- b/"] { rules.add_filter(r)? }
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        make_link(t.root_dir(), b"way", b"secret")?
+        make_link(t.root_dir(), b"other", b"half")?
+        t.confine(b".", false, rules.rules)
+        t.follow = true
+        for path in ["half/seen", "other/seen", "open/b", "half", "other"] { assert t.stat(std.bytes.of_str(path))?.is_some() }
+        for path in ["secret", "secret/f", "secret/deep", "way", "way/f", "way/deep", "half/hidden", "other/hidden", "other/b", "half/b", "open/x.key"] {
+            assert t.stat(std.bytes.of_str(path))?.is_none()
+        }
+        // Whoever holds on to a path from before gets nowhere with it either.
+        for path in ["secret", "secret/deep", "half/b"] { assert (try t.walk(std.bytes.of_str(path))).is_err() }
+        for path in ["secret/new", "way/new", "half/hidden", "other/hidden", "open/new.key"] { assert (try t.parent(std.bytes.of_str(path))).is_err() }
+        assert (try t.parent(b"other/new")).is_ok() && (try t.parent(b"open/b")).is_ok()
+    }
 }

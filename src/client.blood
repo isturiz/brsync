@@ -620,7 +620,7 @@ pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc,
         if i == 0 { out.push(o.paths[0].clone()); continue }
         let before: u64 = out.len()
         // A wildcard doesn't find what the module keeps to itself.
-        for p in expand_path(o.paths[i], confined, o.own_root) { if !o.filter.hides_in_module(p, false) && !o.filter.hides_in_module(p, true) { out.push(p.clone()) } }
+        for p in expand_path(o.paths[i], confined, o.own_root, o.filter.hidden) { if !o.filter.hides_in_module(p, false) && !o.filter.hides_in_module(p, true) { out.push(p.clone()) } }
         if out.len() == before { out.push(o.paths[i].clone()) }
     }
     o.paths = move out

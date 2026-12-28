@@ -351,7 +351,7 @@ priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc
         if root[at] != '/' || at + 1 == root.len() { continue }
         let dir: Vec<u8> = if at == 0 { b"/".to_vec() } else { root[0..at].to_vec() }
         let path: Vec<u8> = join_path(dir, m.file)
-        let data: Option<Vec<u8>> = if f.scopes.confined { read_in_module(path[1..path.len()])? } else { read_if_there(path, f.trust)? }
+        let data: Option<Vec<u8>> = if f.scopes.confined { read_in_module(path[1..path.len()], f.hidden)? } else { read_if_there(path, f.trust)? }
         if data is .Some(d) {
             let own: Vec<Rule> = []
             let cleared: bool = f.read_rules(d, m, path, Vec.new(), root[at + 1..root.len()].to_vec(), mut own)?
@@ -398,8 +398,8 @@ priv fn read_rule_file(dir: std.os.BorrowedDirFd, name: [u8], path: [u8], trust:
 }
 
 /// A file of the module that a daemon serves, unless a symlink leads to it.
-pub fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
-    let module: Tree = try { Tree.open(b".")? } catch { std.os.Errno { .. } => return .None }
+pub fn read_in_module(path: [u8], hidden: Vec<Rule>) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
+    let module: Tree = try { Tree.open_confined(b".", false, hidden)? } catch { std.os.Errno { .. } => return .None }
     defer Tree.close(move module)
     read_in_tree(mut module, path, Trust.new(), true)?
 }
