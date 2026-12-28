@@ -1,8 +1,10 @@
 /// How a file's contents travel: literal data and references to blocks the other side has.
 ///
 /// Plain, a token is a number: positive for that many bytes of data, negative for a block, zero
-/// at the end. Compressed, a byte says what follows, runs of blocks collapse, and all the data
-/// of a file is one deflate stream.
+/// at the end. Compressed, a byte says what follows, runs of blocks collapse, and the data is
+/// one stream: with zlib one for each file, with zstd one for the whole session.
+///
+/// So a writer and a reader live as long as the session, and `begin` starts each file.
 namespace brsync
 
 /// Longest piece of plain data. Real rsync reads no more at once.
@@ -17,27 +19,58 @@ priv const T_DATA: u8 = 0x40
 priv const T_RELATIVE: u8 = 0x80
 priv const T_RELATIVE_RUN: u8 = 0xc0
 
+/// How file contents are compressed.
+@derive(Copy, Eq, Show)
+pub enum Zip {
+    Off,
+    /// Matched blocks go through the compressor too, so that data can refer to them.
+    Zlib,
+    /// They don't.
+    Zlibx,
+    Zstd,
+}
+
 pub struct TokenWriter {
-    /// Present when the contents are compressed. A `Vec` of at most one: the state is big.
-    priv zip: Vec<Deflater>
+    priv zip: Zip
+    /// The compressor in use. `Vec`s of at most one: their state is big.
+    priv zlib: Vec<Deflater>
+    priv zstd: Vec<std.compress.zstd.Encoder>
+    /// Compressed and not sent yet.
+    priv packed: std.bytes.Bytes
     /// Matched blocks not written yet: the first and how many.
     priv run_start: u64
     priv run_len: u64
     /// The last block of the run before.
     priv run_end: u64
     priv unflushed: bool
-    priv remembers: bool
 }
 
-pub fn TokenWriter.new(level: Option<u8>, remembers: bool) -> TokenWriter {
-    let zip: Vec<Deflater> = []
-    if level is .Some(l) { zip.push(Deflater.new(l)) }
-    TokenWriter { zip, run_start: 0, run_len: 0, run_end: 0, unflushed: false, remembers }
+pub fn TokenWriter.new(zip: Zip, level: u8) -> TokenWriter {
+    let t = TokenWriter {
+        zip, zlib: Vec.new(), zstd: Vec.new(), packed: std.bytes.Bytes.new(), run_start: 0, run_len: 0, run_end: 0,
+        unflushed: false,
+    }
+    match zip {
+        .Off => {},
+        .Zlib | .Zlibx => t.zlib.push(Deflater.new(level)),
+        // The stream never ends, so nobody would see its checksum.
+        .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 20, checksum: false })),
+    }
+    t
+}
+
+/// Call before each file.
+pub fn TokenWriter.begin(mut t: TokenWriter) {
+    if !t.zlib.is_empty() { t.zlib[0].reset() }
+    t.run_start = 0
+    t.run_len = 0
+    t.run_end = 0
+    t.unflushed = false
 }
 
 pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { std.os.Libc } fails { Fault } {
     if data.is_empty() { return }
-    if t.zip.is_empty() {
+    if t.zip is .Off {
         let at: u64 = 0
         while at < data.len() {
             let to: u64 = std.num.min(at + PIECE, data.len())
@@ -48,28 +81,44 @@ pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { 
         return
     }
     t.end_run(mut c)?
-    t.zip[0].push(data)
+    if t.zip is .Zstd {
+        let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
+        t.zstd[0].push(data, mut out)
+        t.packed = std.bytes.Bytes.from_vec(move out)
+    } else {
+        t.zlib[0].push(data)
+        t.collect()
+    }
     t.unflushed = true
-    t.send_zipped(mut c, ZIPPED_PIECE)?
+    t.send_packed(mut c, ZIPPED_PIECE)?
+}
+
+/// Takes over what the zlib compressor put out.
+priv fn TokenWriter.collect(mut t: TokenWriter) {
+    if t.packed.is_empty() {
+        let empty: std.bytes.Bytes = std.mem.replace(mut t.packed, std.bytes.Bytes.new())
+        t.packed = std.mem.replace(mut t.zlib[0].out, move empty)
+    } else {
+        t.packed.push_bytes(t.zlib[0].out)
+        t.zlib[0].out.clear()
+    }
 }
 
 /// Sends compressed data in full pieces, and what's left once it's at least `least`.
-priv fn TokenWriter.send_zipped(mut t: TokenWriter, mut c: Conn, least: u64) needs { std.os.Libc } fails { Fault } {
-    let out: std.bytes.Bytes = std.mem.replace(mut t.zip[0].out, std.bytes.Bytes.new())
+priv fn TokenWriter.send_packed(mut t: TokenWriter, mut c: Conn, least: u64) needs { std.os.Libc } fails { Fault } {
     let at: u64 = 0
-    while out.len() - at >= std.num.max(least, 1) {
-        let len: u64 = std.num.min(out.len() - at, ZIPPED_PIECE)
+    while t.packed.len() - at >= std.num.max(least, 1) {
+        let len: u64 = std.num.min(t.packed.len() - at, ZIPPED_PIECE)
         c.write([T_DATA | (len >> 8).to_u8(), (len & 0xff).to_u8()])?
-        c.write(out.view_range(at, at + len))?
+        c.write(t.packed.view_range(at, at + len))?
         at += len
     }
-    out.consume(at)
-    t.zip[0].out = move out
+    t.packed.consume(at)
 }
 
 /// Block `index` of the file the receiver has goes here. `data` is its contents.
 pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]) needs { std.os.Libc } fails { Fault } {
-    if t.zip.is_empty() {
+    if t.zip is .Off {
         c.write_i32(-(index.to_i32()) - 1)?
         return
     }
@@ -77,13 +126,20 @@ pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]
     t.end_data(mut c)?
     if t.run_len == 0 { t.run_start = index }
     t.run_len += 1
-    if t.remembers { t.zip[0].remember(data) }
+    if t.zip is .Zlib { t.zlib[0].remember(data) }
 }
 
 priv fn TokenWriter.end_data(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc } fails { Fault } {
     if !t.unflushed { return }
-    t.zip[0].sync()
-    t.send_zipped(mut c, 1)?
+    if t.zip is .Zstd {
+        let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
+        t.zstd[0].flush(mut out)
+        t.packed = std.bytes.Bytes.from_vec(move out)
+    } else {
+        t.zlib[0].sync()
+        t.collect()
+    }
+    t.send_packed(mut c, 1)?
     t.unflushed = false
 }
 
@@ -102,7 +158,7 @@ priv fn TokenWriter.end_run(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc
 }
 
 pub fn TokenWriter.finish(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc } fails { Fault } {
-    if t.zip.is_empty() { c.write_i32(0)?; return }
+    if t.zip is .Off { c.write_i32(0)?; return }
     t.end_run(mut c)?
     t.end_data(mut c)?
     c.write_u8(T_END)?
@@ -117,7 +173,9 @@ pub enum Token {
 }
 
 pub struct TokenReader {
-    priv zip: Vec<Inflater>
+    priv zip: Zip
+    priv zlib: Vec<Inflater>
+    priv zstd: Vec<std.compress.zstd.Decoder>
     pub data: Vec<u8>
     /// Bytes left of a long plain piece.
     priv left: u64
@@ -126,18 +184,35 @@ pub struct TokenReader {
     priv unsynced: bool
     /// Read, but data came out first.
     priv held: Option<Token>
-    priv remembers: bool
 }
 
-pub fn TokenReader.new(compressed: bool, remembers: bool) -> TokenReader fails { Fault } {
-    let zip: Vec<Inflater> = []
-    if compressed { zip.push(Inflater.new()?) }
-    TokenReader { zip, data: Vec.new(), left: 0, next_block: 0, run_left: 0, unsynced: false, held: .None, remembers }
+pub fn TokenReader.new(zip: Zip) -> TokenReader {
+    let t = TokenReader {
+        zip, zlib: Vec.new(), zstd: Vec.new(), data: Vec.new(), left: 0, next_block: 0, run_left: 0, unsynced: false,
+        held: .None,
+    }
+    if zip is .Zstd {
+        t.zstd.push(std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX }))
+    }
+    t
+}
+
+/// Call before each file.
+pub fn TokenReader.begin(mut t: TokenReader) fails { Fault } {
+    if t.zip is .Zlib | .Zlibx {
+        t.zlib.clear()
+        t.zlib.push(Inflater.new()?)
+    }
+    t.left = 0
+    t.next_block = 0
+    t.run_left = 0
+    t.unsynced = false
+    t.held = .None
 }
 
 pub fn TokenReader.next(mut t: TokenReader, mut c: Conn) -> Token needs { std.os.Libc } fails { Fault } {
     t.data.clear()
-    if t.zip.is_empty() { return t.next_plain(mut c)? }
+    if t.zip is .Off { return t.next_plain(mut c)? }
     if t.held is .Some(token) {
         t.held = .None
         return token
@@ -151,12 +226,16 @@ pub fn TokenReader.next(mut t: TokenReader, mut c: Conn) -> Token needs { std.os
     if flag & 0xc0 == T_DATA {
         let len: u64 = ((flag & 0x3f).to_u64() << 8) | c.read_u8()?.to_u64()
         let piece: [u8] = c.take(len)?
-        t.zip[0].push(piece, mut t.data)?
-        t.unsynced = true
+        if t.zip is .Zstd {
+            try { t.zstd[0].push(piece, mut t.data)? } catch { e => { let _ = e; fail Fault.stream("corrupt compressed data") } }
+        } else {
+            t.zlib[0].push(piece, mut t.data)?
+            t.unsynced = true
+        }
         return .Data
     }
     if t.unsynced {
-        t.zip[0].sync(mut t.data)?
+        t.zlib[0].sync(mut t.data)?
         t.unsynced = false
     }
     let token: Token = .End
@@ -194,5 +273,5 @@ priv fn TokenReader.next_plain(mut t: TokenReader, mut c: Conn) -> Token needs {
 
 /// The contents of the block just read, which later compressed data may refer to.
 pub fn TokenReader.remember(mut t: TokenReader, data: [u8]) fails { Fault } {
-    if t.remembers && !t.zip.is_empty() { t.zip[0].remember(data)? }
+    if t.zip is .Zlib { t.zlib[0].remember(data)? }
 }

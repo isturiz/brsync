@@ -62,8 +62,7 @@ pub struct Seeding {
     pub seed: i32
     /// MD5 block checksums start with the seed instead of ending with it.
     pub seed_first: bool
-    /// `zlib`, unlike `zlibx`, puts matched blocks in the compressor's history.
-    pub zip_blocks: bool = true
+    pub zip: Zip = .Off
 }
 
 pub fn Seeding.block_digest(s: Seeding, data: [u8]) -> [u8; 16] {
@@ -252,9 +251,9 @@ priv const LITERAL_HIGH: u64 = 262144
 /// `forward_only` is for a receiver that writes over its old file: blocks before the current
 /// offset are already gone there.
 pub fn send_delta(
-    mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, level: Option<u8>, forward_only: bool,
+    mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, mut out: TokenWriter, forward_only: bool,
 ) -> DeltaStats needs { std.os.Libc } fails { Fault } {
-    let out = TokenWriter.new(level, seeding.zip_blocks)
+    out.begin()
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}
     let done: u64 = 0

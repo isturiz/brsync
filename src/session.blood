@@ -12,7 +12,7 @@ priv const CF_VARINT: i32 = 128
 
 /// Best first. The client's order decides.
 priv const CHECKSUMS: str = "xxh64 md5 md4"
-priv const COMPRESSIONS: str = "zlibx zlib"
+priv const COMPRESSIONS: str = "zstd zlibx zlib"
 
 /// What a request or answer says about its file.
 pub const ITEM_CHANGE: u32 = 1 << 1
@@ -44,7 +44,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     }
     let seed_first: bool = false
     let kind: HashKind = digest_kind(c.protocol)
-    let zip_blocks: bool = true
+    let zip: Zip = if o.compress { .Zlib } else { .Off }
     if c.protocol >= 30 {
         let flags: i32 = 0
         if o.server {
@@ -71,9 +71,10 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
                 _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no checksum in common"),
             }
             if o.compress {
-                zip_blocks = match choose(COMPRESSIONS, read_names(mut c)?, o.server) {
-                    "zlibx" => false,
-                    "zlib" => true,
+                zip = match choose(COMPRESSIONS, read_names(mut c)?, o.server) {
+                    "zstd" => .Zstd,
+                    "zlibx" => .Zlibx,
+                    "zlib" => .Zlib,
                     _ => fail Fault.new(EXIT_UNSUPPORTED, "the two sides have no compression in common"),
                 }
             }
@@ -93,7 +94,7 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     let client_too: bool = c.protocol >= 30 || (o.remove_source && client_receives)
     if o.server || client_too { c.start_mux_out() }
     if !o.server || client_too { c.start_mux_in()? }
-    Seeding { kind, seed, seed_first, zip_blocks }
+    Seeding { kind, seed, seed_first, zip }
 }
 
 priv fn write_names(mut c: Conn, names: str) needs { std.os.Libc } fails { Fault } {

@@ -43,6 +43,16 @@ pub fn Deflater.new(level: u8) -> Deflater {
     }
 }
 
+/// Starts a new stream. The tables keep their old entries, which are all before `base` now and
+/// so out of reach: clearing half a megabyte for every small file would cost more than the file.
+pub fn Deflater.reset(mut d: Deflater) {
+    d.base += d.window.len()
+    d.window.clear()
+    d.acc = 0
+    d.acc_bits = 0
+    d.out.clear()
+}
+
 @inline
 priv fn hash_at(data: [u8], at: u64) -> u64 {
     (std.bytes.load_u32_le(data, at).wrapping_mul(0x9e37_79b1u32) >> (32 - HASH_BITS)).to_u64()

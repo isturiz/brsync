@@ -8,6 +8,8 @@ pub shareable extern service Posix {
     fn utimensat(dir: i32, name: std.ffi.CStr, times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
     fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
     fn mknodat(dir: i32, name: std.ffi.CStr, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
     fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
     fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
@@ -116,12 +118,24 @@ pub fn make_link(dir: std.os.BorrowedDirFd, name: [u8], target: [u8]) needs { Po
     provide { std.mem.Arena } { let _ = Posix.symlinkat(c_name(target)?, dir.raw_fd(), c_name(name)?)? }
 }
 
-/// Sets the modification time, leaving the access time alone. Never follows a symlink.
-pub fn set_mtime(dir: std.os.BorrowedDirFd, name: [u8], sec: i64, nsec: u32) needs { Posix } fails { std.os.Errno } {
-    let times = std.os.FileTimes {
+/// Mode and time of an open file. Without a name there's no C string to build, which for
+/// thousands of small files is most of the work.
+pub fn set_open_mode(fd: i32, mode: u32) needs { Posix } fails { std.os.Errno } { let _ = Posix.fchmod(fd, mode & 0o7777)? }
+
+pub fn set_open_mtime(fd: i32, sec: i64, nsec: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.futimens(fd, modified_at(sec, nsec))?
+}
+
+priv fn modified_at(sec: i64, nsec: u32) -> std.os.FileTimes {
+    std.os.FileTimes {
         access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
         modified: std.os.Timespec { sec, nsec: nsec.to_i64() },
     }
+}
+
+/// Sets the modification time, leaving the access time alone. Never follows a symlink.
+pub fn set_mtime(dir: std.os.BorrowedDirFd, name: [u8], sec: i64, nsec: u32) needs { Posix } fails { std.os.Errno } {
+    let times = modified_at(sec, nsec)
     provide { std.mem.Arena } {
         let _ = Posix.utimensat(dir.raw_fd(), c_name(name)?, times, std.os.AT_SYMLINK_NOFOLLOW)?
     }

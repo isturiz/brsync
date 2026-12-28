@@ -29,6 +29,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         }
     }
 
+    let out = TokenWriter.new(seeding.zip, o.compress_level)
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
     loop {
@@ -68,8 +69,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             write_item(mut c, item)?
             write_sum_head(mut c, sums)?
             let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
-            let level: Option<u8> = if o.compress { .Some(o.compress_level) } else { .None }
-            let stats = send_delta(mut c, mut source, sums, seeding, level, o.inplace)?
+            let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace)?
             if source.damaged {
                 c.io_error = c.io_error | IOERR_GENERAL
                 c.complain("read errors in \"${shown(e.name)}\"")?

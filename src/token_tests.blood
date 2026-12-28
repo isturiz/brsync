@@ -1,12 +1,20 @@
 namespace brsync
 
 /// Replays a mix of data and blocks and checks that the reader sees the same file.
-priv fn replay(level: Option<u8>, remembers: bool, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
+/// Several files in a row, because some compressors carry their state over.
+priv fn replay(zip: Zip, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
+    let w = TokenWriter.new(zip, 6)
+    let r = TokenReader.new(zip)
+    for n in 0u64..3 { if !replay_one(mut w, mut r, seed * 3 + n)? { return false } }
+    true
+}
+
+priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
     let block: u64 = 700
     let old = sample_data(block * 200, seed)
     let want: Vec<u8> = []
     let c = Conn.new(-1, -1)
-    let w = TokenWriter.new(level, remembers)
+    w.begin()
     let x: u64 = seed + 7
     let at: u64 = 0
     for _ in 0u64..60 {
@@ -28,7 +36,7 @@ priv fn replay(level: Option<u8>, remembers: bool, seed: u64) -> bool needs { st
     }
     w.finish(mut c)?
     let back = Conn.over(c.queued())
-    let r = TokenReader.new(level.is_some(), remembers)?
+    r.begin()?
     let got: Vec<u8> = []
     loop {
         match r.next(mut back)? {
@@ -46,8 +54,6 @@ priv fn replay(level: Option<u8>, remembers: bool, seed: u64) -> bool needs { st
 
 test "contents survive, plain and compressed" (seed: u64) {
     provide { std.os.Libc } {
-        assert replay(.None, true, seed)?
-        assert replay(.Some(6), true, seed)?
-        assert replay(.Some(6), false, seed)?
+        for zip in [Zip.Off, Zip.Zlib, Zip.Zlibx, Zip.Zstd] { assert replay(zip, seed)? }
     }
 }

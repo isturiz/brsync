@@ -5,7 +5,7 @@ Package {
     entry: "brsync.main"
     toolchain: "0.0.25"
     ffi: Ffi { symbols: [
-        "readlinkat", "symlinkat", "utimensat", "fchmodat", "fchownat", "mknodat", "mkfifoat",
+        "readlinkat", "symlinkat", "utimensat", "fchmodat", "fchownat", "fchmod", "fchown", "mknodat", "mkfifoat",
         "umask", "geteuid", "getegid", "getgroups", "getpwuid", "getpwnam",
         "getgrgid", "getgrnam", "posix_spawnp", "chdir", "setuid", "setgid", "setgroups",
     ] }

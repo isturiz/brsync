@@ -26,7 +26,7 @@ test "block sizes are sane at every size" {
 
 /// Writes `old` and `new` to files, runs the whole exchange and answers what the receiver
 /// rebuilt and how much of it was sent as data.
-priv fn rebuild(old: [u8], new: [u8], protocol: i32, level: Option<u8>, forward: bool) -> (Vec<u8>, DeltaStats)
+priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) -> (Vec<u8>, DeltaStats)
     needs { std.os.Libc, std.sys.Fs, std.sys.Env }
     fails { Fault, std.sys.IoError, std.os.Errno }
 {
@@ -54,12 +54,14 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, level: Option<u8>, forward:
     let sums = read_sums(mut asked, seeding.kind.len())?
 
     let answer = Conn.new(-1, wire_fd.borrow().raw_fd())
+    let writer = TokenWriter.new(zip, 6)
     let source = FileWindow.new(new_fd.borrow().raw_fd(), new.len())
-    let stats = send_delta(mut answer, mut source, sums, seeding, level, forward)?
+    let stats = send_delta(mut answer, mut source, sums, seeding, mut writer, forward)?
     answer.flush()?
     let reply: Vec<u8> = std.sys.Fs.read(wire)?
     let c = Conn.over(reply[request.len()..reply.len()])
-    let r = TokenReader.new(level.is_some(), true)?
+    let r = TokenReader.new(zip)
+    r.begin()?
     let got: Vec<u8> = []
     loop {
         match r.next(mut c)? {
@@ -90,13 +92,13 @@ test "an edited file is rebuilt from few bytes" (seed: u64) {
         new.push_bytes(old[203_333..old.len()])
         new[50_000] = new[50_000] ^ 1
         for protocol in [29i32, 30, 31] {
-            for level in [Option<u8>.None, Option<u8>.Some(6)] {
-                let (got, stats) = rebuild(old, new, protocol, level, false)?
+            for zip in [Zip.Off, Zip.Zlib, Zip.Zlibx, Zip.Zstd] {
+                let (got, stats) = rebuild(old, new, protocol, zip, false)?
                 assert got == new
                 assert stats.literal < 6000 && stats.literal + stats.matched == new.len()
             }
         }
-        let (got, _) = rebuild(old, new, 31, .None, true)?
+        let (got, _) = rebuild(old, new, 31, .Off, true)?
         assert got == new
     }
 }
@@ -106,7 +108,7 @@ test "sizes around the edges of a block" {
         let base = sample_data(5000, 1)
         for a in [0u64, 1, 699, 700, 701, 1400, 1401, 5000] {
             for b in [0u64, 1, 699, 700, 701, 1399, 1400, 1401, 5000] {
-                let (got, stats) = rebuild(base[0..a], base[0..b], 31, .None, false)?
+                let (got, stats) = rebuild(base[0..a], base[0..b], 31, .Off, false)?
                 assert got == base[0..b].to_vec()
                 if a == b && a > 0 { assert stats.literal == 0 }
             }
@@ -116,7 +118,7 @@ test "sizes around the edges of a block" {
 
 test "a big file with nothing in common" {
     provide { std.sys.Host, std.os.Libc } {
-        let (got, stats) = rebuild(sample_data(900_000, 5), sample_data(3_000_000, 6), 31, .None, false)?
+        let (got, stats) = rebuild(sample_data(900_000, 5), sample_data(3_000_000, 6), 31, .Off, false)?
         assert got == sample_data(3_000_000, 6)
         assert stats.matched == 0
     }

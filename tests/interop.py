@@ -202,6 +202,9 @@ def backup_dir(s, d): backup(s, d)
 @scenario("-a --inplace --no-whole-file", protocols=True)
 def inplace(s, d): delta(s, d)
 
+@scenario("-rlt --inplace")
+def inplace_without_modes(s, d): without_times_or_modes(s, d)
+
 @scenario("-aS")
 def sparse(s, d):
     write(f"{s}/holes", b"start" + bytes(3_000_000) + b"end"); write(f"{s}/all-zero", bytes(500_000)); write(f"{s}/tail", b"x" * 5000 + bytes(100_000))
