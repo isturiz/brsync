@@ -737,7 +737,8 @@ priv fn Guest.refusal(v: Guest, o: Options, converts: bool) -> Option<Fault> {
 
 /// Applies what the module says about how its files are copied, over what the client asked for.
 priv fn Module.settle(m: Module, mut o: Options, jailed: bool, vars: Vec<(str, str)>) needs { std.sys.Env } fails { Fault } {
-    if m.fake_super { o.fake_super = true }
+    // Whatever the client says of --super.
+    if m.fake_super { o.fake_super = true; o.super_user = .None }
     if m.timeout > 0 { o.timeout = m.timeout }
     if m.ignore_errors { o.ignore_errors = true }
     o.ignore_unreadable = m.ignore_unreadable
