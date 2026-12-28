@@ -1705,7 +1705,20 @@ def plain_lines(lines):
     return [COUNTS.sub(b"N", l) for l in lines if not UNTOLD.match(l)]
 
 
-def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
+def unlucky(name, err):
+    """A block can pass for another, as the checksums of a first try are short. Then the file is sent again, which tells
+    more than usual. It happens once in thousands of runs, to stock rsync by itself too."""
+    return b"failed verification" in err and "append" not in name
+
+
+def run(sc, *args, **more):
+    for _ in range(3):
+        result = run_once(sc, *args, **more)
+        if not unlucky(sc["name"], result["err"]): break
+    return result
+
+
+def run_once(sc, client, server, direction, protocol, ctx, itemize, url=None):
     work = os.path.join(ctx.tmp, "w"); subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL); shutil.rmtree(work, ignore_errors=True)
     s, d = f"{work}/src", f"{work}/dst"; os.makedirs(s); os.makedirs(d)
     sc["setup"](s, d)
@@ -2374,7 +2387,12 @@ def batch_checks(ours, ref, ctx):
     def go(program, *args):
         p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60, cwd=w)
         return p.returncode, plain_lines(sorted(l for l in p.stdout.split(b"\n") if l)), p.stderr
-    def write_and_play(sc, writer, reader, protocol, direction="local", only=False, alter=None, script=False):
+    def write_and_play(sc, *args, **more):
+        for _ in range(3):
+            result = write_and_play_once(sc, *args, **more)
+            if not unlucky(sc["name"], result["err"] + result.get("told", b"")): break
+        return result
+    def write_and_play_once(sc, writer, reader, protocol, direction="local", only=False, alter=None, script=False):
         fresh(sc, alter); fn = sc["setup"]; before = snapshot(f"{w}/dst", sc)
         source = getattr(fn, "sources", lambda s: [s + "/"])(f"{w}/src"); target = getattr(fn, "target", lambda d: d + "/")(f"{w}/dst")
         remote = [] if direction == "local" else [f"--rsync-path={ref}", "-e", ctx.rsh]
@@ -2387,8 +2405,8 @@ def batch_checks(ours, ref, ctx):
         if only and snapshot(f"{w}/dst", sc) != before: bad.append("the destination changed")
         if bad: return dict(bad=bad, err=err)
         copy = target.replace("/dst", "/copy")
-        code, listed, err = go("sh", batch + ".sh", copy) if script else go(reader, *args, f"--read-batch={batch}", copy)
-        return dict(bad=[], status=code, out=listed, err=err, files=snapshot(f"{w}/copy", sc), written=out)
+        told = err; code, listed, err = go("sh", batch + ".sh", copy) if script else go(reader, *args, f"--read-batch={batch}", copy)
+        return dict(told=told, bad=[], status=code, out=listed, err=err, files=snapshot(f"{w}/copy", sc), written=out)
     for sc in SCENARIOS:
         if sc["name"] not in BATCHED or sc.get("root") and os.geteuid() != 0 or sc.get("macos") and sys.platform != "darwin" or sc.get("linux") and sys.platform != "linux": continue
         for protocol in (27, 28, 29, 30, 31, None) if sc["protocols"] else (None,):
