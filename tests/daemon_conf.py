@@ -7,7 +7,7 @@ log says, or what a program of the administrator was told.
 
     tests/daemon_conf.py build/brsync [--rsync PATH] [-k TEXT]
 """
-import argparse, concurrent.futures, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, glob, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 CASES = []
@@ -135,7 +135,8 @@ case("log without transfers", ("log file = {W}/log\n", RW + "reverse lookup = no
 case("log of a module", ("log file = {W}/log\n", RW + "reverse lookup = no\nlog file = {W}/own\ntransfer logging = yes"), PUSH, logs="own")
 case("pid file", ("pid file = {W}/pid\n", ""), PULL, lambda t: t.note("pid", os.path.exists(f"{t.w}/pid") and open(f"{t.w}/pid").read().strip() == str(t.daemon.pid)))
 
-SAY = "sh -c 'env | grep ^RSYNC_ | grep -v \"PID=\\|HOST_NAME\\|RAW_STATUS\" | sort >> {W}/told; echo {0} >> {W}/told'"
+# Each in a file of its own: the last program of a visit can still run when the first of the next one does.
+SAY = "sh -c 'exec > {W}/told.$$; env | grep ^RSYNC_ | grep -v \"PID=\\|HOST_NAME\\|RAW_STATUS\" | sort; echo {0}'"
 def told(when, how=SAY): return f"{when} exec = {how.replace('{0}', when)}\n"
 case("programs around a transfer", RW + told("pre-xfer") + told("post-xfer") + told("early"), PULL, PUSH, "{U}/m/nothing {W}/o/", tells="told")
 case("programs told of the user", AUTH.format("bob") + told("pre-xfer") + told("post-xfer"), *people("bob"), password="tiger", tells="told")
@@ -210,7 +211,7 @@ class Trial:
 
     def finish(t):
         # What runs after the last visit takes its time on a busy machine.
-        size = lambda: [os.path.getsize(p) if os.path.exists(p := f"{t.w}/{t.c[k]}") else 0 for k in ("logs", "tells") if k in t.c]
+        size = lambda: [os.path.getsize(p) for k in ("logs", "tells") if k in t.c for p in sorted(glob.glob(f"{t.w}/{t.c[k]}*"))]
         time.sleep(0.15); before = None
         while before != size(): before = size(); time.sleep(0.3 if before else 0)
         t.daemon.send_signal(signal.SIGTERM)
@@ -228,13 +229,14 @@ class Trial:
                     seen[os.path.relpath(p, t.w)] = (oct(s.st_mode), s.st_uid, s.st_gid, when if not stat.S_ISDIR(s.st_mode) else "", kind)
         for key in ("logs", "tells"):
             if key not in t.c: continue
-            path = f"{t.w}/{t.c[key]}"; lines = open(path, errors="replace").read().splitlines() if os.path.exists(path) else ["no file"]
+            files = sorted(glob.glob(f"{t.w}/{t.c[key]}*")) if key == "tells" else [p] if os.path.exists(p := f"{t.w}/{t.c[key]}") else []
+            texts = [open(p, errors="replace").read() for p in files] or ["no file"]
+            # What each program was told is one thing, whatever the order they ran in.
+            lines = [l for x in texts for l in x.splitlines()] if key == "logs" else [x.replace("\n", " ") for x in texts]
             clean = [re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\d+\] ", "", l).replace(str(t.port), "PORT").replace(t.w, "{W}") for l in lines]
             clean = [re.sub(r"(sent|received) [\d,]+ bytes", r"\1 N bytes", l) for l in clean if not re.match(r"rsyncd version|brsync|connect from|name lookup|sent 0 bytes", l)]
             # The connection that only found out whether it listens can end in a complaint.
             clean = [l for l in clean if not re.match(r"rsync: .*(safe_read failed|connection unexpectedly closed \(0 bytes)|rsync error: error in rsync protocol data stream \(code 12\)", l)]
-            # One visit's last program may run while the next one begins.
-            if key == "tells": clean = re.findall(r"(?:.*=.*\n)*.*(?:\n|$)", "\n".join(clean))
             seen[key] = sorted(clean)
         return seen
 
