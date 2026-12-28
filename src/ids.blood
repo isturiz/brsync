@@ -1,0 +1,86 @@
+/// Users and groups. Numbers rarely mean the same on two machines, so names travel with them.
+namespace brsync
+
+/// The text a C pointer leads to.
+priv fn text_at(address: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let at = std.ffi.Ptr.from_raw<u8>(address)
+    while out.len() < 256 {
+        let b: u8 = at.add(out.len()).read()
+        if b == 0 { break }
+        out.push(b)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum IdKind { User, Group }
+
+/// The user and group database. Reading what C hands back takes raw pointers, so that stays
+/// behind this service and nothing else needs `std.Unsafe`.
+pub service Accounts {
+    fn name_of(kind: IdKind, id: u32) -> Option<Vec<u8>>;
+    fn number_of(kind: IdKind, name: [u8]) -> Option<u32>;
+}
+
+/// `struct passwd` and `struct group` both start with the name and have the number at byte 16,
+/// on macOS and on Linux.
+pub layer Accounts.Live: Accounts needs { Posix, std.Unsafe } {
+    fn name_of(kind: IdKind, id: u32) -> Option<Vec<u8>> {
+        let found = if kind is .User { Posix.getpwuid(id) } else { Posix.getgrgid(id) }
+        let .Some(record) = found else { return .None }
+        .Some(text_at(record.read()))
+    }
+    fn number_of(kind: IdKind, name: [u8]) -> Option<u32> {
+        provide { std.mem.Arena } {
+            let c_name = try { std.ffi.CStr.from_bytes(name)? } catch { std.Malformed { .. } => return .None }
+            let found = if kind is .User { Posix.getpwnam(c_name) } else { Posix.getgrnam(c_name) }
+            let .Some(record) = found else { return .None }
+            .Some((record.add(2).read() & 0xffff_ffff).to_u32())
+        }
+    }
+}
+
+/// The groups this process may give files to.
+pub fn my_groups() -> Vec<u32> needs { Posix } {
+    let list: Vec<u32> = std.Vec.filled(256, 0u32)
+    let count: i32 = try { Posix.getgroups(256, mut list)? } catch { std.os.Errno { .. } => 0 }
+    list.truncate(count.to_u64())
+    list.push(Posix.getegid())
+    list
+}
+
+/// Sends the names of the ids in use. Zero is root everywhere and ends the list.
+pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind) needs { std.os.Libc, Accounts } fails { Fault } {
+    let seen: std.Set<u32> = std.Set.new()
+    for e in list {
+        let id: u32 = if kind is .User { e.uid } else { e.gid }
+        if id == 0 || !seen.insert(id) { continue }
+        if Accounts.name_of(kind, id) is .Some(name) {
+            if name.is_empty() || name.len() > 255 { continue }
+            c.write_number(id.to_i32())?
+            c.write_u8(name.len().to_u8())?
+            c.write(name)?
+        }
+    }
+    c.write_number(0)?
+}
+
+/// Reads the names and gives every entry the number its owner has here.
+pub fn receive_names(mut c: Conn, mut list: Vec<Entry>, kind: IdKind) needs { std.os.Libc, Accounts } fails { Fault } {
+    let here: Map<u32, u32> = Map.new()
+    loop {
+        let id: u32 = c.read_number()?.to_u32()
+        if id == 0 { break }
+        let len: u64 = c.read_u8()?.to_u64()
+        let name: Vec<u8> = c.take(len)?.to_vec()
+        if Accounts.number_of(kind, name) is .Some(local) { here.insert(id, local) }
+    }
+    for i in 0..list.len() {
+        if kind is .User {
+            if here.lookup(list[i].uid) is .Some(local) { list[i].uid = local }
+        } else if here.lookup(list[i].gid) is .Some(local) {
+            list[i].gid = local
+        }
+    }
+}

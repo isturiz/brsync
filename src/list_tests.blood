@@ -1,0 +1,89 @@
+namespace brsync
+
+priv fn meta_of(mode: u32, size: i64, mtime: i64) -> Meta {
+    Meta { mode, size, mtime, nsec: 0, uid: 501, gid: 20, rdev: 0, dev: 1, ino: 2, nlink: 1 }
+}
+
+priv fn sample(protocol: i32) -> Vec<Entry> {
+    let list: Vec<Entry> = []
+    let add = [
+        (".", S_IFDIR | 0o755, 0i64), ("b.txt", S_IFREG | 0o644, 5), ("a", S_IFDIR | 0o755, 0),
+        ("a/x", S_IFREG | 0o600, 5_000_000_000), ("a.b", S_IFREG | 0o644, 1), ("z", S_IFLNK | 0o777, 3),
+        ("fifo", S_IFIFO | 0o644, 0), ("a/x2", S_IFREG | 0o600, 9),
+    ]
+    for (name, mode, size) in add {
+        let e = Entry.new(std.bytes.of_str(name), meta_of(mode, size, 1_700_000_000 + size % 3))
+        if is_link(mode) { e.target = b"b.txt".to_vec() }
+        if name == "a/x" || name == "a/x2" { e.hard = .Some(3); e.size = 5_000_000_000; e.mtime = 1 }
+        if is_dir(mode) { e.content = true; e.top = name == "." }
+        if protocol >= 31 && is_reg(mode) { e.nsec = 123_456_789 }
+        list.push(move e)
+    }
+    list
+}
+
+test "files come before directories from protocol 29 on" {
+    let list = sample(31)
+    sort_list(mut list, 31)
+    assert std.text.join([shown(e.name) for e in list], " ") == ". a.b b.txt fifo z a a/x a/x2"
+    sort_list(mut list, 27)
+    assert std.text.join([shown(e.name) for e in list], " ") == ". a a.b a/x a/x2 b.txt fifo z"
+}
+
+test "directories compare with their slash" {
+    assert name_order(b"a", true, b"a.b", true, 31) is .Greater
+    assert name_order(b"a", true, b"a/x", false, 31) is .Less
+    assert name_order(b"a/z", false, b"a/b/c", false, 31) is .Less
+    assert name_order(b"a", false, b"a.b", false, 31) is .Less
+    assert name_order(b"d/a/x", false, b"d/b", false, 31) is .Greater
+    assert name_order(b"x", false, b"x", false, 31) is .Equal
+}
+
+test "the order is a total order" (seed: u64) {
+    let names: Vec<str> = ["a", "a/b", "a.b", "a.b/c", "ab", "a/b/c", ".", "a-", "a/a", "b"]
+    for x in names { for y in names { for z in names { for bits in 0u64..8 {
+        let dx: bool = bits & 1 != 0 || x == "."
+        let dy: bool = bits & 2 != 0 || y == "."
+        let dz: bool = bits & 4 != 0 || z == "."
+        let p: i32 = 27 + (seed % 5).to_i32()
+        let xy = name_order(x, dx, y, dy, p)
+        assert name_order(y, dy, x, dx, p) == xy.reverse()
+        if xy is .Less && name_order(y, dy, z, dz, p) is .Less { assert name_order(x, dx, z, dz, p) is .Less }
+    } } } }
+}
+
+test "a list survives the wire in every protocol" {
+    provide { std.os.Libc } {
+        for protocol in [27i32, 28, 29, 30, 31] {
+            for digest in [false, true] {
+                let f = Fields {
+                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true,
+                    digest, ids_by_name: true,
+                }
+                let list = sample(protocol)
+                let out = Conn.new(-1, -1)
+                out.protocol = protocol
+                send_list(mut out, list, f, 0)?
+                let back = Conn.over(out.queued())
+                back.protocol = protocol
+                let got = receive_list(mut back, f)?
+                assert got.list.len() == list.len()
+                for i in 0..list.len() {
+                    let a: Entry = list[i]
+                    let b: Entry = got.list[i]
+                    assert a.name == b.name && a.mode == b.mode && a.size == b.size
+                    assert a.mtime == b.mtime && a.nsec == b.nsec && a.uid == b.uid && a.gid == b.gid
+                    assert a.target == b.target
+                    if a.hard.is_some() { assert b.hard.is_some() }
+                }
+                assert got.list[3].hard == got.list[7].hard
+                assert !back.has(1)?
+            }
+        }
+    }
+}
+
+test "names that climb out are refused" {
+    for bad in ["..", "../x", "a/../b", "a/..", "/etc/passwd", ""] { assert (try check_name(bad)).is_err() }
+    for good in ["a", "a..b", "..a/b", "a/b.."] { assert (try check_name(good)).is_ok() }
+}

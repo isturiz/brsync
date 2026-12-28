@@ -1,0 +1,53 @@
+namespace brsync
+
+priv fn split(arg: str, relative: bool) -> str {
+    let s = Source.parse(arg, relative)
+    "${shown(s.base)}|${shown(s.name)}"
+}
+
+test "source arguments split where rsync splits them" {
+    assert split("src", false) == ".|src"
+    assert split("src/", false) == "src/|."
+    assert split("a/b/src", false) == "a/b|src"
+    assert split("/src", false) == "/|src"
+    assert split("/", false) == "/|."
+    assert split(".", false) == ".|."
+    assert split("a/..", false) == "a/..|."
+    assert split("a//b/./c/", true) == "a//b|c"
+    assert split("a/b/", true) == ".|a/b"
+    assert split("/a/b", true) == "/|a/b"
+}
+
+test "links that leave the tree are noticed" {
+    assert is_unsafe_link(b"a", b"/etc") && is_unsafe_link(b"a", b"../x") && is_unsafe_link(b"d/a", b"../../x")
+    assert !is_unsafe_link(b"d/a", b"../x") && !is_unsafe_link(b"a", b"b/../c")
+}
+
+test "users resolve both ways" {
+    provide { Posix, std.Unsafe } { provide { Accounts.Live } {
+        assert Accounts.name_of(.User, 0) is .Some(n) && n == b"root".to_vec()
+        assert Accounts.number_of(.User, b"root") is .Some(z) && z == 0
+        assert Accounts.number_of(.Group, b"no such group here").is_none()
+    } }
+}
+
+test "a tree becomes a list" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("src/d/e"))?
+        for name in ["a", "d/b", "d/e/c", "d/skip.o"] { std.sys.write_text(tmp.join("src/$name"), name)? }
+        std.os.link_bytes(tmp.join("src/a"), tmp.join("src/a2"))?
+        let o = Options.new()
+        o.recursive = true
+        o.hard_links = true
+        o.filter.add_pattern(false, b"*.o")
+        let c = Conn.new(-1, -1)
+        let root: str = tmp.join("src/")?
+        let w = walk_sources(mut c, o, [std.bytes.of_str(root)])?
+        sort_list(mut w.list, 31)
+        assert std.text.join([shown(e.name) for e in w.list], " ") == ". a a2 d d/b d/e d/e/c"
+        assert w.list[1].hard.is_some() && w.list[1].hard == w.list[2].hard && w.list[4].hard.is_none()
+        assert w.io_error == 0 && w.list[0].top && w.list[3].content
+    }
+}

@@ -109,6 +109,9 @@ pub fn Conn.over(data: [u8]) -> Conn {
     c
 }
 
+/// Output not sent yet, for tests.
+pub fn Conn.queued(c: Conn) -> [u8] from { c } { c.output.view_range(c.output_at, c.output.len()) }
+
 /// Input read ahead of the switch belongs to the first frame.
 pub fn Conn.start_mux_in(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     if c.mux_in { return }
@@ -337,6 +340,18 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
     }
     // MSG_LOG, MSG_NOOP, MSG_SUCCESS, MSG_REDO, MSG_NO_SEND and MSG_IO_TIMEOUT need no answer:
     // the phases already account for files that never arrive.
+}
+
+/// Tells the user about a file that went wrong.
+pub fn Conn.complain(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
+    let line: str = "brsync: $text\n"
+    if c.is_server { c.write_message(MSG_ERROR_XFER, line)? } else { std.os.write_stderr(line) }
+}
+
+/// Lists something on the user's standard output.
+pub fn Conn.inform(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
+    let line: str = "$text\n"
+    if c.is_server { c.write_message(MSG_INFO, line)? } else { write_fully(1, line) }
 }
 
 /// Best effort: a closed terminal is no reason to stop a transfer.

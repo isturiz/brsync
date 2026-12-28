@@ -13,6 +13,11 @@ pub shareable extern service Posix {
     fn umask(mode: u32) -> u32 = "umask";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
+    fn getgroups(count: i32, @ptr mut list: [u32]) -> i32 fails { std.os.Errno } = "getgroups";
+    fn getpwuid(uid: u32) -> Option<std.ffi.Ptr<u64>> = "getpwuid";
+    fn getpwnam(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "getpwnam";
+    fn getgrgid(gid: u32) -> Option<std.ffi.Ptr<u64>> = "getgrgid";
+    fn getgrnam(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "getgrnam";
 }
 
 pub const S_IFMT: u32 = 0o170000
@@ -180,17 +185,19 @@ pub linear struct Tree {
     priv root: std.os.DirFd
     priv names: Vec<Vec<u8>>
     priv dirs: Vec<std.os.DirFd>
+    /// Walk through symlinks after all, for `--copy-links`.
+    pub follow: bool
 }
 
 /// Opens `path`, which may itself be a symlink to a directory.
 pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let here: [u8] = b"."
     let root: std.os.DirFd = std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>() }
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false }
 }
 
 pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
-    let Tree { root, names: _, dirs } = move t
+    let Tree { root, names: _, dirs, follow: _ } = move t
     std.os.DirFd.close_quiet(move root)
     std.Vec.drain_with(move dirs) { move d => std.os.DirFd.close_quiet(move d) }
 }
@@ -212,10 +219,11 @@ pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } need
             continue
         }
         t.keep(depth)
-        let next: std.os.DirFd = if depth == 0 {
-            t.root.open_dir_at_nofollow_bytes(part)?
+        let from: std.os.BorrowedDirFd = if depth == 0 { t.root.borrow_dir() } else { t.dirs[depth - 1].borrow_dir() }
+        let next: std.os.DirFd = if t.follow {
+            from.open_dir_at_bytes(part)?
         } else {
-            t.dirs[depth - 1].open_dir_at_nofollow_bytes(part)?
+            from.open_dir_at_nofollow_bytes(part)?
         }
         t.names.push(part.to_vec())
         t.dirs.push_linear(move next)
@@ -247,7 +255,7 @@ pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } 
             t.root.fstatat_bytes(b".", 0)?
         } else {
             let dir = t.parent(path)?
-            dir.fstatat_bytes(leaf_of(path), std.os.AT_SYMLINK_NOFOLLOW)?
+            dir.fstatat_bytes(leaf_of(path), if t.follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
         }
     } catch {
         std.os.Errno { code } => {

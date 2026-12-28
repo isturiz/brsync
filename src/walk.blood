@@ -1,0 +1,226 @@
+/// The sender's side of the file list: from the paths the user named to the entries to send.
+namespace brsync
+
+pub const IOERR_GENERAL: i32 = 1
+pub const IOERR_VANISHED: i32 = 2
+pub const IOERR_DEL_LIMIT: i32 = 4
+
+/// One source argument: the directory names are relative to, and the name to start from.
+@derive(Eq, Show)
+pub struct Source {
+    pub base: Vec<u8>
+    /// `.` when the argument means a directory's contents.
+    pub name: Vec<u8>
+}
+
+/// Drops `.` components and doubled slashes.
+priv fn tidy(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < path.len() {
+        let end: u64 = std.bytes.find_byte(path, at, path.len(), '/')
+        let part: [u8] = path[at..end]
+        at = end + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(part)
+    }
+    if out.is_empty() { b".".to_vec() } else { out }
+}
+
+pub fn Source.parse(arg: [u8], relative: bool) -> Source {
+    if arg.is_empty() { return Source { base: b".".to_vec(), name: b".".to_vec() } }
+    if relative {
+        // "/./" marks where the kept part starts.
+        let mark: u64 = std.bytes.find(arg, 0, arg.len(), b"/./")
+        if mark < arg.len() {
+            return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]) }
+        }
+        return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg) }
+    }
+    let leaf: [u8] = leaf_of(arg)
+    if leaf.is_empty() || std.bytes.eq(leaf, b".") || std.bytes.eq(leaf, b"..") {
+        return Source { base: arg.to_vec(), name: b".".to_vec() }
+    }
+    let dir: [u8] = parent_of(arg)
+    let base: Vec<u8> = if dir.is_empty() { if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() } } else { dir.to_vec() }
+    Source { base, name: leaf.to_vec() }
+}
+
+pub struct Walked {
+    pub list: Vec<Entry>
+    pub sources: Vec<Source>
+    pub io_error: i32
+}
+
+/// A symlink whose target leaves the tree it's in.
+pub fn is_unsafe_link(name: [u8], target: [u8]) -> bool {
+    if target.is_empty() || target[0] == '/' { return true }
+    let depth: i64 = 0
+    for b in name { if b == '/' { depth += 1 } }
+    let at: u64 = 0
+    while at < target.len() {
+        let end: u64 = std.bytes.find_byte(target, at, target.len(), '/')
+        let part: [u8] = target[at..end]
+        at = end + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") { depth -= 1 } else { depth += 1 }
+        if depth < 0 { return true }
+    }
+    false
+}
+
+/// The checksum of a whole file, as `--checksum` compares it.
+pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind) -> [u8; 16] needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = dir.open_at_bytes(name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), 0)?
+    defer std.os.close(move fd) ?? ()
+    let h = Hasher.new(kind)
+    let chunk: Vec<u8> = std.Vec.filled(262144, 0u8)
+    loop {
+        let got: u64 = fd.read(mut chunk)?
+        if got == 0 { break }
+        h.update(chunk[0..got])
+    }
+    h.digest()
+}
+
+pub fn digest_kind(protocol: i32) -> HashKind { if protocol >= 30 { .Md5 } else { .Md4 } }
+
+priv struct Walker {
+    list: Vec<Entry>
+    io_error: i32
+    /// Which group a (device, inode) pair is.
+    groups: Map<(u64, u64), u64>
+}
+
+/// Builds the unsorted list for `o.paths`.
+pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
+    let w = Walker { list: Vec.new(), io_error: 0, groups: Map.new() }
+    let sources: Vec<Source> = []
+    for arg in paths {
+        let s = Source.parse(arg, o.relative)
+        let index: u64 = sources.len()
+        try { w.walk_source(mut c, o, s, index)? } catch {
+            std.os.Errno { code } => {
+                w.io_error = w.io_error | IOERR_GENERAL
+                c.complain("link_stat \"${shown(arg)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+            },
+            Fault { code, message } => fail Fault { code, message },
+        }
+        sources.push(move s)
+    }
+    Walked { list: std.mem.take(mut w.list), sources, io_error: w.io_error }
+}
+
+priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
+    let tree = Tree.open(s.base)?
+    defer Tree.close(move tree)
+    tree.follow = o.copy_links
+    let .Some(meta) = tree.stat(s.name)? else { fail std.os.Errno { code: std.os.ENOENT } }
+    if o.relative && !std.bytes.eq(s.name, b".") {
+        // The directories on the way, without their contents.
+        for at in 0..s.name.len() {
+            if s.name[at] != '/' { continue }
+            let above: Vec<u8> = s.name[0..at].to_vec()
+            if tree.stat(above)? is .Some(m) {
+                let e = Entry.new(move above, m)
+                e.root = index
+                w.list.push(move e)
+            }
+        }
+    }
+    let root: bool = std.bytes.eq(s.name, b".")
+    if !root && o.filter.excludes(s.name, is_dir(meta.mode), .Sending) { return }
+    if is_dir(meta.mode) && !o.recursive && !o.dirs {
+        c.inform("skipping directory ${shown(s.name)}")?
+        return
+    }
+    let before: u64 = w.list.len()
+    w.add(mut c, o, mut tree, s.name, meta, index)?
+    if !is_dir(meta.mode) || w.list.len() == before { return }
+    let descend: bool = o.recursive || root
+    w.list[before].top = descend
+    w.list[before].content = descend
+    if !descend { return }
+
+    let pending: Vec<Vec<u8>> = [s.name.clone()]
+    loop {
+        let dir: Vec<u8> = pending.pop() ?? break
+        let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch {
+            std.os.Errno { code } => {
+                w.io_error = w.io_error | (if code == std.os.ENOENT { IOERR_VANISHED } else { IOERR_GENERAL })
+                c.complain("opendir \"${shown(dir)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+                continue
+            },
+        }
+        for item in names {
+            let path: Vec<u8> = join_path(dir, item.name)
+            let found: Option<Meta> = try { tree.stat(path)? } catch {
+                std.os.Errno { code } => {
+                    w.io_error = w.io_error | IOERR_GENERAL
+                    c.complain("readlink_stat(\"${shown(path)}\") failed: ${std.os.Errno { code }.message()} ($code)")?
+                    continue
+                },
+            }
+            let .Some(m) = found else {
+                if o.copy_links {
+                    w.io_error = w.io_error | IOERR_GENERAL
+                    c.complain("symlink has no referent: \"${shown(path)}\"")?
+                }
+                continue
+            }
+            if o.filter.excludes(path, is_dir(m.mode), .Sending) { continue }
+            let into: bool = is_dir(m.mode) && o.recursive && (!o.one_file_system || m.dev == meta.dev)
+            let at: u64 = w.list.len()
+            w.add(mut c, o, mut tree, path, m, index)?
+            if into && w.list.len() > at {
+                w.list[at].content = true
+                pending.push(move path)
+            }
+        }
+    }
+}
+
+/// Adds one file, unless the options leave its type out.
+priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], m: Meta, index: u64) needs { std.os.Libc, Posix } fails { Fault } {
+    let e = Entry.new(path.to_vec(), m)
+    e.root = index
+    if is_link(m.mode) {
+        if !o.links {
+            if o.verbose > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
+            return
+        }
+        try { e.target = read_link(tree.parent(path)?, leaf_of(path))? } catch {
+            std.os.Errno { code } => {
+                w.io_error = w.io_error | IOERR_GENERAL
+                c.complain("readlink \"${shown(path)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
+                return
+            },
+        }
+        if o.safe_links && is_unsafe_link(path, e.target) {
+            if o.verbose > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
+            return
+        }
+    } else if !is_dir(m.mode) && !is_reg(m.mode) {
+        if (is_device(m.mode) && !o.devices) || (is_special(m.mode) && !o.specials) {
+            if o.verbose > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
+            return
+        }
+        e.size = 0
+    }
+    if o.hard_links && !is_dir(m.mode) && m.nlink > 1 {
+        let key: (u64, u64) = (m.dev, m.ino)
+        let group: u64 = w.groups.lookup(key) ?? w.groups.len()
+        w.groups.insert(key, group)
+        e.hard = .Some(group)
+    }
+    if o.checksum && is_reg(m.mode) {
+        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), digest_kind(c.protocol))? } catch {
+            std.os.Errno { code } => {
+                // It fails again, and is reported, if the receiver asks for it.
+                if code == std.os.ENOENT { w.io_error = w.io_error | IOERR_VANISHED }
+            },
+        }
+    }
+    w.list.push(move e)
+}

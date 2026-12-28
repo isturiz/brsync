@@ -1,0 +1,448 @@
+/// The file list: what each entry holds, the order both sides agree on, and its wire form.
+///
+/// Files are named by their position in the sorted list from here on, so the order is part of
+/// the protocol. Up to protocol 28 it is plain byte order. From 29 on, a directory's files
+/// come before its subdirectories.
+namespace brsync
+
+pub struct Entry {
+    /// Relative to the root of the transfer; `.` is the root itself.
+    pub name: Vec<u8>
+    pub mode: u32
+    pub size: i64
+    pub mtime: i64
+    pub nsec: u32
+    pub uid: u32
+    pub gid: u32
+    pub major: u32
+    pub minor: u32
+    /// A symlink's target.
+    pub target: Vec<u8>
+    pub digest: [u8; 16]
+    /// Entries with the same number are names of one file. The number means nothing else.
+    pub hard: Option<u64>
+    /// A directory whose contents are in the list, so that what isn't there can be deleted.
+    pub content: bool
+    /// Named by the user, not found by descending.
+    pub top: bool
+    /// Which source argument it came from. Only the sender knows.
+    pub root: u64
+    /// Dropped as a duplicate. It keeps its number.
+    pub skipped: bool
+}
+
+pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
+    Entry {
+        name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, uid: m.uid, gid: m.gid,
+        major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
+        minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
+        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, root: 0,
+        skipped: false,
+    }
+}
+
+pub fn Entry.is_root(e: Entry) -> bool { e.name.len() == 1 && e.name[0] == '.' }
+
+// ---- order
+
+priv fn rank(yes: bool) -> u8 { if yes { 1 } else { 0 } }
+
+pub fn name_order(a: [u8], a_dir: bool, b: [u8], b_dir: bool, protocol: i32) -> std.Ordering {
+    if protocol < 29 { return std.bytes.cmp(a, b) }
+    let a_root: bool = std.bytes.eq(a, b".")
+    let b_root: bool = std.bytes.eq(b, b".")
+    if a_root || b_root { return rank(b_root).cmp(rank(a_root)) }
+    let same: u64 = std.bytes.common_prefix_len(a, b)
+    if same == a.len() && same == b.len() { return rank(a_dir).cmp(rank(b_dir)) }
+    let start: u64 = same
+    while start > 0 && a[start - 1] != '/' { start -= 1 }
+    // In the first component that differs: does each side go on below it, or is it a directory?
+    let a_path: bool = a_dir || std.bytes.find_byte(a, start, a.len(), '/') < a.len()
+    let b_path: bool = b_dir || std.bytes.find_byte(b, start, b.len(), '/') < b.len()
+    if a_path != b_path { return rank(a_path).cmp(rank(b_path)) }
+    // Directories compare as if their names ended in a slash.
+    let x: i32 = if same < a.len() { a[same].to_i32() } else if a_path { 47 } else { -1 }
+    let y: i32 = if same < b.len() { b[same].to_i32() } else if b_path { 47 } else { -1 }
+    if x != y { x.cmp(y) } else { a.len().cmp(b.len()) }
+}
+
+/// Puts the list in the agreed order and sets later duplicates aside.
+pub fn sort_list(mut list: Vec<Entry>, protocol: i32) {
+    list.sort_by { (a: Entry, b: Entry) -> std.Ordering =>
+        name_order(a.name, is_dir(a.mode), b.name, is_dir(b.mode), protocol)
+    }
+    let kept: u64 = 0
+    for i in 1..list.len() {
+        if list[i].name == list[kept].name {
+            // Of a file and a directory with one name, the directory is the one to keep.
+            if is_dir(list[i].mode) && !is_dir(list[kept].mode) {
+                list[kept].skipped = true
+                kept = i
+            } else {
+                list[i].skipped = true
+            }
+        } else {
+            kept = i
+        }
+    }
+}
+
+// ---- wire
+
+priv const X_TOP_DIR: u32 = 1
+priv const X_SAME_MODE: u32 = 2
+priv const X_EXTENDED: u32 = 4
+priv const X_SAME_RDEV_OLD: u32 = 4
+priv const X_SAME_UID: u32 = 8
+priv const X_SAME_GID: u32 = 16
+priv const X_SAME_NAME: u32 = 32
+priv const X_LONG_NAME: u32 = 64
+priv const X_SAME_TIME: u32 = 128
+priv const X_SAME_MAJOR: u32 = 256
+priv const X_NO_CONTENT: u32 = 256
+priv const X_HARD: u32 = 512
+priv const X_SAME_DEV_OLD: u32 = 1024
+priv const X_UID_NAME: u32 = 1024
+priv const X_MINOR_8_OLD: u32 = 2048
+priv const X_GID_NAME: u32 = 2048
+priv const X_HARD_FIRST: u32 = 4096
+priv const X_IO_ERROR_END: u32 = 4096
+priv const X_NSEC: u32 = 8192
+
+priv const NAME_MAX: u64 = 65536
+
+/// Old protocols tell hard links apart by device and inode. Only equality matters, so the real
+/// ones stay home.
+priv const HARD_DEV: i64 = 1
+
+/// Which optional fields travel. Both sides derive it from the same command line.
+@derive(Copy)
+pub struct Fields {
+    pub uid: bool
+    pub gid: bool
+    pub devices: bool
+    pub specials: bool
+    pub links: bool
+    pub hard: bool
+    pub digest: bool
+    pub ids_by_name: bool
+}
+
+pub fn Fields.of(o: Options) -> Fields {
+    Fields {
+        uid: o.owner, gid: o.group, devices: o.devices, specials: o.specials, links: o.links,
+        hard: o.hard_links, digest: o.checksum, ids_by_name: !o.numeric_ids,
+    }
+}
+
+priv fn Fields.has_rdev(f: Fields, mode: u32, protocol: i32) -> bool {
+    (f.devices && is_device(mode)) || (f.specials && is_special(mode) && protocol < 31)
+}
+
+/// What the previous entry was: repeated values aren't sent again.
+priv struct Last {
+    name: Vec<u8>
+    mode: u32 = 0
+    mtime: i64 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    major: u32 = 0
+    dev: i64 = 0
+}
+
+pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32) needs { std.os.Libc } fails { Fault } {
+    let last = Last { name: Vec.new() }
+    // For protocol 30 on: which entry was the first name of each file.
+    let firsts: Map<u64, i32> = Map.new()
+    for i in 0..list.len() { send_entry(mut c, list[i], i.to_i32(), f, mut last, mut firsts)? }
+    if c.protocol >= 31 && io_error != 0 {
+        c.write_u16((X_EXTENDED | X_IO_ERROR_END).to_u16())?
+        c.write_varlong(io_error.to_i64(), 1)?
+    } else {
+        c.write_u8(0)?
+        if c.protocol == 30 && io_error != 0 {
+            let body = std.bytes.Bytes.new()
+            put_i32(mut body, io_error)
+            c.write_message(MSG_IO_ERROR, body)?
+        }
+    }
+}
+
+priv fn send_entry(
+    mut c: Conn, e: Entry, index: i32, f: Fields, mut last: Last, mut firsts: Map<u64, i32>,
+) needs { std.os.Libc } fails { Fault } {
+    let modern: bool = c.protocol >= 30
+    let flags: u32 = 0
+    if is_dir(e.mode) {
+        if modern {
+            if !e.content { flags = X_NO_CONTENT } else if e.top { flags = X_TOP_DIR }
+        } else if e.top && e.content {
+            flags = X_TOP_DIR
+        }
+    }
+    if e.mode == last.mode { flags = flags | X_SAME_MODE }
+    if e.mtime == last.mtime { flags = flags | X_SAME_TIME }
+    if c.protocol >= 31 && e.nsec != 0 { flags = flags | X_NSEC }
+    if f.uid && e.uid == last.uid { flags = flags | X_SAME_UID }
+    if f.gid && e.gid == last.gid { flags = flags | X_SAME_GID }
+    let rdev: bool = f.has_rdev(e.mode, c.protocol)
+    if rdev && c.protocol >= 28 {
+        if e.major == last.major || is_special(e.mode) { flags = flags | X_SAME_MAJOR }
+        if !modern && e.minor <= 255 { flags = flags | X_MINOR_8_OLD }
+    }
+    let first: Option<i32> = .None
+    let hard: Option<u64> = if !f.hard || is_dir(e.mode) || (c.protocol < 28 && !is_reg(e.mode)) {
+        .None
+    } else { e.hard }
+    if hard is .Some(id) {
+        flags = flags | X_HARD
+        if modern {
+            first = firsts.lookup(id)
+            if first.is_none() { flags = flags | X_HARD_FIRST; firsts.insert(id, index) }
+        } else if last.dev == HARD_DEV {
+            flags = flags | X_SAME_DEV_OLD
+        }
+    }
+    let shared: u64 = std.num.min(std.bytes.common_prefix_len(last.name, e.name), 255)
+    let rest: u64 = e.name.len() - shared
+    if shared > 0 { flags = flags | X_SAME_NAME }
+    if rest > 255 { flags = flags | X_LONG_NAME }
+
+    // A zero byte ends the list, so an entry's flags are never zero.
+    if c.protocol >= 28 {
+        if flags == 0 && !is_dir(e.mode) { flags = X_TOP_DIR }
+        if flags & 0xff00 != 0 || flags == 0 {
+            c.write_u16((flags | X_EXTENDED).to_u16())?
+        } else {
+            c.write_u8(flags.to_u8())?
+        }
+    } else {
+        flags = flags & 0xff
+        if flags == 0 { flags = if is_dir(e.mode) { X_LONG_NAME } else { X_TOP_DIR } }
+        c.write_u8(flags.to_u8())?
+    }
+    if flags & X_SAME_NAME != 0 { c.write_u8(shared.to_u8())? }
+    if flags & X_LONG_NAME != 0 { c.write_number(rest.to_i32())? } else { c.write_u8(rest.to_u8())? }
+    c.write(e.name[shared..e.name.len()])?
+    last.name = e.name.clone()
+    last.mode = e.mode
+    last.mtime = e.mtime
+    if f.uid { last.uid = e.uid }
+    if f.gid { last.gid = e.gid }
+    if first is .Some(at) {
+        c.write_varlong(at.to_i64(), 1)?
+        return
+    }
+    c.write_varlong(e.size, 3)?
+    if flags & X_SAME_TIME == 0 {
+        if modern { c.write_varlong(e.mtime, 4)? } else { c.write_i32(e.mtime.to_i32())? }
+    }
+    if flags & X_NSEC != 0 { c.write_varlong(e.nsec.to_i64(), 1)? }
+    if flags & X_SAME_MODE == 0 { c.write_i32(e.mode.to_i32())? }
+    if f.uid && flags & X_SAME_UID == 0 { c.write_number(e.uid.to_i32())? }
+    if f.gid && flags & X_SAME_GID == 0 { c.write_number(e.gid.to_i32())? }
+    if rdev {
+        if c.protocol < 28 {
+            c.write_i32(((e.major << 8) | (e.minor & 0xff)).to_i32())?
+        } else {
+            if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())?; last.major = e.major }
+            if !modern && flags & X_MINOR_8_OLD != 0 { c.write_u8(e.minor.to_u8())? }
+            else { c.write_number(e.minor.to_i32())? }
+        }
+    }
+    if f.links && is_link(e.mode) {
+        c.write_number(e.target.len().to_i32())?
+        c.write(e.target)?
+    }
+    if !modern {
+        if hard is .Some(id) {
+            if flags & X_SAME_DEV_OLD == 0 { c.write_varlong(HARD_DEV, 3)?; last.dev = HARD_DEV }
+            c.write_varlong(id.to_i64() + 1, 3)?
+        } else if f.hard && c.protocol < 28 && is_reg(e.mode) {
+            c.write_varlong(0, 3)?
+            c.write_varlong(index.to_i64(), 3)?
+        }
+    }
+    if f.digest && (is_reg(e.mode) || c.protocol < 28) { c.write(e.digest)? }
+}
+
+/// A 32-bit number: fixed up to protocol 29, variable from 30 on.
+pub fn Conn.write_number(mut c: Conn, x: i32) needs { std.os.Libc } fails { Fault } {
+    if c.protocol >= 30 { c.write_varint(x)? } else { c.write_i32(x)? }
+}
+
+pub fn Conn.read_number(mut c: Conn) -> i32 needs { std.os.Libc } fails { Fault } {
+    if c.protocol >= 30 { c.read_varint()? } else { c.read_i32()? }
+}
+
+pub fn Conn.write_varint(mut c: Conn, x: i32) needs { std.os.Libc } fails { Fault } {
+    let b = std.bytes.Bytes.with_capacity(5)
+    put_varint(mut b, x)
+    c.write(b)?
+}
+
+/// Refuses names that would land outside the destination.
+pub fn check_name(name: [u8]) fails { Fault } {
+    let bad: bool = name.is_empty() || name[0] == '/' || std.bytes.find_byte(name, 0, name.len(), 0) < name.len()
+    let at: u64 = 0
+    while !bad && at <= name.len() {
+        let end: u64 = std.bytes.find_byte(name, at, name.len(), '/')
+        if std.bytes.eq(name[at..end], b"..") { bad = true }
+        at = end + 1
+    }
+    if bad { fail Fault.new(EXIT_UNSUPPORTED, "refusing an unsafe name from the other side: ${shown(name)}") }
+}
+
+pub struct Received { pub list: Vec<Entry>, pub io_error: i32 }
+
+/// Reads the list in the order it was sent. The caller sorts it.
+pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fails { Fault } {
+    let list: Vec<Entry> = []
+    let last = Last { name: Vec.new() }
+    let io_error: i32 = 0
+    let hard_ids: Map<(i64, i64), u64> = Map.new()
+    loop {
+        let flags: u32 = c.read_u8()?.to_u32()
+        if flags == 0 { break }
+        if c.protocol >= 28 && flags & X_EXTENDED != 0 { flags = flags | (c.read_u8()?.to_u32() << 8) }
+        if c.protocol >= 30 && flags == X_EXTENDED | X_IO_ERROR_END {
+            io_error = c.read_varint()?
+            break
+        }
+        let e: Entry = receive_entry(mut c, flags, f, mut last, list, mut hard_ids)?
+        list.push(move e)
+    }
+    Received { list, io_error }
+}
+
+priv fn receive_entry(
+    mut c: Conn, flags: u32, f: Fields, mut last: Last, list: Vec<Entry>,
+    mut hard_ids: Map<(i64, i64), u64>,
+) -> Entry needs { std.os.Libc } fails { Fault } {
+    let modern: bool = c.protocol >= 30
+    let shared: u64 = if flags & X_SAME_NAME != 0 { c.read_u8()?.to_u64() } else { 0 }
+    let rest: u64 = if flags & X_LONG_NAME != 0 { c.read_number()?.to_u32().to_u64() } else { c.read_u8()?.to_u64() }
+    if shared > last.name.len() || shared + rest > NAME_MAX { fail Fault.stream("a file name of impossible length") }
+    let name: Vec<u8> = Vec.with_capacity(shared + rest)
+    name.push_bytes(last.name[0..shared])
+    name.push_bytes(c.take(rest)?)
+    last.name = name.clone()
+    // With --relative a sender may start with "./" or "/".
+    while name.len() > 2 && name[0] == '.' && name[1] == '/' { name = name[2..name.len()].to_vec() }
+    while name.len() > 1 && name[0] == '/' { name = name[1..name.len()].to_vec() }
+    if name.len() == 1 && name[0] == '/' { name = b".".to_vec() }
+    while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
+    check_name(name)?
+    let blank = Meta { mode: 0, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 }
+    let e = Entry.new(move name, blank)
+
+    if modern && f.hard && flags & X_HARD != 0 && flags & X_HARD_FIRST == 0 {
+        // Another name of an entry already sent, which has all the rest.
+        let at: i32 = c.read_varint()?
+        if at < 0 || at.to_u64() >= list.len() { fail Fault.stream("a hard link to an entry that isn't there") }
+        let first: Entry = list[at.to_u64()]
+        e.mode = first.mode
+        e.size = first.size
+        e.mtime = first.mtime
+        e.nsec = first.nsec
+        e.uid = first.uid
+        e.gid = first.gid
+        e.major = first.major
+        e.minor = first.minor
+        e.target = first.target.clone()
+        e.digest = first.digest
+        e.hard = .Some(at.to_u64())
+        last.mode = e.mode
+        last.mtime = e.mtime
+        last.uid = e.uid
+        last.gid = e.gid
+        return e
+    }
+    e.size = c.read_varlong(3)?
+    if e.size < 0 { fail Fault.stream("a file of negative size") }
+    if flags & X_SAME_TIME == 0 {
+        last.mtime = if modern { c.read_varlong(4)? } else { c.read_i32()?.to_i64() }
+    }
+    e.mtime = last.mtime
+    if c.protocol >= 31 && flags & X_NSEC != 0 {
+        let nsec: i32 = c.read_varint()?
+        e.nsec = if nsec >= 0 && nsec < 1_000_000_000 { nsec.to_u32() } else { 0 }
+    }
+    if flags & X_SAME_MODE == 0 { last.mode = c.read_i32()?.to_u32() & 0xffff }
+    e.mode = last.mode
+    if f.uid {
+        if flags & X_SAME_UID == 0 {
+            last.uid = c.read_number()?.to_u32()
+            if modern && flags & X_UID_NAME != 0 { let n = c.read_u8()?.to_u64(); let _ = c.take(n)? }
+        }
+        e.uid = last.uid
+    }
+    if f.gid {
+        if flags & X_SAME_GID == 0 {
+            last.gid = c.read_number()?.to_u32()
+            if modern && flags & X_GID_NAME != 0 { let n = c.read_u8()?.to_u64(); let _ = c.take(n)? }
+        }
+        e.gid = last.gid
+    }
+    if f.has_rdev(e.mode, c.protocol) {
+        if c.protocol < 28 {
+            if flags & X_SAME_RDEV_OLD == 0 {
+                let rdev: u32 = c.read_i32()?.to_u32()
+                e.major = (rdev >> 8) & 0xffff
+                e.minor = rdev & 0xff
+            }
+        } else {
+            if flags & X_SAME_MAJOR == 0 { last.major = c.read_number()?.to_u32() }
+            e.major = last.major
+            e.minor = if !modern && flags & X_MINOR_8_OLD != 0 { c.read_u8()?.to_u32() } else { c.read_number()?.to_u32() }
+        }
+    }
+    if f.links && is_link(e.mode) {
+        let len: u64 = c.read_number()?.to_u32().to_u64()
+        if len == 0 || len > NAME_MAX { fail Fault.stream("a symlink target of impossible length") }
+        e.target = c.take(len)?.to_vec()
+    }
+    if modern {
+        if f.hard && flags & X_HARD != 0 { e.hard = .Some(list.len()) }
+    } else if f.hard && (flags & X_HARD != 0 || (c.protocol < 28 && is_reg(e.mode))) {
+        if c.protocol < 28 || flags & X_SAME_DEV_OLD == 0 { last.dev = c.read_varlong(3)? }
+        let key: (i64, i64) = (last.dev, c.read_varlong(3)?)
+        if hard_ids.lookup(key) is .Some(id) { e.hard = .Some(id) } else {
+            hard_ids.insert(key, list.len())
+            e.hard = .Some(list.len())
+        }
+    }
+    if f.digest && (is_reg(e.mode) || c.protocol < 28) {
+        let d: [u8] = c.take(16)?
+        for i in 0u64..16 { e.digest[i] = d[i] }
+    }
+    if is_dir(e.mode) {
+        e.top = flags & X_TOP_DIR != 0
+        e.content = if modern { flags & X_NO_CONTENT == 0 } else { e.top }
+    }
+    e
+}
+
+/// Before protocol 30 only the directories the user named are marked. The ones below them
+/// were descended into too. Runs on the sorted list.
+pub fn spread_content(mut list: Vec<Entry>) {
+    let whole: bool = false
+    let tops: Vec<Vec<u8>> = []
+    for e in list {
+        if e.top && is_dir(e.mode) {
+            if e.is_root() { whole = true } else { tops.push(e.name.clone()) }
+        }
+    }
+    let under: std.Set<Vec<u8>> = std.Set.new()
+    for t in tops { let _ = under.insert(t.clone()) }
+    for i in 0..list.len() {
+        if !is_dir(list[i].mode) || list[i].content { continue }
+        let inside: bool = whole
+        let name: Vec<u8> = list[i].name.clone()
+        for at in 0..name.len() {
+            if inside { break }
+            if name[at] == '/' && under.contains(name[0..at].to_vec()) { inside = true }
+        }
+        list[i].content = inside
+    }
+}
