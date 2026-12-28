@@ -1,0 +1,153 @@
+/// The programs that `rsyncd.conf` runs around a transfer.
+///
+/// They run as whoever started the daemon, but by the time that two of them are due, the process
+/// that serves the client has given its powers up. So each waits in a process of its own, started
+/// before that: this same program, told to run the command once it hears the rest.
+namespace brsync
+
+/// The argument that makes this program one of those, before a transfer or after it.
+pub const HOOK: str = "--run-hook"
+pub const HOOK_AFTER: str = "--run-hook-after"
+/// And the one that makes it run a command that goes on talking to the daemon.
+pub const HOOK_TALKS: str = "--run-hook-talking"
+
+/// When a command is due: before a transfer, after it, or as long as it lasts.
+@derive(Copy, Eq, Show)
+pub enum Turn { Before, After, Meanwhile }
+
+/// The turn that an argument of this program stands for.
+pub fn Turn.of(arg: [u8]) -> Option<Turn> {
+    if std.bytes.eq(arg, HOOK) { return .Some(.Before) }
+    if std.bytes.eq(arg, HOOK_AFTER) { return .Some(.After) }
+    if std.bytes.eq(arg, HOOK_TALKS) { return .Some(.Meanwhile) }
+    .None
+}
+
+priv fn Turn.arg(t: Turn) -> str { match t { .Before => HOOK, .After => HOOK_AFTER, .Meanwhile => HOOK_TALKS } }
+
+/// A command that waits for its turn.
+pub struct Hook { pid: i32, tell_fd: i32, hear_fd: i32 }
+
+/// Fills in a command. A value that a shell could act on isn't let in: there may be a second shell
+/// inside, and no quoting serves for both.
+pub fn hook_command(text: str, vars: Vec<(str, str)>) -> str needs { std.sys.Env } fails { Fault } {
+    let unsafe_bytes: [u8] = " \t'\"`$\\;&|<>()*?[]#!~{}"
+    for (name, value) in vars {
+        if !text.contains("%$name%") { continue }
+        for b in std.bytes.of_str(value) {
+            if b < 0x20 || b == 0x7f || std.bytes.find_byte(unsafe_bytes, 0, unsafe_bytes.len(), b) < unsafe_bytes.len() {
+                fail Fault.new(EXIT_UNSUPPORTED, "refusing to run shell hook: %$name% holds a shell metacharacter")
+            }
+        }
+    }
+    fill_in(text, vars)
+}
+
+priv fn shell_words(command: str) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let shell: str = std.os.env("RSYNC_SHELL") ?? "/bin/sh"
+    [std.bytes.of_str(shell), b"-c".to_vec(), std.bytes.of_str(command)]
+}
+
+priv fn as_env(vars: Vec<(str, str)>) -> Vec<Vec<u8>> { [std.bytes.of_str("$n=$v") for (n, v) in vars] }
+
+priv fn new_pipe() -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut ends)?
+    for fd in [ends.read, ends.write] { let _ = std.os.Libc.fcntl(fd, 2, 1)? }
+    (ends.read, ends.write)
+}
+
+priv fn wait_for(pid: i32) -> i32 needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        try { let _ = std.sys.ProcSys.wait(pid, mut status, 0)?; return status.value } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { return -1 },
+        }
+    }
+}
+
+/// Runs a command now, with `input` for it to read. Answers its raw status.
+pub fn run_hook(command: str, vars: Vec<(str, str)>, input: [u8]) -> i32 needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
+    let (there, here) = new_pipe()?
+    // Its output goes where the daemon's complaints do: the standard output is the client.
+    let pid: i32 = spawn(shell_words(command), there, 2, as_env(vars))?
+    close_raw(there)
+    write_fully(here, input)
+    close_raw(here)
+    wait_for(pid)
+}
+
+/// Starts the process that waits to run a command. What one prints before a transfer can be read.
+pub fn Hook.start(me: str, command: str, vars: Vec<(str, str)>, turn: Turn) -> Hook needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
+    let (there, here) = new_pipe()?
+    let (hear, said) = if turn is .After { (-1i32, 2i32) } else { new_pipe()? }
+    let pid: i32 = spawn([std.bytes.of_str(me), std.bytes.of_str(turn.arg()), std.bytes.of_str(command)], there, said, as_env(vars))?
+    close_raw(there)
+    if !(turn is .After) { close_raw(said) }
+    Hook { pid, tell_fd: here, hear_fd: hear }
+}
+
+/// Gives the command the rest of its environment, runs it, and answers its raw status and what it
+/// printed, up to a few kilobytes.
+pub fn Hook.run(h: Hook, vars: Vec<(str, str)>) -> (i32, Vec<u8>) needs { std.os.Libc, std.sys.ProcSys } {
+    h.tell(vars)
+    close_raw(h.tell_fd)
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = std.Vec.filled(4096, 0u8)
+    while h.hear_fd >= 0 {
+        let got: i64 = try { std.os.Libc.read(h.hear_fd, mut chunk)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got <= 0 { break }
+        if out.len() < 8192 { out.push_bytes(chunk[0..got.to_u64()]) }
+    }
+    close_raw(h.hear_fd)
+    (wait_for(h.pid), out)
+}
+
+priv fn Hook.tell(h: Hook, vars: Vec<(str, str)>) needs { std.os.Libc } {
+    let words = std.bytes.Bytes.new()
+    for v in as_env(vars) { words.push_bytes(v); words.push_byte(0) }
+    words.push_byte(0)
+    write_fully(h.tell_fd, words)
+}
+
+/// The same for a command that answers questions from then on.
+pub fn Hook.converse(h: Hook, vars: Vec<(str, str)>) -> Converter needs { std.os.Libc } {
+    h.tell(vars)
+    Converter { ask_fd: h.tell_fd, hear_fd: h.hear_fd }
+}
+
+/// The waiting process itself. When nothing comes, whoever started it died: then there's nothing
+/// to run before a transfer, but there is after one.
+pub fn wait_and_run(command: str, turn: Turn) -> u8 needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } {
+    let text: Vec<u8> = []
+    // Byte by byte: what comes after it can be for the command.
+    let one: Vec<u8> = std.Vec.filled(1, 0u8)
+    loop {
+        let got: i64 = try { std.os.Libc.read(0, mut one)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got <= 0 { break }
+        text.push(one[0])
+        if one[0] == 0 && (text.len() == 1 || text[text.len() - 2] == 0) { break }
+    }
+    let vars: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let whole: bool = false
+    while at < text.len() {
+        let end: u64 = std.bytes.find_byte(text, at, text.len(), 0)
+        if end == at { whole = true; break }
+        vars.push(text[at..end].to_vec())
+        at = end + 1
+    }
+    if !whole {
+        if !(turn is .After) { return 0 }
+        vars = [b"RSYNC_EXIT_STATUS=-1".to_vec(), b"RSYNC_RAW_STATUS=-1".to_vec()]
+    }
+    let status: i32 = try {
+        let nothing: std.os.Fd = std.os.open_bytes(b"/dev/null", O_RDONLY | cloexec_flag(), 0)?
+        defer std.os.close(move nothing) ?? ()
+        let pid: i32 = spawn(shell_words(command), if turn is .Meanwhile { 0 } else { nothing.borrow().raw_fd() }, 1, vars)?
+        // Otherwise the daemon wouldn't notice that the command is gone, nor the other way around.
+        if turn is .Meanwhile { close_raw(0); close_raw(1) }
+        wait_for(pid)
+    } catch { e => { std.os.write_stderr("brsync: can't run $command: ${e.message()}\n"); return 127 } }
+    if status & 0x7f != 0 { 128 + (status & 0x7f).to_u8() } else { ((status >> 8) & 0xff).to_u8() }
+}

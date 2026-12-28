@@ -1,0 +1,102 @@
+namespace brsync
+
+test "a configuration is read as rsync reads it" {
+    provide { std.os.Libc, Posix } {
+        let c = DaemonConfig.parse("port = 8730\n# note\nread only = no\n[ data ]\n path = /srv/data\n Auth Users = ann, bob\nMax Connections=-3\n[www  site]\npath=/w\\\nww\nread only = YES\nlist=0\n[global]\ntimeout = 9\n[last]\npath=/l\n")?
+        assert c.port is .Some(p) && p == 8730
+        assert c.modules.len() == 3 && c.modules[0].name == "data" && c.modules[0].users == "ann, bob" && c.modules[0].max_connections == -3
+        assert !c.modules[0].read_only && c.modules[1].read_only && !c.modules[1].listed && c.modules[1].name == "www site" && c.modules[1].path == "/www"
+        assert c.modules[1].timeout == 0 && c.modules[2].timeout == 9 && !c.modules[2].read_only
+        for bad in ["[a]\ncomment = no path\n", "[a]\npath=/a\nhost allow = x\n", "[a]\npath=/a\nread only = maybe\n", "[a/b]\npath=/a\n", "[a]\npath /a\n", "&nothing here\n", "[a]\npath=/a\\"] {
+            assert (try DaemonConfig.parse(bad)).is_err()
+        }
+    }
+}
+
+test "files are included, and merged" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top: str = tmp.path()
+        std.sys.Fs.make_dir_all("$top/d")?
+        std.sys.write_text("$top/d/b.conf", "comment = from b\n[b]\npath = /b\n")?
+        std.sys.write_text("$top/d/a.conf", "[a]\npath = /a\n")?
+        std.sys.write_text("$top/d/x.inc", "timeout = 7\nport = 99\n")?
+        std.sys.write_text("$top/d/ignored", "nonsense\n")?
+        std.sys.write_text("$top/self", "&merge $top/self\n")?
+        let c = DaemonConfig.parse("comment = own\n&merge $top/d\n&include $top/d\n[c]\npath = /c\n")?
+        let seen: Vec<str> = ["${m.name}:${m.comment}:${m.timeout}" for m in c.modules]
+        assert std.text.join(seen, " ") == "a:own:7 b:from b:7 c:own:7"
+        assert c.port is .Some(p) && p == 99
+        assert (try DaemonConfig.parse("&include $top/none\n")).is_err() && (try DaemonConfig.parse("&merge $top/self\n")).is_err()
+    }
+}
+
+test "variables are filled in, and what isn't one is left alone" {
+    provide { std.sys.Host } {
+        let vars: Vec<(str, str)> = [("RSYNC_USER_NAME", "ann"), ("RSYNC_MODULE_NAME", "")]
+        for (text, want) in [
+            ("/home/%RSYNC_USER_NAME%/x", "/home/ann/x"), ("%RSYNC_MODULE_NAME%", ""), ("100%", "100%"), ("%%x%%", "%%x%%"),
+            ("/a/%NO_SUCH_VARIABLE%/b", "/a/%NO_SUCH_VARIABLE%/b"), ("%a b%RSYNC_USER_NAME%", "%a bann"),
+        ] { assert fill_in(text, vars) == want }
+    }
+}
+
+test "addresses, masks and names" {
+    provide { std.sys.Dns.Memory } {
+        let v = Visitor { name: "box.example.org", ..visitor_from(std.sys.IpAddr.parse("10.1.2.3")?) }
+        for (pattern, inside) in [
+            ("10.1.2.3", true), ("10.1.2.4", false), ("10.0.0.0/8", true), ("11.0.0.0/8", false), ("10.1.2.0/255.255.255.0", true),
+            ("10.1.3.0/255.255.254.0", true), ("10.1.4.0/23", false), ("0.0.0.0/0", true), ("10.1.2.3/33", false), ("*.example.org", true),
+            ("BOX.example.org", true), ("*.example.com", false), ("example.org", false), ("a, 10.1.2.3 b", true), ("::/0", false), ("x/y", false),
+        ] { assert v.is_in(pattern, true) == inside }
+        let six = visitor_from(std.sys.IpAddr.parse("fe80::1")?)
+        for (pattern, inside) in [("fe80::1", true), ("fe80::%eth0/64", true), ("fe80::/10", true), ("fe80::%eth0/ffff:ffff:ffff:ffff::", true), ("2001::/16", false), ("*", false)] {
+            assert six.is_in(pattern, false) == inside
+        }
+        let m = Module.new()
+        assert v.may_enter(m)
+        m.allow = "192.168.0.0/16"
+        assert !v.may_enter(m)
+        m.deny = "10.9.0.0/16"
+        assert v.may_enter(m)
+        m.deny = "*"
+        assert !v.may_enter(m)
+        m.allow = "10.1.2.3"
+        assert v.may_enter(m)
+    }
+}
+
+test "settings that would mislead stop the daemon" {
+    provide { std.os.Libc, Posix } {
+        let fine: str = "[m]\npath = /m\n"
+        assert (try DaemonConfig.parse(fine)).is_ok()
+        for bad in ["insecure links = yes", "filter = - *.o dir-merge .rules", "filter = :- .rules", "auth digest = crc32", "nonsense = 1", "use chroot = perhaps"] {
+            assert (try DaemonConfig.parse("$fine$bad\n")).is_err()
+        }
+        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}")).is_ok()
+        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}post-xfer exec = true\n")).is_err()
+        assert (try DaemonConfig.parse("proxy protocol = yes\n$fine")).is_err()
+    }
+}
+
+test "the rules of a module, and who may enter" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.Unsafe } { provide { Accounts.Live } {
+        let m = Module.new()
+        m.filter = "- /foo\t- /bar  + /baz/*.c"
+        m.include = "/shown"
+        m.exclude = "+ /not.key *.key /secret"
+        let f = Filter.new()
+        f.hidden = m.hidden(Vec.new())?
+        for (path, hidden) in [("foo", true), ("bar/x", true), ("shown", false), ("a.key", true), ("not.key", false), ("secret/x", true), ("other", false)] {
+            assert f.hides_in_module(path, false) == hidden
+        }
+        let rules: str = "joe:deny admin:rw r*:ro susan odd:what"
+        assert auth_rule(rules, "joe") == Option.Some((Access.Denied, "")) && auth_rule(rules, "admin") == Option.Some((Access.ReadWrite, ""))
+        assert auth_rule(rules, "rita") == Option.Some((Access.ReadOnly, "")) && auth_rule(rules, "susan") == Option.Some((Access.AsModule, ""))
+        assert auth_rule(rules, "odd") == Option.Some((Access.Denied, "")) && auth_rule(rules, "eve").is_none()
+        assert auth_rule(", some one:rw", "some one") == Option.Some((Access.ReadWrite, ""))
+        let root: str = if std.os.macos() { "wheel" } else { "root" }
+        assert auth_rule("@$root:ro", "root") == Option.Some((Access.ReadOnly, root))
+    } }
+}

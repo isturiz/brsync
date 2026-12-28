@@ -23,6 +23,8 @@ pub service Accounts {
     fn number_of(kind: IdKind, name: [u8]) -> Option<u32>;
     /// The group a user starts with.
     fn group_of(uid: u32) -> Option<u32>;
+    /// The numbers of every group a user is in. None for one who doesn't exist here.
+    fn group_numbers(user: [u8]) -> Vec<u32>;
 }
 
 /// `struct passwd` and `struct group` both start with the name and have the number at byte 16,
@@ -45,6 +47,51 @@ pub layer Accounts.Live: Accounts needs { Posix, std.Unsafe } {
         let .Some(record) = Posix.getpwuid(uid) else { return .None }
         .Some((record.add(2).read() >> 32).to_u32())
     }
+    fn group_numbers(user: [u8]) -> Vec<u32> {
+        provide { std.mem.Arena } {
+            let c_name = try { std.ffi.CStr.from_bytes(user)? } catch { std.Malformed { .. } => return Vec.new() }
+            let .Some(record) = Posix.getpwnam(c_name) else { return Vec.new() }
+            let first: u32 = (record.add(2).read() >> 32).to_u32()
+            let list: Vec<u32> = std.Vec.filled(1024, 0u32)
+            let count = Count { value: 1024 }
+            let _ = Posix.getgrouplist(c_name, first, mut list, mut count)
+            list.truncate(std.num.min(count.value.to_u32().to_u64(), 1024))
+            list
+        }
+    }
+}
+
+/// A program that knows the names here, in place of the system: a daemon's `name converter`.
+@derive(Copy)
+pub struct Converter { pub ask_fd: i32, pub hear_fd: i32 }
+
+/// Asks it one thing. Nothing is a valid answer: it doesn't know.
+priv fn Converter.ask(v: Converter, question: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    write_fully(v.ask_fd, question)
+    let answer: Vec<u8> = []
+    let chunk: Vec<u8> = std.Vec.filled(512, 0u8)
+    loop {
+        let got: i64 = try { std.os.Libc.read(v.hear_fd, mut chunk)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        if got <= 0 || answer.len() > 4096 { fail Fault.new(EXIT_SOCKET, "the name converter doesn't answer") }
+        answer.push_bytes(chunk[0..got.to_u64()])
+        let end: u64 = std.bytes.find_byte(answer, 0, answer.len(), '\n')
+        if end < answer.len() { answer.truncate(end); return answer }
+    }
+}
+
+/// The name that a user or a group has here.
+pub fn name_here(via: Option<Converter>, kind: IdKind, id: u32) -> Option<Vec<u8>> needs { std.os.Libc, Accounts } fails { Fault } {
+    let .Some(v) = via else { return Accounts.name_of(kind, id) }
+    let name: Vec<u8> = v.ask("${if kind is .User { "uid" } else { "gid" }} $id\n")?
+    if name.is_empty() { .None } else { .Some(move name) }
+}
+
+/// The number that a user or a group has here.
+pub fn number_here(via: Option<Converter>, kind: IdKind, name: [u8]) -> Option<u32> needs { std.os.Libc, Accounts } fails { Fault } {
+    let .Some(v) = via else { return Accounts.number_of(kind, name) }
+    // The other side chose it. It mustn't become a second question.
+    for b in name { if b == '\n' || b == 0 { return .None } }
+    plain_number(as_text(v.ask(join_bytes(if kind is .User { "usr " } else { "grp " }, join_bytes(name, "\n")))?).trim())
 }
 
 pub fn id_from(kind: IdKind, name: str) -> Option<u32> needs { Accounts } {
@@ -84,13 +131,14 @@ pub fn my_groups() -> Vec<u32> needs { Posix } {
 ///
 /// `more` are ids that only appear in access control lists. `owners` is false when nothing but
 /// those counts.
-pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind, owners: bool, more: Vec<u32>) needs { std.os.Libc, Accounts } fails { Fault } {
+pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind, owners: bool, more: Vec<u32>, nameless: bool) needs { std.os.Libc, Accounts } fails { Fault } {
+    if nameless { return c.write_number(0)? }
     let seen: std.Set<u32> = std.Set.new()
     let ids: Vec<u32> = if owners { [if kind is .User { e.uid } else { e.gid } for e in list] } else { Vec.new() }
     ids.append_copy(more)
     for id in ids {
         if id == 0 || !seen.insert(id) { continue }
-        if Accounts.name_of(kind, id) is .Some(name) {
+        if name_here(c.names_from, kind, id)? is .Some(name) {
             if name.is_empty() || name.len() > 255 { continue }
             c.write_number(id.to_i32())?
             c.write_u8(name.len().to_u8())?
@@ -126,7 +174,7 @@ pub enum IdFrom {
 pub struct IdRule { pub from: IdFrom, pub to: u32 }
 
 /// Reads a map. `TO` is a name or number here; the names nobody has come back in the second list.
-pub fn parse_id_map(kind: IdKind, text: str) -> (Vec<IdRule>, Vec<str>) needs { Accounts } fails { Fault } {
+pub fn parse_id_map(via: Option<Converter>, kind: IdKind, text: str) -> (Vec<IdRule>, Vec<str>) needs { std.os.Libc, Accounts } fails { Fault } {
     let rules: Vec<IdRule> = []
     let unknown: Vec<str> = []
     if text == "" { return (rules, unknown) }
@@ -141,7 +189,7 @@ pub fn parse_id_map(kind: IdKind, text: str) -> (Vec<IdRule>, Vec<str>) needs { 
         let source: IdFrom = .Named { pattern: std.bytes.of_str(from) }
         if low is .Some(a) && high is .Some(b) { source = .Range { low: a, high: b } }
         let target: Option<u32> = plain_number(to)
-        if target.is_none() { target = Accounts.number_of(kind, to) }
+        if target.is_none() { target = number_here(via, kind, std.bytes.of_str(to))? }
         if target is .Some(id) { rules.push(IdRule { from: move source, to: id }) } else { unknown.push(to) }
     }
     (rules, unknown)
@@ -171,36 +219,37 @@ pub struct IdSettler {
     kind: IdKind
     rules: Vec<IdRule>
     known: Map<u32, u32>
+    via: Option<Converter>
 }
 
 pub fn IdSettler.new(mut c: Conn, kind: IdKind, map: str) -> IdSettler needs { std.os.Libc, Accounts } fails { Fault } {
-    let (rules, unknown) = parse_id_map(kind, map)?
+    let (rules, unknown) = parse_id_map(c.names_from, kind, map)?
     for u in unknown { warn(mut c, "Unknown ${if kind is .User { "--usermap" } else { "--groupmap" }} name on receiver: $u")? }
-    IdSettler { kind, rules, known: Map.new() }
+    IdSettler { kind, rules, known: Map.new(), via: c.names_from }
 }
 
 /// Gives every entry its number here. `owners` is false when the list keeps its ids and only `more`,
 /// the ones in access control lists, are wanted. Answers what became of each id so far.
-pub fn IdSettler.settle(mut s: IdSettler, mut list: Vec<Entry>, names: Map<u32, Vec<u8>>, owners: bool, more: Vec<u32>) -> Map<u32, u32> needs { Accounts } {
+pub fn IdSettler.settle(mut s: IdSettler, mut list: Vec<Entry>, names: Map<u32, Vec<u8>>, owners: bool, more: Vec<u32>) -> Map<u32, u32> needs { std.os.Libc, Accounts } fails { Fault } {
     if s.rules.is_empty() && names.is_empty() { return s.known.clone() }
     if owners {
         for i in 0..list.len() {
-            let here: u32 = id_here(mut s.known, s.kind, s.rules, names, if s.kind is .User { list[i].uid } else { list[i].gid })
+            let here: u32 = id_here(mut s.known, s.via, s.kind, s.rules, names, if s.kind is .User { list[i].uid } else { list[i].gid })?
             if s.kind is .User { list[i].uid = here } else { list[i].gid = here }
         }
     }
-    for id in more { let _ = id_here(mut s.known, s.kind, s.rules, names, id) }
+    for id in more { let _ = id_here(mut s.known, s.via, s.kind, s.rules, names, id)? }
     s.known.clone()
 }
 
-priv fn id_here(mut known: Map<u32, u32>, kind: IdKind, rules: Vec<IdRule>, names: Map<u32, Vec<u8>>, id: u32) -> u32 needs { Accounts } {
+priv fn id_here(mut known: Map<u32, u32>, via: Option<Converter>, kind: IdKind, rules: Vec<IdRule>, names: Map<u32, Vec<u8>>, id: u32) -> u32 needs { std.os.Libc, Accounts } fails { Fault } {
     if known.lookup(id) is .Some(here) { return here }
     let here: u32 = id
     let name: Vec<u8> = names.lookup(id) ?? Vec.new<u8>()
     // Nobody sends the name of number zero, because it's root everywhere.
-    if id == 0 { name = Accounts.name_of(kind, 0) ?? b"root".to_vec() }
+    if id == 0 { name = name_here(via, kind, 0)? ?? b"root".to_vec() }
     if mapped_id(rules, id, name) is .Some(to) { here = to }
-    else if id != 0 && !name.is_empty() { here = Accounts.number_of(kind, name) ?? id }
+    else if id != 0 && !name.is_empty() { here = number_here(via, kind, name)? ?? id }
     known.insert(id, here)
     here
 }

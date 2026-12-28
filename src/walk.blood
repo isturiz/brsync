@@ -26,7 +26,7 @@ pub struct Base {
 }
 
 pub fn Base.open(b: Base, o: Options) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
-    let tree: Tree = if o.confined { Tree.open_confined(b.path)? } else if b.given is .Some(at) {
+    let tree: Tree = if o.confined && o.follows_links() { Tree.open_module(b.path, o.own_root)? } else if o.confined { Tree.open_confined(b.path, o.own_root)? } else if b.given is .Some(at) {
         let given: std.os.DirFd = std.os.DirFd.open_path_bytes(if at == 0 { b".".to_vec() } else { b.path[0..at].to_vec() }, true)?
         let s: Spot = Spot.find_from(move given, o.trust(), b.path[at..b.path.len()])?
         defer Spot.close(move s)
@@ -45,7 +45,7 @@ pub fn Base.open(b: Base, o: Options) -> Tree needs { std.os.Libc, Posix } fails
 /// Lets names in this directory go through the symlink `link`. For a daemon's client, as long as
 /// it stays in the module.
 priv fn Base.pass(b: Base, mut tree: Tree, o: Options, link: [u8]) needs { std.os.Libc, Posix } fails { std.os.Errno } {
-    if o.confined { tree.stand_for(link, open_dir_confined(join_path(b.path, link))?) } else { tree.pass(link, trust_on_the_way(o))? }
+    if o.confined { tree.stand_for(link, open_dir_confined(join_path(b.path, link), o.own_root)?) } else { tree.pass(link, trust_on_the_way(o))? }
 }
 
 /// What the user spells out in an argument is meant. A list may come from somebody else.
@@ -144,9 +144,37 @@ pub fn is_unsafe_link(name: [u8], target: [u8]) -> bool {
     false
 }
 
+/// `target` without what would take a symlink out of the tree it's in, `depth` directories below
+/// its top: a slash at the start, and one `..` too many.
+pub fn tame_target(target: [u8], depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Where each component starts, but for the `..` that there's room for.
+    let starts: Vec<u64> = []
+    let room: u64 = depth
+    let at: u64 = 0
+    while at < target.len() {
+        let end: u64 = std.bytes.find_byte(target, at, target.len(), '/')
+        let part: [u8] = target[at..end]
+        at = end + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") {
+            if !starts.is_empty() { out.truncate(starts.pop() ?? 0); continue }
+            if room == 0 { continue }
+            room -= 1
+        } else { starts.push(out.len()) }
+        out.push_bytes(part)
+        if end < target.len() { out.push('/') }
+    }
+    if out.is_empty() { out.push('.') }
+    out
+}
+
 /// The checksum of a whole file, as `--checksum` compares it.
 pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind, quiet: bool) -> [u8; 20] needs { std.os.Libc } fails { std.os.Errno } {
-    let fd: std.os.Fd = open_quietly(dir, name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), quiet)?
+    digest_open(open_quietly(dir, name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), quiet)?, kind)?
+}
+
+priv fn digest_open(move fd: std.os.Fd, kind: HashKind) -> [u8; 20] needs { std.os.Libc } fails { std.os.Errno } {
     defer std.os.close(move fd) ?? ()
     let h = Hasher.new(kind)
     let chunk: Vec<u8> = std.Vec.filled(262144, 0u8)
@@ -266,8 +294,8 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     }
     if !o.filter.hidden.is_empty() {
         o.filter.start(absolute_path(s.base, o.confined)?, std.bytes.eq(s.name, b"."), o.confined)
-        // As if it weren't there.
-        if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) { fail std.os.Errno { code: std.os.ENOENT } }
+        // As if it weren't there, by its own name or through a symlink.
+        if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) || hides_behind(o, s.base, s.name) { fail std.os.Errno { code: std.os.ENOENT } }
     }
     let links: u32 = 0
     let .Some(meta) = w.find(mut c, o, mut tree, s.name, mut links)? else {
@@ -377,6 +405,20 @@ priv fn Walker.walk_dir(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tr
     into
 }
 
+/// Whether a path in a module leads to something that the module keeps to itself. A symlink at the
+/// end counts for itself unless they're followed.
+pub fn hides_behind(o: Options, base: [u8], name: [u8]) -> bool needs { std.os.Libc, Posix } {
+    let real: Vec<u8> = try {
+        let t: Tree = Tree.open_module(base, o.own_root)?
+        defer Tree.close(move t)
+        if o.follows_links() || std.bytes.eq(name, b".") { t.resolve(name)? } else {
+            let above: Vec<u8> = t.resolve(parent_of(name))?
+            if above.is_empty() { leaf_of(name).to_vec() } else { join_path(above, leaf_of(name)) }
+        }
+    } catch { std.os.Errno { .. } => return false }
+    o.filter.hides_in_module(real, false) || o.filter.hides_in_module(real, true)
+}
+
 /// A directory behind more symlinks than this isn't opened: they must go in circles. The system
 /// stops there too when it follows them all by itself.
 priv fn most_links() -> u32 { if std.os.macos() { 32 } else { 40 } }
@@ -388,6 +430,7 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
 {
     let _ = w.io_error
     let .Some(m) = tree.stat_as(path, o.fakes())? else { return .None }
+    if o.ignore_unreadable && (is_reg(m.mode) || is_dir(m.mode)) && !may_read(tree.parent(path)?, leaf_of(path), is_dir(m.mode)) { return .None }
     if !is_link(m.mode) || !o.follows_links() { return .Some(if o.copy_devices { as_file(mut tree, path, m) } else { m }) }
     let follow: bool = o.copy_links
     if !follow && o.copy_unsafe_links {
@@ -402,11 +445,12 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
     links += 1
     if links > most_links() + 1 { fail std.os.Errno { code: std.os.ELOOP } }
     let .Some(behind) = tree.stat_through(path)? else { return .None }
+    if o.confined && !o.filter.hidden.is_empty() && o.filter.hides_in_module(tree.resolve(path)?, is_dir(behind.mode)) { return .None }
     .Some(if o.copy_devices { as_file(mut tree, path, behind) } else { behind })
 }
 
 /// A device as a file with what it holds, for `--copy-devices` and `--write-devices`.
-pub fn as_file(mut tree: Tree, path: [u8], m: Meta) -> Meta needs { std.os.Libc } {
+pub fn as_file(mut tree: Tree, path: [u8], m: Meta) -> Meta needs { std.os.Libc, Posix } {
     if !is_device(m.mode) { return m }
     let size: u64 = try {
         let fd: std.os.Fd = tree.parent(path)?.open_at_bytes(leaf_of(path), O_RDONLY | nonblock_flag() | cloexec_flag(), 0)?
@@ -455,18 +499,17 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
     }
     if o.xattrs || (o.acls && !is_link(m.mode)) {
         try {
-            let root: bool = std.bytes.eq(path, b".")
             // With --fake-super anything may be a plain file underneath.
             let real: u32 = if o.fakes() { (tree.stat(path)? ?? m).mode } else { m.mode }
             let reach: Reach = o.reach(Posix.geteuid() == 0)
-            let dir = if root { tree.root_dir() } else { tree.parent(path)? }
-            with_holder(dir, if root { b".".to_vec() } else { leaf_of(path).to_vec() }, real) { h =>
-                if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(h, reach)?)) }
-                if o.acls && !is_link(m.mode) {
-                    let AclPair { access, default } = read_acls(h, m.mode, o.fakes())?
-                    e.acls = .Some((w.extras.acls.access.add(move access), w.extras.acls.default.add(move default)))
-                }
-            }?
+            if is_reg(real) || is_dir(real) {
+                // Through the symlink, if that's what it was.
+                let fd: std.os.Fd = tree.open_file(path, O_RDONLY | nonblock_flag(), o.follows_links(), false)?
+                defer std.os.close(move fd) ?? ()
+                w.extras.read(mut e, o, Holder.open(fd.borrow().raw_fd()), m.mode, reach)?
+            } else {
+                with_holder(tree.parent(path)?, leaf_of(path).to_vec(), real) { h => w.extras.read(mut e, o, h, m.mode, reach)? }?
+            }
         } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
@@ -475,7 +518,7 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         }
     }
     if o.checksum && is_reg(m.mode) {
-        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), kind, o.open_noatime)? } catch {
+        try { e.digest = digest_open(tree.open_file(path, O_RDONLY, o.follows_links(), o.open_noatime)?, kind)? } catch {
             std.os.Errno { code } => {
                 // It fails again, and is reported, if the receiver asks for it.
                 if code == std.os.ENOENT { w.io_error = w.io_error | IOERR_VANISHED }

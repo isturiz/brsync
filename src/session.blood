@@ -231,7 +231,14 @@ priv fn Options.add_cvs_rules(mut o: Options, protocol: i32) fails { Fault } {
 /// NULs, but not when it only passes the names on to the server.
 pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix } fails { Fault } {
     if o.from_names.is_some() { return }
-    o.from_names = .Some(split_names(read_patterns(o.trust(), o.files_from)?, o.from0, !(pulling && o.from0)))
+    let text: Vec<u8> = if o.confined {
+        // For a daemon's client it's a file of the module.
+        let path: Vec<u8> = path_in_module(o.files_from, "", false)
+        let bad = Fault.new(EXIT_FILE_IO, "can't read ${shown(o.files_from)}")
+        if o.filter.hides_in_module(path, false) { fail bad }
+        read_in_module(path)? ?? fail bad
+    } else { read_patterns(o.trust(), o.files_from)? }
+    o.from_names = .Some(split_names(text, o.from0, !(pulling && o.from0)))
 }
 
 /// Whoever has the list of names isn't always who has the files. Like the arguments, names are only
@@ -371,7 +378,9 @@ pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs 
     let notable: bool = real && (item.flags & (ITEM_TRANSFER | ITEM_LOCAL) != 0 || is_dir(e.mode))
     let wanted: bool = !c.is_server && !c.quiet && if o.itemize { real || o.itemize_all || o.info.name > 1 } else { (o.info.name > 0 || o.out_format.is_some()) && notable }
     // A dry run only imagines its transfers: there's nothing to keep a record of.
-    let kept: bool = c.log.file_fd >= 0 && (if o.itemize { real } else { notable }) && !(o.dry_run && !o.only_batch && item.flags & ITEM_TRANSFER != 0)
+    // A daemon only keeps one of transfers, unless its format says what changed.
+    let kept: bool = c.log.file_fd >= 0 && if c.log.visit.module != "" { !o.dry_run && if format_has(c.log.file_format, 'i') { real } else { item.flags & ITEM_TRANSFER != 0 } }
+        else { (if o.itemize { real } else { notable }) && !(o.dry_run && !o.only_batch && item.flags & ITEM_TRANSFER != 0) }
     if !wanted && !kept { return }
     // Files leave, unless they stay here.
     let code: str = item_code(e, item.flags, o, if o.local { '>' } else { arrow })

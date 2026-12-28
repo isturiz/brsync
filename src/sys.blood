@@ -20,6 +20,11 @@ pub shareable extern service Posix {
     fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
     fn setgroups(count: std.ffi.CSize, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
     fn initgroups(name: std.ffi.CStr, gid: u32) -> i32 fails { std.os.Errno } = "initgroups";
+    fn getgrouplist(name: std.ffi.CStr, first: u32, @ptr mut list: [u32], mut count: Count) -> i32 = "getgrouplist";
+    fn lockf(fd: i32, command: i32, len: i64) -> i32 fails { std.os.Errno } = "lockf";
+    fn faccessat(dir: i32, name: std.ffi.CStr, mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn chroot(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chroot";
+    fn daemon(stay: i32, keep_output: i32) -> i32 fails { std.os.Errno } = "daemon";
     fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
     fn umask(mode: u32) -> u32 = "umask";
     fn geteuid() -> u32 = "geteuid";
@@ -236,6 +241,12 @@ pub fn change_dir(path: [u8]) needs { Posix } fails { std.os.Errno } {
     provide { std.mem.Arena } { let _ = Posix.chdir(c_name(path)?)? }
 }
 
+/// Makes the current directory the root of everything for this process.
+pub fn change_root() needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.chroot(c_name(b".")?)? }
+    change_dir(b"/")?
+}
+
 /// Stops being root for good. The groups go first: afterwards there's no right to change them.
 pub fn become(uid: u32, gid: u32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.setgroups(std.ffi.CSize.from_u64(1), [gid])?
@@ -248,6 +259,34 @@ pub fn become_with_groups(uid: u32, name: [u8], gid: u32) needs { Posix } fails 
     let _ = Posix.setgid(gid)?
     provide { std.mem.Arena } { let _ = Posix.initgroups(c_name(name)?, gid)? }
     let _ = Posix.setuid(uid)?
+}
+
+/// The same with a list of groups, of which the first is the main one.
+pub fn become_member(uid: u32, groups: Vec<u32>) needs { Posix } fails { std.os.Errno } {
+    if !groups.is_empty() {
+        let _ = Posix.setgroups(std.ffi.CSize.from_u64(groups.len()), groups)?
+        let _ = Posix.setgid(groups[0])?
+    }
+    let _ = Posix.setuid(uid)?
+}
+
+/// Whether this process can read the file `name`, or list and enter it if it's a directory.
+pub fn may_read(dir: std.os.BorrowedDirFd, name: [u8], is_dir: bool) -> bool needs { Posix } {
+    // R_OK and X_OK, for the user it acts as and not the one who started it.
+    let mode: i32 = if is_dir { 5 } else { 4 }
+    provide { std.mem.Arena } {
+        try { let _ = Posix.faccessat(dir.raw_fd(), c_name(if name.is_empty() { b".".to_vec() } else { name.to_vec() })?, mode, if std.os.macos() { 0x10 } else { 0x200 })?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// Locks `len` bytes of an open file from `at` on, until the process ends. `false` when somebody
+/// else has them.
+pub fn lock_bytes(fd: i32, at: u64, len: i64) -> bool needs { std.os.Libc, Posix } {
+    let file: std.os.Fd = std.os.from_raw(fd)
+    let there: bool = (try file.lseek(at.to_i64(), 0)).is_ok()
+    let _ = std.os.into_raw(move file)
+    // F_TLOCK.
+    there && (try Posix.lockf(fd, 2, len)).is_ok()
 }
 
 /// The process's umask. Reading it means setting it, so this runs once, at the start.
@@ -326,6 +365,11 @@ pub linear struct Tree {
     pub report_links: bool
     /// Walk through the ones that stay below the root, for `--keep-dirlinks`.
     pub follow_inside: bool
+    /// Paths start at this directory below the root, but symlinks can lead anywhere below the root.
+    /// That's how a daemon follows them without leaving the module.
+    priv base: Option<Vec<u8>>
+    /// An absolute symlink starts at the root of this tree.
+    priv own_root: bool
 }
 
 /// Opens `path`, which may itself be a symlink to a directory.
@@ -335,21 +379,38 @@ pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno 
 }
 
 pub fn Tree.of(move root: std.os.DirFd) -> Tree {
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), doors: Vec.new(), rooms: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), doors: Vec.new(), rooms: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false, base: .None, own_root: false }
 }
 
-/// Opens `path` below the current directory. A symlink on the way has to stay there.
-pub fn Tree.open_confined(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } { Tree.of(open_dir_confined(path)?) }
+/// Opens the current directory for paths that start at `base` in it, and symlinks that can lead
+/// anywhere in it. With `own_root` it's also the root of the file system.
+pub fn Tree.open_module(base: [u8], own_root: bool) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+    let t: Tree = Tree.open(b".")?
+    t.base = .Some(base.to_vec())
+    t.own_root = own_root
+    t
+}
 
-pub fn open_dir_confined(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    let here = Tree.open(b".")?
+/// Opens the current directory for paths whose symlinks have to stay in it.
+pub fn Tree.open_inside(own_root: bool) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+    let t: Tree = Tree.open(b".")?
+    t.follow_inside = true
+    t.own_root = own_root
+    t
+}
+
+/// Opens `path` below the current directory. A symlink on the way has to stay there. `own_root` is
+/// the same as for [[Tree.open_module]].
+pub fn Tree.open_confined(path: [u8], own_root: bool) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } { Tree.of(open_dir_confined(path, own_root)?) }
+
+pub fn open_dir_confined(path: [u8], own_root: bool) -> std.os.DirFd needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let here = Tree.open_inside(own_root)?
     defer Tree.close(move here)
-    here.follow_inside = true
     here.dir(path)?.open_dir_at_bytes(b".")?
 }
 
 pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
-    let Tree { root, names: _, dirs, doors: _, rooms, follow: _, report_links: _, follow_inside: _ } = move t
+    let Tree { root, names: _, dirs, doors: _, rooms, follow: _, report_links: _, follow_inside: _, base: _, own_root: _ } = move t
     std.os.DirFd.close_quiet(move root)
     std.Vec.drain_with(move dirs) { move d => std.os.DirFd.close_quiet(move d) }
     std.Vec.drain_with(move rooms) { move d => std.os.DirFd.close_quiet(move d) }
@@ -372,8 +433,8 @@ pub fn Tree.stand_for(mut t: Tree, path: [u8], move room: std.os.DirFd) {
 pub fn Tree.root_dir(t: Tree) -> std.os.BorrowedDirFd from { t } { t.root.borrow_dir() }
 
 /// Opens the directory `path` (relative, `.` for the root) and lends it.
-pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
-    if t.follow_inside {
+pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if t.follow_inside || t.base.is_some() {
         let real: Vec<u8> = t.resolve(path)?
         return t.walk(real)?
     }
@@ -381,10 +442,10 @@ pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } need
 }
 
 /// Replaces the symlinks in `path` with where they lead. One that leads out of the tree, or
-/// starts at the root of the file system, fails as a loop would.
-priv fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+/// starts at the root of the file system when that isn't the tree's, fails as a loop would.
+pub fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc, Posix } fails { std.os.Errno } {
     let done: Vec<u8> = []
-    let rest: Vec<u8> = path.to_vec()
+    let rest: Vec<u8> = if t.base is .Some(b) { join_bytes(join_bytes(b, b"/"), path) } else { path.to_vec() }
     let hops: u64 = 0
     loop {
         let start: u64 = 0
@@ -395,25 +456,26 @@ priv fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc } f
         rest = rest[end..rest.len()].to_vec()
         if std.bytes.eq(part, b".") { continue }
         if std.bytes.eq(part, b"..") {
-            if done.is_empty() { fail std.os.Errno { code: std.os.ELOOP } }
+            // Above the root there's only the root.
+            if done.is_empty() && !t.own_root { fail std.os.Errno { code: std.os.ELOOP } }
             done = parent_of(done).to_vec()
             continue
         }
-        let target: Vec<u8> = std.Vec.filled(4096, 0u8)
-        let len: u64 = try {
-            let name: str = std.text.from_utf8_slice(part)?
-            t.walk(done)?.readlinkat(name, mut target)?
+        let target: Vec<u8> = try {
+            let dir = t.walk(done)?
+            read_link(dir, part)?
         } catch {
             // Not a symlink. Or not there, which opening it will say.
-            std.os.Errno { .. } | std.Malformed { .. } => 0,
+            std.os.Errno { .. } => Vec.new(),
         }
-        if len == 0 {
+        if target.is_empty() {
             done = if done.is_empty() { move part } else { join_path(done, part) }
             continue
         }
         hops += 1
-        if hops > 40 || target[0] == '/' { fail std.os.Errno { code: std.os.ELOOP } }
-        rest = join_bytes(target[0..len], rest)
+        if hops > 40 || (target[0] == '/' && !t.own_root) { fail std.os.Errno { code: std.os.ELOOP } }
+        if target[0] == '/' { done = Vec.new() }
+        rest = join_bytes(target, rest)
     }
 }
 
@@ -459,15 +521,17 @@ priv fn Tree.keep(mut t: Tree, depth: u64) needs { std.os.Libc } {
 pub fn Tree.forget(mut t: Tree) needs { std.os.Libc } { t.keep(0) }
 
 /// The directory that holds `path`.
-pub fn Tree.parent(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
+pub fn Tree.parent(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc, Posix } fails { std.os.Errno } {
     t.dir(parent_of(path))?
 }
 
 /// What is at `path`, without following it if it's a symlink. `.None` when nothing is.
-pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } fails { std.os.Errno } {
+pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc, Posix } fails { std.os.Errno } {
     let st: std.sys.CStat = try {
         if std.bytes.eq(path, b".") {
-            t.root.fstatat_bytes(b".", 0)?
+            t.dir(b".")?.fstatat_bytes(b".", 0)?
+        } else if t.follow && !t.report_links && t.base.is_some() {
+            return t.stat_through(path)?
         } else {
             let dir = t.parent(path)?
             dir.fstatat_bytes(leaf_of(path), if t.follow && !t.report_links { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
@@ -482,8 +546,13 @@ pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } 
 }
 
 /// What is at the end of the symlink `path`. `.None` when it leads nowhere.
-pub fn Tree.stat_through(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } fails { std.os.Errno } {
-    let st: std.sys.CStat = try { t.parent(path)?.fstatat_bytes(leaf_of(path), 0)? } catch {
+pub fn Tree.stat_through(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let st: std.sys.CStat = try {
+        if t.base.is_some() {
+            let real: Vec<u8> = t.resolve(path)?
+            t.walk(parent_of(real))?.fstatat_bytes(if real.is_empty() { b".".to_vec() } else { leaf_of(real).to_vec() }, std.os.AT_SYMLINK_NOFOLLOW)?
+        } else { t.parent(path)?.fstatat_bytes(leaf_of(path), 0)? }
+    } catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
             fail std.os.Errno { code }
@@ -492,8 +561,19 @@ pub fn Tree.stat_through(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os
     .Some(Meta.from_stat(st))
 }
 
+/// Opens the file or directory at `path`. With `through`, what's behind it if it's a symlink.
+pub fn Tree.open_file(mut t: Tree, path: [u8], flags: i32, through: bool, quiet: bool) -> std.os.Fd needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let all: i32 = flags | cloexec_flag()
+    if std.bytes.eq(path, b".") { return open_quietly(t.dir(b".")?, b".", all, quiet)? }
+    if through && t.base.is_some() {
+        let real: Vec<u8> = t.resolve(path)?
+        return open_quietly(t.walk(parent_of(real))?, if real.is_empty() { b".".to_vec() } else { leaf_of(real).to_vec() }, all | std.os.o_nofollow(), quiet)?
+    }
+    open_quietly(t.parent(path)?, leaf_of(path), if through { all } else { all | std.os.o_nofollow() }, quiet)?
+}
+
 /// The directory `path`, if a symlink that stays in the tree leads to one.
-pub fn Tree.linked_dir(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } {
+pub fn Tree.linked_dir(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc, Posix } {
     if !t.follow_inside { return .None }
     try { .Some(Meta.from_stat(t.dir(path)?.fstatat_bytes(b".", 0)?)) } catch { std.os.Errno { .. } => .None }
 }

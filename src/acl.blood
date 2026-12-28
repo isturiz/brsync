@@ -241,7 +241,7 @@ pub fn AclStore.write(mut s: AclStore, mut c: Conn, at: u64, named: bool) needs 
     // The names of these ids go with those of the owners after the list of files, or here when the
     // list comes in pieces.
     for n in a.names {
-        let name: Vec<u8> = if named { Accounts.name_of(if n.user { .User } else { .Group }, n.id) ?? Vec.new() } else { Vec.new() }
+        let name: Vec<u8> = if named { name_here(c.names_from, if n.user { .User } else { .Group }, n.id)? ?? Vec.new() } else { Vec.new() }
         let given: bool = !name.is_empty() && name.len() <= 255
         c.write_varint(n.id.to_i32())?
         c.write_varint((n.perms.to_i32() << 2) | (if n.user { 2 } else { 0 }) | (if given { 1 } else { 0 }))?

@@ -18,8 +18,9 @@ test "info differences are what the other side is told" {
 }
 
 test "formats are checked before they're used" {
-    for good in ["", "%i %n%L", "%-12n|%'l", "%%", "100%% %o"] { assert (try check_format(good)).is_ok() }
-    for bad in ["%C", "%", "%12", "%n %z"] { assert (try check_format(bad)).is_err() }
+    for good in ["", "%i %n%L", "%-12n|%'l", "%%", "100%% %o"] { assert (try check_format(good, false)).is_ok() }
+    for bad in ["%C", "%", "%12", "%n %z"] { assert (try check_format(bad, false)).is_err() }
+    assert (try check_format("%o %h [%a] %m (%u) %f %l", true)).is_ok() && (try check_format("%h", false)).is_err()
     assert format_has("%-20i", 'i')
     assert !format_has("%%i", 'i')
 }

@@ -1,0 +1,187 @@
+/// Who is at the other end of a daemon's connection, and whether a list of hosts has them.
+namespace brsync
+
+pub shareable extern service NameSys {
+    fn getpeername(fd: i32, @ptr mut address: [u8], mut size: Count) -> i32 fails { std.os.Errno } = "getpeername";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, address: [u8]) -> i32 fails { std.os.Errno } = "connect";
+    fn getnameinfo(address: [u8], @ptr mut host: [u8], host_size: u32, @ptr service: Option<[u8]>, service_size: u32, flags: i32) -> i32 = "getnameinfo";
+}
+
+/// Where a C function leaves how much it wrote.
+@repr(C) @derive(Copy)
+pub struct Count { pub value: i32 }
+
+pub struct Visitor {
+    /// The address as C has it, to look its name up.
+    priv raw: Vec<u8>
+    /// As text, without the scope of a link-local address.
+    pub address: str
+    /// The name that the address has, or `UNDETERMINED` when nobody looked.
+    pub name: str
+}
+
+pub const NOBODY_LOOKED: str = "UNDETERMINED"
+priv const NO_NAME: str = "UNKNOWN"
+
+/// Who is connected to `fd`. Behind a remote shell there's no address to find.
+pub fn visitor_at(fd: i32) -> Visitor needs { NameSys } {
+    let raw: Vec<u8> = std.Vec.filled(128, 0u8)
+    let size = Count { value: 128 }
+    let unknown = Visitor { raw: Vec.new(), address: "0.0.0.0", name: NOBODY_LOOKED }
+    try { let _ = NameSys.getpeername(fd, mut raw, mut size)? } catch { std.os.Errno { .. } => return unknown }
+    raw.truncate(std.num.min(size.value.to_u64(), 128))
+    // NI_NUMERICHOST. A pair of local sockets has no such thing.
+    let text: str = name_info(raw, if std.os.macos() { 2 } else { 1 }) ?? return unknown
+    // An IPv4 address on an IPv6 socket.
+    let address: str = if text.starts_with("::ffff:") && text.contains(".") { text[7..text.len()].clone() } else { text[0..text.find("%") ?? text.len()].clone() }
+    Visitor { raw, address, name: NOBODY_LOOKED }
+}
+
+/// A visitor that somebody else told us about.
+pub fn visitor_from(ip: std.sys.IpAddr) -> Visitor {
+    let raw: Vec<u8> = []
+    let bytes: Vec<u8> = match ip { .V4(a) => a.octets().to_vec(), .V6(a) => a.octets().to_vec() }
+    let four: bool = bytes.len() == 4
+    let size: u8 = if four { 16 } else { 28 }
+    // The family, after the size on a Mac and as two bytes on Linux. Then the port, and for IPv6 the flow.
+    if std.os.macos() { raw.push(size); raw.push(if four { 2 } else { 30 }) } else { raw.push(if four { 2 } else { 10 }); raw.push(0) }
+    for _ in 0u64..(if four { 2 } else { 6 }) { raw.push(0) }
+    raw.push_bytes(bytes)
+    while raw.len() < size.to_u64() { raw.push(0) }
+    Visitor { raw, address: ip.text(), name: NOBODY_LOOKED }
+}
+
+priv fn name_info(address: [u8], flags: i32) -> Option<str> needs { NameSys } {
+    let host: Vec<u8> = std.Vec.filled(1025, 0u8)
+    if NameSys.getnameinfo(address, mut host, 1025, .None, 0, flags) != 0 { return .None }
+    .Some(as_text(host[0..std.bytes.find_byte(host, 0, host.len(), 0)]))
+}
+
+/// Looks up the visitor's name. Whoever runs the DNS of an address can give it any name, so it only
+/// counts if the name has that address too.
+pub fn Visitor.look_up(mut v: Visitor) needs { NameSys, std.sys.Dns } {
+    if v.name != NOBODY_LOOKED || v.raw.is_empty() { return }
+    v.name = NO_NAME
+    // NI_NAMEREQD.
+    let name: str = name_info(v.raw, if std.os.macos() { 4 } else { 8 }) ?? return
+    if addresses_of(name).contains(v.address) { v.name = std.text.ascii_lower_str(name).clone() }
+}
+
+priv fn addresses_of(name: str) -> Vec<str> needs { std.sys.Dns } {
+    match try std.sys.Dns.resolve(name) { .Ok(list) => list, .Err(_) => Vec.new() }
+}
+
+/// Whether the visitor is in a list as `hosts allow` has it. `forward` lets plain names in it stand
+/// for the addresses they have.
+pub fn Visitor.is_in(v: Visitor, list: str, forward: bool) -> bool needs { std.sys.Dns } {
+    for word in split_list(list) { if v.matches(word, forward) { return true } }
+    false
+}
+
+priv fn Visitor.matches(v: Visitor, pattern: str, forward: bool) -> bool needs { std.sys.Dns } {
+    let slash: u64 = pattern.find("/") ?? pattern.len()
+    // A scope says which link, and the address has already lost it.
+    let plain: str = pattern[0..std.num.min(pattern.find("%") ?? slash, slash)].clone()
+    if address_bits(plain) is .Some(net) {
+        let here: Vec<u8> = address_bits(v.address) ?? return false
+        if here.len() != net.len() { return false }
+        let mask: Vec<u8> = mask_bits(if slash < pattern.len() { pattern[slash + 1..pattern.len()] } else { "" }, net.len()) ?? return false
+        for i in 0..net.len() { if (here[i] ^ net[i]) & mask[i] != 0 { return false } }
+        return true
+    }
+    // Something with a slash that isn't an address matches nothing.
+    if slash < pattern.len() { return false }
+    let wanted: str = std.text.ascii_lower_str(pattern).clone()
+    let known: bool = v.name != NOBODY_LOOKED && v.name != NO_NAME
+    if known && wild_match(wanted, v.name) { return true }
+    let wild: bool = wanted.contains("*") || wanted.contains("?") || wanted.contains("[")
+    forward && !wild && addresses_of(wanted).contains(v.address)
+}
+
+priv fn address_bits(text: str) -> Option<Vec<u8>> {
+    match try std.sys.IpAddr.parse(text) {
+        .Ok(.V4(a)) => .Some(a.octets().to_vec()),
+        .Ok(.V6(a)) => .Some(a.octets().to_vec()),
+        .Err(_) => .None,
+    }
+}
+
+/// A mask of `size` bytes from a count of bits or an address. No mask at all is a full one.
+priv fn mask_bits(text: str, size: u64) -> Option<Vec<u8>> {
+    if text == "" { return .Some(std.Vec.filled(size, 0xffu8)) }
+    if address_bits(text) is .Some(m) { return if m.len() == size { .Some(m) } else { .None } }
+    let ones: u64 = std.num.parse_u64(text) ?? return .None
+    if ones > size * 8 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..size {
+        let left: u64 = if ones > i * 8 { std.num.min(ones - i * 8, 8) } else { 0 }
+        out.push(if left == 0 { 0 } else { (0xff00u32 >> left.to_u32() & 0xff).to_u8() })
+    }
+    .Some(out)
+}
+
+/// Whether the lists let the visitor in: the first decides, then the second, and otherwise yes.
+/// With only a list of the allowed, nobody else is. A name to deny that has no address, maybe only
+/// now, denies everybody: the visitor could be the one it's about.
+pub fn Visitor.may_enter(v: Visitor, m: Module) -> bool needs { std.sys.Dns } {
+    if m.allow != "" {
+        if v.is_in(m.allow, m.forward_lookup) { return true }
+        if m.deny == "" { return false }
+    }
+    m.deny == "" || !(v.is_in(m.deny, m.forward_lookup) || (m.forward_lookup && split_list(m.deny).any({ word => is_lost(word) })))
+}
+
+/// Whether a word is the name of a host, and has no address.
+priv fn is_lost(word: str) -> bool needs { std.sys.Dns } {
+    let numeric: bool = true
+    for b in std.bytes.of_str(word) {
+        if b == '*' || b == '?' || b == '[' || b == '/' || b == ':' { return false }
+        if (b < '0' || b > '9') && b != '.' { numeric = false }
+    }
+    !numeric && addresses_of(word).is_empty()
+}
+
+/// What a proxy says before the client does: the real address, or `.None` when it's the proxy itself
+/// that connects. Version 1 is a line of text and version 2 a block of bytes.
+pub fn read_proxy_header(mut c: Conn) -> Option<Visitor> needs { std.os.Libc } fails { Fault } {
+    let bad = Fault.new(EXIT_START, "a connection without a valid proxy header")
+    let start: Vec<u8> = c.take(12)?.to_vec()
+    if std.bytes.eq(start, [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a]) {
+        let head: Vec<u8> = c.take(4)?.to_vec()
+        let size: u64 = (head[2].to_u64() << 8) | head[3].to_u64()
+        if head[0] >> 4 != 2 || size > 1024 { fail bad }
+        let rest: Vec<u8> = c.take(size)?.to_vec()
+        if head[0] & 15 == 0 { return .None }
+        if head[0] & 15 != 1 { fail bad }
+        // The addresses of both ends and their ports. Other kinds of address say nothing here.
+        if head[1] >> 4 == 1 && size >= 12 { return .Some(visitor_from(.V4(std.sys.Ipv4Addr.from_octets([rest[0], rest[1], rest[2], rest[3]])))) }
+        if head[1] >> 4 == 2 && size >= 36 {
+            let bytes: [u8; 16] = [0u8; 16]
+            for i in 0..16 { bytes[i] = rest[i] }
+            return .Some(visitor_from(.V6(std.sys.Ipv6Addr.from_octets(bytes))))
+        }
+        return .None
+    }
+    let line: Vec<u8> = start
+    while line.len() < 107 && line[line.len() - 1] != '\n' { line.push(c.read_u8()?) }
+    let words: Vec<str> = as_text(line).trim().split(" ")
+    if words[0] != "PROXY" || words.len() < 2 { fail bad }
+    if words[1] == "UNKNOWN" { return .None }
+    if words.len() != 6 || (words[1] != "TCP4" && words[1] != "TCP6") { fail bad }
+    .Some(visitor_from(try { std.sys.IpAddr.parse(words[2])? } catch { std.Malformed { .. } => fail bad }))
+}
+
+/// A connection to the system's log.
+pub fn syslog_socket() -> Option<i32> needs { std.os.Libc, NameSys } {
+    let path: str = if std.os.macos() { "/var/run/syslog" } else { "/dev/log" }
+    let address: Vec<u8> = if std.os.macos() { [106, 1] } else { [1, 0] }
+    address.push_bytes(std.bytes.of_str(path))
+    while address.len() < (if std.os.macos() { 106 } else { 110 }) { address.push(0) }
+    try {
+        // SOCK_DGRAM.
+        let fd: i32 = NameSys.socket(1, 2, 0)?
+        let _ = std.os.Libc.fcntl(fd, 2, 1) ?? 0
+        try { let _ = NameSys.connect(fd, address)?; .Some(fd) } catch { std.os.Errno { .. } => { close_raw(fd); .None } }
+    } catch { std.os.Errno { .. } => .None }
+}

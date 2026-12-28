@@ -118,6 +118,8 @@ pub struct Conn {
     pub peer_touched: u64
     /// What a daemon and its client take digests of passwords with.
     pub password_sum: str
+    /// Who knows the names of users and groups, if not the system.
+    pub names_from: Option<Converter>
     priv reads: u32
     /// Files the peer confirmed, for `--remove-source-files`.
     pub confirmed: Vec<i32>
@@ -177,7 +179,7 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         peer_deleted: .None,
         heard_deleted: Kinds {},
         peer_touched: 0,
-        password_sum: "",
+        password_sum: "", names_from: .None,
         reads: 0,
         confirmed: Vec.new(),
     }
@@ -577,6 +579,7 @@ priv fn Conn.tell_deletion(mut c: Conn, name: [u8], mode: u32) needs { std.os.Li
 /// Lists a file that was deleted here.
 pub fn Conn.report_deletion(mut c: Conn, name: [u8], mode: u32) needs { std.os.Libc } fails { Fault } {
     let dir: bool = is_dir(mode)
+    if c.log.visit.module != "" && c.log.file_format != "" && c.log.file_fd >= 0 && c.log.keeps_deletions { c.log.keep(c.log.deletion(c.log.file_format, name, mode)) }
     if !c.is_server {
         c.tell_deletion(name, mode)
     } else if c.protocol >= 29 {
@@ -593,7 +596,7 @@ pub fn Conn.report_deletion(mut c: Conn, name: [u8], mode: u32) needs { std.os.L
 pub fn Conn.complain(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
     c.failed_files = true
     let line: str = "brsync: $text\n"
-    if c.is_server { c.write_message(MSG_ERROR_XFER, line)? } else { c.log.protest(line) }
+    if c.is_server { c.log.keep(line); c.write_message(MSG_ERROR_XFER, line)? } else { c.log.protest(line) }
 }
 
 /// Lists something on the user's standard output.

@@ -97,6 +97,16 @@ pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32, extra: Vec<Vec<u8>>) -
     let _ = std.sys.ProcSys.actions_init(mut actions)
     let _ = std.sys.ProcSys.actions_dup(mut actions, input, 0)
     let _ = std.sys.ProcSys.actions_dup(mut actions, output, 1)
+    // Signals that this process watches or ignores are the child's own business: SIGHUP, SIGINT,
+    // SIGPIPE and SIGTERM go back to what they do by default.
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let none = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let usual = std.sys.SigSet { words: [0u64; 16] }
+    usual.words[0] = 1 | (1 << 1) | (1 << 12) | (1 << 14)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF)
     let code: i32 = provide { std.mem.Arena } {
         let args: Vec<u64> = []
         for a in argv { args.push(c_text(a)?.as_ptr()) }
@@ -108,9 +118,10 @@ pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32, extra: Vec<Vec<u8>>) -
             if !extra.any({ x => starts_with(x, name) }) { env.push(c_text(e)?.as_ptr()) }
         }
         env.push(0)
-        Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .None, args, env)
+        Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .Some(attrs), args, env)
     }
     let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
     if code != 0 { fail std.os.Errno { code } }
     pid.value
 }
@@ -591,17 +602,17 @@ pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -
     set_nonblocking(in_fd)
     set_nonblocking(out_fd)
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
-    serve(mut c, mut o, false, "")
+    serve(mut c, mut o, false, .None)
 }
 
 /// Replaces the wildcards in paths that no shell has seen. The first path is always ".".
-pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc } {
+pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc, Posix } {
     let out: Vec<Vec<u8>> = []
     for i in 0..o.paths.len() {
         if i == 0 { out.push(o.paths[0].clone()); continue }
         let before: u64 = out.len()
         // A wildcard doesn't find what the module keeps to itself.
-        for p in expand_path(o.paths[i], confined) { if !o.filter.hides_in_module(p, false) && !o.filter.hides_in_module(p, true) { out.push(p.clone()) } }
+        for p in expand_path(o.paths[i], confined, o.own_root) { if !o.filter.hides_in_module(p, false) && !o.filter.hides_in_module(p, true) { out.push(p.clone()) } }
         if out.len() == before { out.push(o.paths[i].clone()) }
     }
     o.paths = move out
@@ -611,7 +622,7 @@ pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc 
 ///
 /// A daemon passes the reason why a request is refused, which the client can only be told after
 /// the handshake.
-pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: Option<Fault>) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let totals = Totals {}
     let sending: bool = o.sender
     try {
@@ -626,7 +637,8 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
         c.log.setup(o)
         o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in paths]))
         let seeding: Seeding = handshake(mut c, o, greeted)?
-        if refusal != "" { fail Fault.new(EXIT_SYNTAX, refusal) }
+        if refusal is .Some(why) { fail why.clone() }
+        c.log.keep(if sending { "building file list" } else { "receiving file list" })
         if sending {
             o.paths = move paths
             run_sender(mut c, mut o, seeding, mut totals)?
@@ -635,9 +647,11 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
             run_receiver(mut c, mut o, seeding, paths[0], false, mut totals)?
         }
         c.flush()?
+        c.log.keep("sent ${c.bytes_out} bytes  received ${c.bytes_in} bytes  total size ${totals.size}")
         exit_code(c)
     } catch {
         Fault { code, message } => {
+            c.log.keep("brsync: $message (code $code)")
             try {
                 // An interruption usually reaches both ends at once, and the client reports it.
                 if code != EXIT_SIGNAL { c.write_message(MSG_ERROR, "brsync: $message\n")? }

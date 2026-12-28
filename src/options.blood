@@ -102,6 +102,8 @@ pub struct Options {
     pub open_noatime: bool
     pub trust_sender: bool
     pub munge_links: bool
+    /// Keep symlinks from others from naming anything above the destination.
+    pub tame_links: bool
     /// Act as root does, or not, whoever runs this. By default, whether it's root.
     pub super_user: Option<bool>
     pub copy_devices: bool
@@ -234,6 +236,14 @@ pub struct Options {
     pub remote_args: Vec<Vec<u8>>
     /// What the client's `-e.` says it can do.
     pub client_info: Vec<u8>
+    /// What a daemon's module says about the modes of what it sends or receives.
+    pub own_chmod: Vec<ModeRule>
+    /// Don't look names of users and groups up, although the other side expects some.
+    pub without_names: bool
+    /// Leave out what can't be read, without a word.
+    pub ignore_unreadable: bool
+    /// The current directory is the root of the file system, as far as this process can see.
+    pub own_root: bool
     /// Paths come from a daemon's client: nothing may lead out of the current directory.
     pub confined: bool
     /// What a client asked a server for. Anything else in its list is refused.
@@ -261,7 +271,7 @@ pub fn Options.new() -> Options {
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: .None,
         zip_choice: .None, sums_offered: "", zips_offered: "", sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
-        munge_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
+        munge_links: false, tame_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
         old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, whole_list: false, in_pieces: false, local: false, iconv: .None, modify_window: 0,
@@ -274,6 +284,7 @@ pub fn Options.new() -> Options {
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
         password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
         shell: Vec.new(), remote_path: Vec.new(), remote_args: Vec.new(), client_info: Vec.new(),
+        own_chmod: Vec.new(), without_names: false, ignore_unreadable: false, own_root: false,
         confined: false, wanted: Vec.new(), filter: Filter.new(), cvs_exclude: false, cvs_words: Vec.new(), filter_files: 0, paths: Vec.new(), help: false, version: 0, no_motd: false,
     }
 }
@@ -639,9 +650,10 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
     let text: str = as_text(value)
     if o.confined {
         match name {
-            // "-" is the connection. Anything else would be a file of the daemon's machine.
-            "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "address" | "copy-as" | "log-file" | "early-input" | "write-batch" | "read-batch" =>
+            // What it writes down is its own business.
+            "log-file" | "log-file-format" => fail Fault.new(EXIT_UNSUPPORTED, "The server is configured to refuse --$name"),
+            // The rest name files of the daemon's machine.
+            "exclude-from" | "include-from" | "password-file" | "config" | "address" | "copy-as" | "early-input" | "write-batch" | "read-batch" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -712,7 +724,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         },
         "read-batch" => o.read_batch = value.to_vec(),
         "log-file" => o.log_file = value.to_vec(),
-        "log-file-format" => { check_format(text)?; o.log_file_format = .Some(text) },
+        "log-file-format" => { check_format(text, false)?; o.log_file_format = .Some(text) },
         "outbuf" => match std.text.ascii_lower_str(text) {
             // Output leaves in whole lines anyway.
             "n" | "none" | "l" | "line" => o.hold_output = false,
@@ -758,7 +770,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             o.itemize = format_has(text, 'i')
             o.itemize_all = text.contains("%i%I")
         } else {
-            check_format(text)?
+            check_format(text, false)?
             o.out_format = .Some(text)
         },
         _ => {},
@@ -849,6 +861,63 @@ pub fn SumChoice.text(s: SumChoice) -> str {
     if s.list == s.transfer { first } else { "$first,${if s.list is .Some(k) { k.name() } else { "auto" }}" }
 }
 
+/// Options that a wildcard in `refuse options` doesn't refuse: without them nothing works.
+priv const VITAL: str = " server rsh out-format log-format sender dry-run secluded-args protect-args from0 iconv checksum-seed copy-devices write-devices "
+
+/// What else an option turns on. It's refused if any of that is.
+priv fn implied_by(name: str, sending: bool) -> Vec<str> {
+    let also: Vec<str> = []
+    if name.starts_with("delete-") || name == "del" { also.push("delete") }
+    if name.starts_with("remove-s") && sending { also.push("delete") }
+    if name.ends_with("-compress") || name.starts_with("compress-") || name == "zc" || name == "zl" { also.push("compress") }
+    if name.starts_with("append") || name == "write-devices" { also.push("inplace") }
+    if name == "append-verify" { also.push("append") }
+    if name == "partial-dir" || name == "delay-updates" { also.push("partial") }
+    if name == "backup-dir" { also.push("backup") }
+    if name == "D" { also.push("devices"); also.push("specials") }
+    also
+}
+
+/// The first option that a daemon's `refuse options` doesn't let through, as the client wrote it.
+///
+/// The list has names, letters and wildcards. With "!" they are let through after all, and the
+/// last one that fits decides.
+pub fn Options.refused_by(o: Options, list: str, converts: bool) -> Option<str> {
+    for w in o.words {
+        let names: Vec<(str, str)> = []
+        if w.flags.len() > 1 && w.flags[1] != '-' {
+            for b in w.flags[1..w.flags.len()] {
+                let long: str = long_of(b)
+                if long == "" || long == "rsh" { continue }
+                names.push((long.clone(), "--$long (-${as_text([b])})"))
+            }
+        } else { names.push((w.name.clone(), "--${w.name}")) }
+        for (name, written) in names {
+            if is_refused(list, name) { return .Some(written.clone()) }
+            for also in implied_by(name, o.sender) { if is_refused(list, also) { return .Some("--$also") } }
+        }
+    }
+    // Refusing the lack of an option asks for it.
+    if !converts && " $list ".contains(" no-iconv ") { return .Some("--no-iconv") }
+    .None
+}
+
+priv fn is_refused(list: str, name: str) -> bool {
+    let refused: bool = name == "copy-devices" || name == "write-devices"
+    for word in list.replace(",", " ").replace("\t", " ").split(" ") {
+        let lets: bool = word.starts_with("!")
+        let pattern: str = if lets { word[1..word.len()].clone() } else { word.clone() }
+        if pattern == "" { continue }
+        let wild: bool = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+        let whole: str = if pattern.len() == 1 && !wild && long_of(pattern.byte(0)) != "" { long_of(pattern.byte(0)) } else { pattern.clone() }
+        let fits: bool = if wild { !VITAL.contains(" $name ") && wild_match(pattern, name) } else {
+            whole == name || (whole == "archive" && " recursive dirs links perms times group owner devices specials D ".contains(" $name "))
+        }
+        if fits { refused = !lets }
+    }
+    refused
+}
+
 /// An option as it was given, for the script that plays a batch.
 pub struct Word {
     /// The long name. For short ones, that of the one with a value, if there is one.
@@ -903,8 +972,8 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
             )
             if !known { fail Fault.new(EXIT_SYNTAX, "unknown option: ${as_text(arg)}") }
             o.words.push(Word { name: move plain, flags: arg.clone(), value: .None })
-            // Its administrator decides about these.
-            if confined && (o.insecure_links || o.copy_devices || o.write_devices) { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name") }
+            // Its administrator decides about this.
+            if confined && o.insecure_links { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name") }
             continue
         }
         let at: u64 = 1

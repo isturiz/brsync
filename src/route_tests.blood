@@ -68,10 +68,10 @@ test "wildcards stand for what is there" {
             ("on[ef]/x/*", "one/x/f"), ("*/x/.*", "one/x/.h"), ("a\\*b", "a*b"), ("a*b", "a*b a1b"), ("one//x/*", "one//x/f"),
             ("z*", "z*"), ("one/./*", "one/./x"),
         ] {
-            let found: Vec<Vec<u8>> = expand_path("$top/$pattern", false)
+            let found: Vec<Vec<u8>> = expand_path("$top/$pattern", false, false)
             let names: Vec<str> = [as_text(p[top.len() + 1..p.len()]) for p in found]
             assert std.text.join(names, " ") == want
         }
-        assert expand_path(b"plain", false) == [b"plain".to_vec()]
+        assert expand_path(b"plain", false, false) == [b"plain".to_vec()]
     }
 }

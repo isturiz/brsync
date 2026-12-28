@@ -372,7 +372,8 @@ priv fn read_rule_file(dir: std.os.BorrowedDirFd, name: [u8], path: [u8], trust:
     }
 }
 
-priv fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
+/// A file of the module that a daemon serves, unless a symlink leads to it.
+pub fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
     let module: Tree = try { Tree.open(b".")? } catch { std.os.Errno { .. } => return .None }
     defer Tree.close(move module)
     read_in_tree(mut module, path, Trust.new(), true)?

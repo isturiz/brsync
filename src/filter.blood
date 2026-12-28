@@ -252,6 +252,8 @@ pub fn Filter.hides_in_module(f: Filter, path: [u8], dir: bool) -> bool {
     while from < to && path[from] == '/' { from += 1 }
     let is_dir: bool = dir
     while to > from && path[to - 1] == '/' { to -= 1; is_dir = true }
+    // The module itself is always there.
+    if std.bytes.eq(path[from..to], b".") { return false }
     for at in from + 1..to { if path[at] == '/' && f.hides_exactly(path[from..at], true) { return true } }
     to > from && f.hides_exactly(path[from..to], is_dir)
 }

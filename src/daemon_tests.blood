@@ -11,15 +11,6 @@ test "a client's path stays inside its module" {
     assert shown(path_in_module(b"mod/./x/.", "mod", true)) == "x"
 }
 
-test "the configuration is read, and unknown settings are refused" {
-    let c = DaemonConfig.parse("port = 8730\n# note\nread only = no\n[ data ]\n path = /srv/data\n Auth Users = ann, bob\n[www]\npath=/www\nread only = yes\nlist=no\n")?
-    assert c.port is .Some(p) && p == 8730
-    assert c.modules.len() == 2 && c.modules[0].name == "data" && c.modules[0].users.len() == 2
-    assert !c.modules[0].read_only && c.modules[1].read_only && !c.modules[1].listed
-    assert (try DaemonConfig.parse("[a]\npath = /a\nhosts allow = 10.0.0.0/8\n")).is_err()
-    assert (try DaemonConfig.parse("[a]\ncomment = no path\n")).is_err()
-}
-
 test "remote places" {
     assert Place.parse(b"host:dir/f", 873)? == Place.Shell { host: "host", path: b"dir/f".to_vec() }
     assert Place.parse(b"./a:b", 873)? == Place.Local { path: b"./a:b".to_vec() }
@@ -33,6 +24,15 @@ test "arguments survive a remote shell" {
     assert as_text(quote_for_shell(b"a b$(rm)*", true)) == "a\\ b\\$\\(rm\\)*"
     assert as_text(quote_for_shell(b"-rf", true)) == "./-rf"
     assert split_command(b"ssh -p 22 -i 'my key'") == [b"ssh".to_vec(), b"-p".to_vec(), b"22".to_vec(), b"-i".to_vec(), b"my key".to_vec()]
+}
+
+test "a daemon's hooks take no shell syntax from a client" {
+    provide { std.sys.Host } {
+        assert hook_command("log %RSYNC_USER_NAME%", [("RSYNC_USER_NAME", "ann")])? == "log ann"
+        for bad in ["a;b", "$(x)", "a b", "`x`", "a|b", "a\nb", "~"] { assert (try hook_command("log %RSYNC_USER_NAME%", [("RSYNC_USER_NAME", bad.clone())])).is_err() }
+        // It does no harm where it isn't used.
+        assert hook_command("log", [("RSYNC_USER_NAME", "a;b")])? == "log"
+    }
 }
 
 test "sizes for people" {

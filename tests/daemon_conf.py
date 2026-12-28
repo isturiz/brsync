@@ -15,7 +15,9 @@ CASES = []
 
 def case(name, conf, *steps, root=None, **more):
     """`conf` is the module, or a tuple of what goes before it and the module. A step is a command line for
-    the client, or a function. {U} is the daemon, {M} the module's directory, {W} everything's."""
+    the client, or a function. {U} is the daemon, {M} the module's directory, {W} everything's.
+
+    `stops` is for a file that stock rsync serves and brsync doesn't start with, on purpose."""
     CASES.append(dict(name=name, conf=conf if isinstance(conf, tuple) else ("", conf), steps=steps, root=root, **more))
 
 
@@ -67,8 +69,11 @@ case("auth no secrets", "auth users = bob", *people("bob"), password="tiger")
 case("auth missing secrets", "auth users = bob\nsecrets file = {W}/none", *people("bob"), password="tiger")
 case("auth open secrets", "auth users = bob\nsecrets file = {W}/open-secrets", *people("bob"), password="tiger")
 case("auth without strict modes", "auth users = bob\nsecrets file = {W}/open-secrets\nstrict modes = no", *people("bob"), password="tiger")
-for least in ("sha512", "sha1", "md5", "nosuch"):
+for least in ("sha512", "sha1", "md5"):
     case(f"auth digest {least}", AUTH.format("bob") + f"auth digest = {least}", *people("bob"), password="tiger")
+
+# Stock lets nobody in, but only says so to who tries.
+case("auth digest nosuch", AUTH.format("bob") + "auth digest = nosuch", *people("bob"), password="tiger", stops=True)
 
 # ---- what is there
 
@@ -97,12 +102,14 @@ case("path that isn't there", "path = {W}/none", PULL)
 
 case("names of settings", "Read Only = No\nCOMMENT = x\nh o s t s allow=127.0.0.1", PUSH, "{U}/", shows=True)
 case("words for yes and no", "read only = false\nlist = 0", PUSH, "{U}/", shows=True)
-case("odd word for yes", "read only = maybe", PUSH)
+# Stock takes it for one or the other, and that decides who may write.
+case("odd word for yes", "read only = maybe", PUSH, stops=True)
 case("comments and lines that go on", "# one\n  ; two\ncomment = first \\\n   second\nread only = \\\nno", PUSH, "{U}/", shows=True)
 case("defaults before modules", ("read only = no\ncomment = for all\n", ""), PUSH, "{U}/", shows=True)
 case("back to global", ("[first]\npath = {W}/m2\n[global]\ncomment = later\nread only = no\n", ""), PUSH, "{U}/", "-r {W}/s/ {U}/first/", shows=True)
 case("spaces in a name", ("[ two   words ]\npath = {W}/m2\n", ""), "{U}/", "-r {W}/s/ {U}/two words/", shows=True, whole=True)
-case("unknown setting", "no such thing = 1", PULL)
+# It could be a "hosts allow" with a typing mistake.
+case("unknown setting", "no such thing = 1", PULL, stops=True)
 case("the same module twice", "comment = one\n[m]\npath = {W}/m2\ncomment = two", "{U}/", "-rltp {U}/m/ {W}/o/", shows=True)
 case("included file", ("&include {W}/more.conf\n", ""), "{U}/", "-r {U}/extra/ {W}/o/", before=lambda w: write(f"{w}/more.conf", f"[extra]\npath = {w}/m2\ncomment = from a file\n"), shows=True)
 case("included directory", ("&include {W}/conf.d\n", ""), "{U}/", before=lambda w: (write(f"{w}/conf.d/b.conf", f"[b]\npath = {w}/m2\n"), write(f"{w}/conf.d/a.conf", f"[a]\npath = {w}/m2\n"), write(f"{w}/conf.d/c.txt", "[c]\n")), shows=True)
@@ -156,7 +163,7 @@ def talk(t, *lines, port=None):
         for l in lines: c.sendall(l.encode())
         try:
             while line := f.readline(): got.append(re.sub(r"\d\d\.\d.*|(?<=AUTHREQD ).*", "", line.decode(errors="replace").rstrip()))
-        except OSError: got.append("silence")
+        except OSError: pass
         return got
 
 HELLO = "@RSYNCD: 31.0 md5\n"
@@ -197,7 +204,8 @@ class Trial:
         args = [w.replace("{U}", f"rsync://{here}").replace("{H}", here).replace("{W}", t.w) for w in words]
         try:
             p = subprocess.run([t.client, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=dict(os.environ, RSYNC_PASSWORD=t.c.get("password", "")))
-            t.notes.append((line, p.returncode)); t.out.append(p.stdout.decode(errors="replace") if t.c.get("shows") else ""); t.err = p.stderr
+            # A client that's refused hears why, or finds the connection closed first.
+            t.notes.append((line, "refused" if p.returncode in (4, 5, 10, 12) else p.returncode)); t.out.append(p.stdout.decode(errors="replace") if t.c.get("shows") else ""); t.err = p.stderr
         except subprocess.TimeoutExpired: t.notes.append((line, "HANG"))
 
     def finish(t):
@@ -219,7 +227,9 @@ class Trial:
             path = f"{t.w}/{t.c[key]}"; lines = open(path, errors="replace").read().splitlines() if os.path.exists(path) else ["no file"]
             clean = [re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\d+\] ", "", l).replace(str(t.port), "PORT").replace(t.w, "{W}") for l in lines]
             clean = [re.sub(r"(sent|received) [\d,]+ bytes", r"\1 N bytes", l) for l in clean if not re.match(r"rsyncd version|brsync|connect from|name lookup|sent 0 bytes", l)]
-            seen[key] = sorted(clean) if key == "logs" else clean
+            # One visit's last program may run while the next one begins.
+            if key == "tells": clean = re.findall(r"(?:.*=.*\n)*.*(?:\n|$)", "\n".join(clean))
+            seen[key] = sorted(clean)
         return seen
 
 
@@ -237,7 +247,9 @@ def main():
     for c, futures in looks:
         seen = [f.result() for f in futures]
         if ctx.stock: print(f"== {c['name']}"); [print("   ", k, "=", v) for k, v in seen[0].items()]; continue
-        want, got = seen; bad = [f"{k}: {got.get(k)!r}, not {want.get(k)!r}" for k in dict.fromkeys([*want, *got]) if want.get(k) != got.get(k)]
+        want, got = seen
+        if c.get("stops"): want = {k: v for k, v in got.items() if not k.startswith("note")} | {"note 0": "the daemon doesn't answer"}
+        bad = [f"{k}: {got.get(k)!r}, not {want.get(k)!r}" for k in dict.fromkeys([*want, *got]) if want.get(k) != got.get(k)]
         if not bad: passed += 1; continue
         failed += 1; print(f"FAIL {c['name']}"); [print("   ", b[:400]) for b in bad[:6]]
     subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)

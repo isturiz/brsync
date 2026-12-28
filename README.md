@@ -121,11 +121,23 @@ auth users = ann
 secrets file = /etc/rsyncd.secrets
 ```
 
-`brsync --daemon --config=rsyncd.conf` stays in the foreground. It reads
-`port`, `address` and `motd file`, and for each module `path`, `comment`,
-`read only`, `write only`, `list`, `uid`, `gid`, `auth users`, `secrets file`
-and `exclude`. Any other setting stops it: ignoring `hosts allow` would open
-what you meant to close. Like every rsync daemon, it sends data unencrypted.
+`brsync --daemon --config=rsyncd.conf` goes to the background, unless
+`--no-detach` is there too. Started by inetd, with a connection as its standard
+input, it serves that one.
+
+It honours the settings that `rsyncd.conf(5)` describes for rsync 3.5: chroot,
+users and passwords, `hosts allow`, filters, the programs that run around a
+transfer, logs in a file or in syslog, limits, and the PROXY protocol. A setting
+that it doesn't know stops it, as ignoring a misspelt `hosts allow` would open
+what you meant to close. So do these, on purpose:
+
+- `insecure links = yes`. Symlinks are followed when a client asks for it, but
+  never out of the module.
+- `filter` with a `dir-merge` rule. rsync applies it to what is read from the
+  module and not to what is written, which looks like more protection than it is.
+- `daemon chroot` together with programs to run around a transfer.
+
+Like every rsync daemon, it sends data unencrypted.
 
 ## Distrust of the other end
 

@@ -920,6 +920,12 @@ def piecewise_damaged(s, d):
 @scenario("-rx --delete-during -u --exclude=er", itemize=False, check_times=False)
 def piecewise_rules(s, d): branches(s, d); write(f"{d}/3/deep/er/kept"); write(f"{d}/3/deep/gone"); write(f"{d}/1/1/f0", "newer", T0 + 9)
 
+def followed(s, d):
+    basic(s); os.unlink(f"{s}/dangling"); os.symlink("sub", f"{s}/dirlink"); os.symlink("big", f"{s}/biglink"); shutil.copytree(s, d, dirs_exist_ok=True); settle(d); write(f"{d}/link", "HELLO\n"); write(f"{d}/sub/b", "BEE\n", T0 + 5, 0o600)
+
+@scenario("-aLc")
+def copy_links_by_checksum(s, d): followed(s, d)
+
 @scenario("-a --drop-D -M--drop-D", linux=True)
 def drop_nodes(s, d): basic(s); os.mkfifo(f"{s}/pipe"); os.mkfifo(f"{d}/pipe"); os.mkfifo(f"{s}/new"); os.geteuid() == 0 and os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3))
 
@@ -1550,6 +1556,10 @@ use chroot = no
 read only = no
 include = /m/pub/open.key
 exclude = /m/secret *.key
+[jailed]
+path = {work}
+use chroot = yes
+munge symlinks = no
 [munged]
 path = {work}
 read only = no
@@ -1615,6 +1625,9 @@ def other_checks(ours, ctx):
         acl(f"{w}/k/sub", (U, 7, NOID), (USER, 7, 55), (G, 5, NOID), (MASK, 7, NOID), (O, 5, NOID))
         code = subprocess.run([ours, "-aAXK", f"{w}/k/", f"{w}/kd/"]).returncode
         same = all(os.getxattr(f"{w}/k/sub", n) == os.getxattr(f"{w}/kd/real", n) for n in ("user.k", "system.posix_acl_access"))
+        # With -L a file brings the attributes of what it's a copy of. Stock looks for them on the symlink.
+        write(f"{w}/l/f", "f"); os.setxattr(f"{w}/l/f", "user.k", b"v"); os.symlink("f", f"{w}/l/link"); followed_code = subprocess.run([ours, "-aLX", f"{w}/l/", f"{w}/ld/"]).returncode
+        check("attributes behind a symlink", followed_code == 0 and os.getxattr(f"{w}/ld/link", "user.k") == b"v", followed_code)
         check("attributes of a linked directory", code == 0 and os.path.islink(f"{w}/kd/sub") and same, code)
     for sig, keep in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGTERM, True)):
         d = f"{w}/{sig.name}{keep}"
@@ -1627,14 +1640,248 @@ def other_checks(ours, ctx):
     return results
 
 
-def start_daemon(program, port, ctx):
-    conf = f"{ctx.tmp}/conf.{port}"
-    with open(conf, "w") as f: f.write(CONF.format(port=port, work=f"{ctx.tmp}/w", tmp=ctx.tmp, root=ROOT_CONF.format(work=f"{ctx.tmp}/w") if os.geteuid() == 0 else ""))
-    p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# Settings of a module, and what a client does with it. {m} is the module's address and {o} a
+# directory of the client. Everybody has to end up with what stock rsync leaves.
+READ = [["-a", "{m}/", "{o}/"], ["-r", "{m}/f", "{o}/"]]
+WRITE = [["-a", "{w}/x/", "{m}/"], ["-r", "{w}/x/new", "{m}/f"]]
+SETTINGS = {
+    "allowed by address": ("hosts allow = 10.0.0.1, 127.0.0.1", READ), "allowed by mask": ("hosts allow = 127.0.0.0/255.0.0.0", READ),
+    "allowed by name": ("hosts allow = localhost", READ), "allowed elsewhere": ("hosts allow = 10.0.0.0/8 *.example.org", READ),
+    "denied": ("hosts deny = 127.0.0.0/8", READ), "denied but allowed": ("hosts allow = 127.0.0.1\nhosts deny = *", READ),
+    "denied and hidden": ("hosts deny = 127.0.0.1\nlist = no", READ), "denied elsewhere": ("hosts deny = 10.0.0.0/8", READ),
+    "no room": ("max connections = -1", READ), "room": ("max connections = 2\nlock file = {tmp}/lock.{port}", READ),
+    "refuses letters": ("refuse options = c delete", [["-ac", "{m}/", "{o}/"], ["-a", "--delete", "{w}/x/", "{m}/"], ["-a", "--delete-after", "{w}/x/", "{m}/"], ["-r", "--remove-source-files", "{m}/f", "{o}/"], ["-a", "{m}/", "{o}/"]]),
+    "refuses all but": ("refuse options = * !a !v !compress*", [["-av", "{m}/", "{o}/"], ["-az", "{m}/", "{o}/"], ["-aH", "{m}/", "{o}/"], ["-an", "{m}/", "{o}/"], ["-aS", "{w}/x/", "{m}/"]]),
+    "refuses some deletes": ("refuse options = delete-* !delete-during", [["-a", "--delete-during", "{w}/x/", "{m}/"], ["-a", "--delete-after", "{w}/x/", "{m}/"]]),
+    "refuses plain names": ("refuse options = no-iconv\ncharset = utf-8", [["-a", "{m}/", "{o}/"], ["-a", "--iconv=utf-8", "{m}/", "{o}/"]]),
+    "outgoing modes": ("outgoing chmod = Fo-r,Fu+x,D711", READ + WRITE), "incoming modes": ("incoming chmod = F640,D2751", READ + WRITE),
+    "read only": ("read only = yes", READ + WRITE), "write only": ("write only = yes", READ + WRITE),
+    "filter": ("filter = + /sub/keep.o - *.o\t- /pr*\ninclude = private\nexclude = *.tmp + /never", READ + WRITE + [["-a", "--delete", "{w}/x/", "{m}/"]]),
+    "patterns from files": ("exclude from = {tmp}/patterns", READ + WRITE), "no numeric names": ("numeric ids = yes", READ + WRITE),
+    "faked root": ("fake super = yes", READ + WRITE), "its own temporary files": ("temp dir = /sub", WRITE), "no temporary files": ("temp dir = {tmp}", WRITE), "variables": ("path = {tmp}/w/%RSYNC_MODULE_NAME%\n", READ),
+    "logs visits": ("read only = yes", READ + WRITE), "logs denials": ("hosts deny = 127.0.0.1", READ), "logs a full house": ("max connections = -1", READ),
+    "logs files": ("transfer logging = yes\nlog format = %o|%h|%a|%m|%u|%f|%l|%P|%i|%n%L|%%", READ + WRITE + [["-a", "--delete", "{w}/x/", "{m}/"], ["-an", "{m}/", "{o}/"], ["-a", "{m}/sub/", "{o}/"]]),
+    "logs as usual": ("transfer logging = yes", READ + WRITE + [["-a", "--delete", "{w}/x/", "{m}/"]]),
+    "a comment": ("comment = %RSYNC_MODULE_NAME% 100%\nmax verbosity = 0\ntimeout = 30\nopen noatime = yes\nignore errors = yes\ndont compress = *", READ + [["-az", "{m}/", "{o}/"], ["-avv", "{w}/x/", "{m}/"]]),
+}
+
+
+def settings_checks(ours, ref, ctx, check):
+    """A module for each setting."""
+    w = f"{ctx.tmp}/w"; base = random.randint(20000, 32000); servers = {ref: base, ours: base + 1}; daemons = []
+    write(f"{ctx.tmp}/patterns", "# not a rule\n*.o\n+ /private\n/private/*\n")
+    names = {title: title.replace(" ", "_") for title in SETTINGS}
+    def fill(name):
+        shutil.rmtree(w, ignore_errors=True)
+        for n, mode in (("f", 0o644), ("sub/keep.o", 0o600), ("sub/lose.o", 0o644), ("private/p", 0o644), ("never", 0o755), ("extra.tmp", 0o644)): write(f"{w}/{name}/{n}", "there " + n, mode=mode)
+        for n in ("f", "new", "sub/keep.o", "sub/new.o", "private/p", "private/q", "x.tmp", "never", "deep/er/file"): write(f"{w}/x/{n}", "from the client " + n, T0 + 5)
+        os.symlink("f", f"{w}/{name}/there"); os.symlink("f", f"{w}/x/here")
+        settle(w)
+    try:
+        for program, port in servers.items():
+            conf = f"{ctx.tmp}/conf.{port}"
+            with open(conf, "w") as f:
+                f.write(f"port = {port}\naddress = 127.0.0.1\nlog file = {ctx.tmp}/log.{port}\npid file = {ctx.tmp}/pid.{port}\nuse chroot = no\nread only = no\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else ""))
+                for title, (text, _) in SETTINGS.items(): f.write(f"[{names[title]}]\npath = {w}/{names[title]}\n" + text.replace("{tmp}", ctx.tmp).replace("{port}", str(port)) + "\n")
+            fill("x"); daemons.append(launch_daemon(program, port, conf))
+            check(f"pid file {program}", open(f"{ctx.tmp}/pid.{port}").read() == f"{daemons[-1].pid}\n")
+            check(f"a second daemon {program}", subprocess.run([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode != 0)
+        for title, (_, runs) in SETTINGS.items():
+            for args in runs:
+                seen = {}
+                for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                    name = names[title]; fill(name); out = f"{ctx.tmp}/got5"; shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
+                    words = [a.replace("{m}", f"rsync://127.0.0.1:{servers[server]}/{name}").replace("{o}", out).replace("{w}", w) for a in args]
+                    p = subprocess.run([program, *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30)
+                    # Without the time and the process. What only one of them says isn't compared.
+                    log = f"{ctx.tmp}/log.{servers[server]}"; time.sleep(0.1 if title.startswith("logs") else 0); lines = [l.split("] ", 1)[-1] for l in open(log, errors="replace").read().splitlines()]; open(log, "w").close()
+                    kept = sorted(l for l in lines if l.startswith(("connect from", "rsync on", "rsync to", "rsync denied", "rsync allowed", "send", "recv", "del.", "building", "receiving"))) if title.startswith("logs") else []
+                    # A client that's refused may hear about it or lose the connection first.
+                    seen[program, server] = ("ends well" if p.returncode == 0 else "partial" if p.returncode in (23, 24) else "fails"), snapshot(out, dict(check_times="-a" in args)), snapshot(f"{w}/{name}", dict(check_times="-a" in args)), kept, p.stdout[:300]
+                for who, what in seen.items(): check(f"setting: {title}: {' '.join(args)} {'ours' if who[0] == ours else 'stock'}->{'ours' if who[1] == ours else 'stock'}", what[:4] == seen[ref, ref][:4], (f"log {what[3]}\n     not {seen[ref, ref][3]}" if what[:3] == seen[ref, ref][:3] else "") or f"{what}\n     not {seen[ref, ref]}")
+    finally:
+        for d in daemons: d.terminate(); d.wait()
+
+
+HOOKS = {
+    "all three": ("early exec = {hook} early\npre-xfer exec = {hook} pre\npost-xfer exec = {hook} post", [["-a", "--early-input={tmp}/early", "{m}/f", "{m}/missing", "{o}/"], ["-a", "{m}/", "{o}/"], ["-r", "{x}/", "{m}/sub/"], ["{m}/"]]),
+    "early says no": ("early exec = {hook} early 3\npre-xfer exec = {hook} pre\npost-xfer exec = {hook} post", [["-a", "{m}/f", "{o}/"]]),
+    "before says no": ("pre-xfer exec = {hook} pre 7\npost-xfer exec = {hook} post", [["-a", "{m}/f", "{o}/"], ["-r", "{x}/", "{m}/"]]),
+    "after fails": ("post-xfer exec = {hook} post 5", [["-a", "{m}/f", "{o}/"]]),
+    "names in the command": ("pre-xfer exec = {hook} pre-%RSYNC_MODULE_NAME%-%RSYNC_HOST_ADDR%", [["-a", "{m}/f", "{o}/"]]),
+    "not let in": ("pre-xfer exec = {hook} pre\npost-xfer exec = {hook} post\nhosts deny = *", [["{m}/"]]),
+    "not writable": ("read only = yes\npre-xfer exec = {hook} pre\npost-xfer exec = {hook} post", [["-r", "{x}/", "{m}/"]]),
+    "a user": ("auth users = *\nsecrets file = {tmp}/users\npre-xfer exec = {hook} pre-%RSYNC_USER_NAME%\npost-xfer exec = {hook} post", [["-a", "{ann}/f", "{o}/"], ["-a", "{odd}/f", "{o}/"]]),
+}
+
+def service_checks(ours, ref, ctx):
+    """How a daemon lives with the system: the programs it runs, how it starts, and who it listens to."""
+    results = []; root = os.geteuid() == 0; w = f"{ctx.tmp}/w"; hook = f"{ctx.tmp}/hook"; told = f"{ctx.tmp}/told"
+    def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL service {name}\n    {detail}")
+    def same(name, seen): check(name, seen[ours] == seen[ref], f"{seen[ours]}\n    not {seen[ref]}")
+    def fresh():
+        subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True)
+        for n in ("m/f", "m/sub/g", "x/new"): write(f"{w}/{n}", n)
+        os.symlink("/f", f"{w}/m/sub/up"); os.symlink("/sub/g", f"{w}/m/sub/here"); settle(w); os.makedirs(f"{w}/o")
+        if root: os.chown(f"{w}/m/f", 65534, 65534)
+    def configure(program, text):
+        conf = f"{ctx.tmp}/conf.service"; port = random.randint(20000, 32000)
+        with open(conf, "w") as f: f.write(f"port = {port}\naddress = 127.0.0.1\n" + ("uid = 0\ngid = 0\n" if root else "") + text.replace("{w}", w).replace("{tmp}", ctx.tmp).replace("{hook}", hook))
+        return conf, port
+    def pull(program, port, *args, env=None):
+        shutil.rmtree(f"{w}/o"); os.makedirs(f"{w}/o")
+        p = subprocess.run([program, *(args or ["-a"]), f"rsync://127.0.0.1:{port}/m/", f"{w}/o/"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30)
+        return p.returncode, snapshot(f"{w}/o", dict(check_times=False))
+    def until(done):
+        for _ in range(60):
+            if done(): return True
+            time.sleep(0.05)
+        return False
+    write(hook, f'''#!/bin/sh
+{{ echo "== $1"; env | grep ^RSYNC_ | grep -v "^RSYNC_PID=" | sort; [ "$1" != early ] || cat; }} >> {told}
+echo "out of $1"; exit ${{2:-0}}
+''', mode=0o755); write(f"{ctx.tmp}/early", "early words\n")
+    write(f"{ctx.tmp}/users", "ann:tiger\nodd;name:tiger\n", mode=0o600); write(f"{ctx.tmp}/pass", "tiger\n", mode=0o600)
+    for title, (text, runs) in HOOKS.items():
+        for args in runs:
+            seen = {}
+            for program in (ref, ours):
+                fresh(); open(told, "w").close(); conf, port = configure(program, "use chroot = no\nread only = no\n[m]\npath = {w}/m\n" + text + "\n"); d = launch_daemon(program, port, conf)
+                try:
+                    at = f"127.0.0.1:{port}/m"; words = [a.replace("{m}", f"rsync://{at}").replace("{ann}", f"rsync://ann@{at}").replace("{odd}", f"rsync://odd;name@{at}").replace("{o}", f"{w}/o").replace("{x}", f"{w}/x").replace("{tmp}", ctx.tmp) for a in args]
+                    p = subprocess.run([ref, f"--password-file={ctx.tmp}/pass", *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30)
+                    until(lambda: "== post" in open(told).read() or "exec = {hook} post" not in text or title == "not let in"); time.sleep(0.1)
+                finally: d.terminate(); d.wait()
+                seen[program] = p.returncode == 0, open(told).read().replace(str(port), "PORT").splitlines(), sorted(set(re.findall(rb"out of \S+", p.stdout))), snapshot(w, dict(check_times=False))
+            same(f"hooks: {title}: {' '.join(args)}", seen)
+    # With "lz4 zstd" a stock daemon and its client don't come to the same one.
+    for sums, zips in (("md5", "zlib"), ("xxh64 md5", "lz4"), ("md5 & xxh3", "zstd & zlibx"), ("nonsense", "nonsense")):
+        seen = {}
+        for program in (ref, ours):
+            fresh(); conf, port = configure(program, "use chroot = no\n[m]\npath = {w}/m\n"); d = launch_daemon(program, port, conf, RSYNC_CHECKSUM_LIST=sums, RSYNC_COMPRESS_LIST=zips)
+            try: p = subprocess.run([ref, "-az", "--debug=nstr2", f"rsync://127.0.0.1:{port}/m/", f"{w}/o/"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=30)
+            finally: d.terminate(); d.wait()
+            seen[program] = p.returncode == 0, sorted(l for l in p.stdout.decode(errors="replace").splitlines() if "negotiated" in l), snapshot(f"{w}/o", dict(check_times=False))
+        same(f"offering {sums} and {zips}", seen)
+    seen = {}
+    for program in (ref, ours):
+        # Without --no-detach it goes on by itself, and says where in the file.
+        fresh(); conf, port = configure(program, "use chroot = no\npid file = {tmp}/pid.service\nlog file = {tmp}/log.service\n[m]\npath = {w}/m\n")
+        code = subprocess.run([program, "--daemon", f"--config={conf}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode
+        until(lambda: os.path.exists(f"{ctx.tmp}/pid.service") and open(f"{ctx.tmp}/pid.service").read()); pid = int(open(f"{ctx.tmp}/pid.service").read())
+        until(lambda: socket.socket().connect_ex(("127.0.0.1", port)) == 0); got = pull(ref, port); os.kill(pid, signal.SIGTERM)
+        seen[program] = code, got, until(lambda: not os.path.exists(f"{ctx.tmp}/pid.service"))
+    same("in the background", seen)
+    seen = {}
+    for program in (ref, ours):
+        # Somebody else accepted the connection, as inetd does.
+        fresh(); conf, _ = configure(program, "use chroot = no\n[m]\npath = {w}/m\nhosts allow = 127.0.0.1\n")
+        s = socket.create_server(("127.0.0.1", 0)); port = s.getsockname()[1]
+        def serve():
+            c, _ = s.accept(); p = subprocess.Popen([program, "--daemon", f"--config={conf}"], stdin=c, stdout=c, stderr=subprocess.DEVNULL); c.close(); p.wait(timeout=30)
+        t = threading.Thread(target=serve); t.start(); seen[program] = pull(ref, port); t.join(); s.close()
+    same("started by inetd", seen)
+    v2 = b"\r\n\r\n\0\r\nQUIT\n"; four = v2 + b"\x21\x11\0\x0c" + bytes([10, 1, 2, 3, 10, 0, 0, 1, 4, 87, 3, 105]); six = v2 + b"\x21\x21\0\x24" + socket.inet_pton(socket.AF_INET6, "2001:db8::7") + bytes(16) + b"\4\x57\3\x69"
+    for title, module, head in (("a first version", "four", b"PROXY TCP4 10.1.2.3 10.0.0.1 1111 873\r\n"), ("another address", "four", b"PROXY TCP4 10.1.2.4 10.0.0.1 1111 873\r\n"), ("a first version, IPv6", "six", b"PROXY TCP6 2001:db8::7 ::1 1111 873\r\n"),
+                                ("a second version", "four", four), ("a second version, IPv6", "six", six), ("a second version, wrong module", "six", four), ("its own connection", "local", v2 + b"\x20\0\0\0"),
+                                ("none", "four", b""), ("nonsense", "four", b"PROXY TCP4 10.1.2.3\r\n"), ("not an address", "four", b"PROXY TCP4 10.1.2.333 10.0.0.1 1111 873\r\n"), ("a third version", "four", four[:12] + b"\x31" + four[13:]), ("too short", "four", four[:14] + b"\0\4" + four[16:20])):
+        for hosts in ("127.0.0.1", "10.9.9.9"):
+            seen = {}
+            for program in (ref, ours):
+                conf, port = configure(program, f"use chroot = no\nproxy protocol = yes\nproxy protocol hosts = {hosts}\n" + "".join(f"[{n}]\npath = {w}/m\nhosts allow = {a}\n" for n, a in (("four", "10.1.2.3"), ("six", "2001:db8::7"), ("local", "127.0.0.1")))); d = launch_daemon(program, port, conf)
+                try:
+                    with socket.create_connection(("127.0.0.1", port), 5) as c:
+                        c.settimeout(5); c.sendall(head + b"@RSYNCD: 31.0 sha512 sha256 sha1 md5 md4\n" + module.encode() + b"\n"); said = b""
+                        try:
+                            while b"OK\n" not in said and b"@ERROR" not in said and (more := c.recv(4096)): said += more
+                        except OSError: pass
+                finally: d.terminate(); d.wait()
+                seen[program] = "let in" if b"@RSYNCD: OK" in said else "refused"
+            same(f"behind a proxy: {title}, trusting {hosts}", seen)
+    for floor in ("sha512", "sha256", "md5", "md4"):
+        for greeting in ("31.0 sha512 sha256 sha1 md5 md4", "31.0 sha256 md5", "31.0 sha1", "31.0 md5 md4", "31.0 md4", "31.0", "29.0"):
+            seen = {}
+            for program in (ref, ours):
+                conf, port = configure(program, f"use chroot = no\n[m]\npath = {w}/m\nauth users = ann\nsecrets file = {ctx.tmp}/users\nauth digest = {floor}\n"); d = launch_daemon(program, port, conf)
+                try:
+                    with socket.create_connection(("127.0.0.1", port), 5) as c:
+                        c.settimeout(5); c.sendall(f"@RSYNCD: {greeting}\nm\n".encode()); said = b""
+                        try:
+                            while b"AUTHREQD" not in said and b"@ERROR" not in said and (more := c.recv(4096)): said += more
+                        except OSError: pass
+                finally: d.terminate(); d.wait()
+                seen[program] = "asked" if b"AUTHREQD" in said else "refused"
+            same(f"passwords with {floor} or better, from {greeting}", seen)
+    # The protocol lets a proxy say more after the addresses. Stock hangs up then.
+    conf, port = configure(ours, f"use chroot = no\nproxy protocol = yes\nproxy protocol hosts = 127.0.0.1\n[four]\npath = {w}/m\nhosts allow = 10.1.2.3\n"); d = launch_daemon(ours, port, conf)
+    try:
+        with socket.create_connection(("127.0.0.1", port), 5) as c: c.settimeout(5); c.sendall(four[:14] + b"\0\x10" + four[16:] + b"\4\0\1x" + b"@RSYNCD: 31.0 sha512 sha256 sha1 md5 md4\nfour\n"); time.sleep(0.3); said = c.recv(4096)
+    finally: d.terminate(); d.wait()
+    check("behind a proxy: with more after the addresses", b"@RSYNCD: OK" in said, said)
+    if root and sys.platform == "linux":
+        fresh(); os.chmod(ctx.tmp, 0o755); os.chown(f"{w}/m/sub/g", 1, 1)
+        for title, text, args in (("a root of its own", "use chroot = yes\n[m]\npath = {w}/m\n", ("-a",)), ("following links in it", "use chroot = yes\nmunge symlinks = no\n[m]\npath = {w}/m\n", ("-aL",)), ("a root above it", "use chroot = yes\n[m]\npath = {w}/./m\n", ("-aL",)), ("names in it", "use chroot = yes\nnumeric ids = no\n[m]\npath = {w}/m\n", ("-a",)), *((f"a daemon that's nobody{more}", "use chroot = no\ndaemon uid = nobody\ndaemon gid = nogroup\nlog file = {tmp}/log.service\n[m]\npath = {w}/m\n" + text, ("-a",)) for more, text in (("", "uid = nobody\ngid =\n"), (" and can't be root", ""), (" nor daemon", "uid = daemon\ngid =\n"), (" nor in another group", "uid = nobody\ngid = daemon\n")))):
+            seen = {}
+            for program in (ref, ours):
+                conf, port = configure(program, text); os.chmod(conf, 0o600); open(f"{ctx.tmp}/log.service", "w").close(); os.chmod(f"{ctx.tmp}/log.service", 0o600); d = launch_daemon(program, port, conf)
+                try: ids = [l.split()[1:] for l in open(f"/proc/{d.pid}/status") if l.startswith(("Uid", "Gid", "Groups"))]; got = pull(ref, port, *args); time.sleep(0.1); seen[program] = got, ids, sorted({l.split("] ")[1] for l in open(f"{ctx.tmp}/log.service") if "] connect from" in l or "] rsync on" in l})
+                finally: d.terminate(); d.wait(); os.remove(conf)
+            same(title, seen)
+        # A program that knows other users than the system does.
+        write(f"{ctx.tmp}/names", '''#!/usr/bin/python3
+import os, sys
+known = {"uid 1": "bin", "gid 1": "games", "usr bin": "777", "usr daemon": "778", "usr odd one": "779", "grp daemon": "888", "grp games": "889", "usr empty": ""}
+for line in iter(sys.stdin.readline, ""):
+    if sys.argv[1:] == ["dies"]: sys.exit(1)
+    print(known.get(line.rstrip("\\n"), "777" if line == f"usr {os.environ['RSYNC_MODULE_NAME']}{os.environ['RSYNC_ARG1']}\\n" else ""), flush=True)
+''', mode=0o755)
+        # Stock forgets about "numeric ids = yes" if there's a chroot too.
+        for text in ("use chroot = no\nname converter = {tmp}/names", "use chroot = yes\nname converter = {tmp}/names", "use chroot = no\nnumeric ids = yes\nname converter = {tmp}/names", "use chroot = no\nname converter = {tmp}/names dies", "use chroot = no\nname converter = {tmp}/nosuch", "use chroot = yes\nname converter = {tmp}/names %RSYNC_MODULE_NAME%"):
+            for args in (["-a", "{m}", "{o}"], ["-a", "--no-i-r", "{m}", "{o}"], ["-a", "{x}", "{m}"], ["-a", "--usermap=0:odd one,2:empty,*:m--server", "{x}", "{m}"], ["-a", "--groupmap=0:nosuch", "{x}", "{m}"]):
+                seen = {}
+                for program in (ref, ours):
+                    fresh(); [os.chown(f"{w}/{n}", i, i) for n, i in (("m/f", 1), ("m/sub/g", 12345), ("x/new", 1))]; write(f"{w}/x/two", "two"); os.chown(f"{w}/x/two", 2, 60); write(f"{w}/x/zero", "zero")
+                    conf, port = configure(program, f"read only = no\n{text}\n[m]\npath = {{w}}/m\n"); d = launch_daemon(program, port, conf)
+                    try: code = subprocess.run([ref, *(a.replace("{m}", f"rsync://127.0.0.1:{port}/m/").replace("{o}", f"{w}/o/").replace("{x}", f"{w}/x/") for a in args)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=30).returncode
+                    finally: d.terminate(); d.wait()
+                    seen[program] = code == 0, snapshot(w, dict(check_times=False)) if code == 0 else None
+                same(f"names from a program: {text!r} {' '.join(args)}", seen)
+        # The daemon in a root of its own, and a module in another inside.
+        for text, args in (("[m]\npath = /m\nuse chroot = no\n", ("-a",)), ("[m]\npath = /m\nuse chroot = yes\n", ("-aL",)), ("[m]\npath = {w}/m\nuse chroot = no\n", ("-a",))):
+            seen = {}
+            for program in (ref, ours):
+                fresh(); conf, port = configure(program, "daemon chroot = {w}\nlog file = {tmp}/log.service\n" + text); d = launch_daemon(program, port, conf)
+                try: seen[program] = pull(ref, port, *args)
+                finally: d.terminate(); d.wait()
+            same(f"a daemon in a root of its own: {text!r}", seen)
+        if not os.path.exists("/dev/log"):
+            seen = {}
+            for program in (ref, ours):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                    s.bind("/dev/log"); s.settimeout(1); conf, port = configure(program, "use chroot = yes\nsyslog facility = local3\nsyslog tag = mirror\ntransfer logging = yes\n[m]\npath = {w}/m\n"); d = launch_daemon(program, port, conf); lines = []
+                    try: pull(ref, port)
+                    finally: d.terminate(); d.wait(); os.unlink("/dev/log")
+                    try:
+                        while True: lines.append(s.recv(4096).decode())
+                    except OSError: pass
+                lines = [m.groups() for l in lines if (m := re.fullmatch(r"(<\d+>)\w{3} [ \d]\d \d\d:\d\d:\d\d (\w+)\[\d+\]: (.*?)[\n\0]*", l))]
+                seen[program] = sorted(l for l in lines if l[2].startswith(("connect from", "rsync on", "send", "building")))
+            same("the system's log", seen)
+    return results
+
+
+def launch_daemon(program, port, conf, **env):
+    p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, **env})
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1", port), 1).close(); return p
         except OSError: time.sleep(0.05)
     raise SystemExit(f"{program} --daemon doesn't answer")
+
+
+def start_daemon(program, port, ctx):
+    conf = f"{ctx.tmp}/conf.{port}"
+    with open(conf, "w") as f: f.write(CONF.format(port=port, work=f"{ctx.tmp}/w", tmp=ctx.tmp, root=ROOT_CONF.format(work=f"{ctx.tmp}/w") if os.geteuid() == 0 else ""))
+    return launch_daemon(program, port, conf)
 
 
 def http_proxy(answer, port):
@@ -1670,7 +1917,7 @@ def daemon_checks(ours, ref, ctx):
     """The same scenarios through rsync://, then what a daemon has to refuse."""
     with open(f"{ctx.tmp}/secrets", "w") as f: f.write("ann:wrong\nbob:tiger\n")
     os.chmod(f"{ctx.tmp}/secrets", 0o600); os.makedirs(f"{ctx.tmp}/w", exist_ok=True)
-    base = random.randint(20000, 50000); ports = {ref: base, ours: base + 1}
+    base = random.randint(20000, 32000); ports = {ref: base, ours: base + 1}
     daemons = [start_daemon(prog, port, ctx) for prog, port in ports.items()]
     results = []
     def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL daemon {name}\n    {detail}")
@@ -1732,6 +1979,25 @@ def daemon_checks(ours, ref, ctx):
                 seen[program, server] = code, snapshot(got, dict(check_times=False)) if os.path.isdir(got) else None
             for who, what in seen.items(): check(f"path {path} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
         # Where several places match, stock rsync picks one, and ours refuses.
+        # Followed symlinks lead anywhere in the module, and nowhere else.
+        shutil.rmtree(w); basic(f"{w}/m"); os.unlink(f"{w}/m/dangling"); write(f"{w}/aside/o", "aside"); write(f"{w}/aside/d/e", "deep"); write(f"{w}/secret/s", "secret")
+        for n, t in (("in", "sub"), ("aside", "../aside"), ("file", "../aside/o"), ("out", "../../out"), ("file-out", "../../out/secret"), ("absolute", "/aside"), ("loop", "loop"), ("twice", "in/deep")): os.symlink(t, f"{w}/m/{n}")
+        os.symlink("../../../out", f"{w}/aside/d/up"); settle(w)
+        for module in ("linked", "jailed") if os.geteuid() == 0 else ("linked",):
+            for args in (["-aL", "m/"], ["-aL", "m/aside"], ["-aL", "m/file"], ["-aL", "m/file-out"], ["-aL", "m/out/"], ["-aLc", "m/twice/"], ["-ak", "m/"], ["-a", "--copy-unsafe-links", "m/"], ["-rLR", "m/aside/d"], ["-rL", "m/absolute/"], ["-a", "m/absolute/"]):
+                seen = {}
+                for program, server in ((ref, ref), (ref, ours), (ours, ours)):
+                    got = f"{ctx.tmp}/got6"; shutil.rmtree(got, ignore_errors=True); code, out = go(program, *args[:-1], f"rsync://127.0.0.1:{ports[server]}/{module}/{args[-1]}", f"{got}/")
+                    files = snapshot(got, dict(check_times=False)) if os.path.isdir(got) else {}
+                    if module == "linked":
+                        # Stock doesn't open what's outside, but it does tell that it's there: it sends
+                        # an empty directory with its owner and permissions.
+                        if "-ak" in args: code = None
+                        files = {k: v for k, v in files.items() if k.split(b"/")[-1] not in (b"out", b"up")}
+                        if list(files) == [b"."]: files = {}
+                    seen[program, server] = code, files
+                for who, what in seen.items(): check(f"following {module} {args} {who}", what == seen[ref, ref], f"{what}\n    not {seen[ref, ref]}")
+        shutil.rmtree(w); basic(f"{w}/m"); write(f"{w}/out/o", "o")
         for path in ("m/in/", "m/su[b]/", "m/in/new/", "m/newer"):
             seen = {}
             for program, server in ((ref, ref), (ref, ours), (ours, ours)):
@@ -1785,6 +2051,7 @@ def daemon_checks(ours, ref, ctx):
             code, out = go(ref, "-a", f"-M{option}", f"{url}/f", f"{ctx.tmp}/got2"); check(f"refuses {option}", code != 0 and b"root:" not in out, (code, out))
     finally:
         for d in daemons: d.terminate(); d.wait()
+    settings_checks(ours, ref, ctx, check)
     return results
 
 
@@ -1970,6 +2237,8 @@ def main():
         results = list_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "batch":
         results = batch_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "service":
+        results = service_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "daemon":
         results = daemon_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)

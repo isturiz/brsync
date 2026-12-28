@@ -1,0 +1,399 @@
+/// `rsyncd.conf`: which directories a daemon shows, to whom, and how.
+///
+/// A setting it doesn't know is an error. Stock rsync goes on without it, but a misspelt
+/// `hosts allow` would open what somebody meant to close.
+namespace brsync
+
+/// The settings of one module. Text may hold `%NAME%`, which is filled in once a client is there.
+pub struct Module {
+    pub name: str
+    pub path: str
+    pub comment: str
+    pub read_only: bool
+    pub write_only: bool
+    pub listed: bool
+    /// Who may enter, as `auth users` has it.
+    pub users: str
+    pub secrets: str
+    /// The file with the passwords must be out of reach of others.
+    pub strict: bool
+    pub filter: str
+    pub include_from: str
+    pub include: str
+    pub exclude_from: str
+    pub exclude: str
+    /// Who a daemon started by root becomes for this module: a name or a number, and groups.
+    pub user: str
+    pub group: str
+    /// Whether symlinks are kept disarmed here. By default only without `use chroot`, as in stock
+    /// rsync, where that decides whether other programs share the module's idea of the root.
+    pub munge: Option<bool>
+    pub chroot: Option<bool>
+    /// The character set of the names here. Without one there's no `--iconv`.
+    pub charset: str
+    /// Write down what only root may give, as with `--fake-super`.
+    pub fake_super: bool
+    pub numeric_ids: Option<bool>
+    /// Zero for no limit. Below zero the module is closed.
+    pub max_connections: i64
+    pub lock_file: str
+    pub timeout: u64
+    pub allow: str
+    pub deny: str
+    pub reverse_lookup: bool
+    pub forward_lookup: bool
+    pub refuse: str
+    pub dont_compress: str
+    pub incoming_chmod: str
+    pub outgoing_chmod: str
+    pub ignore_errors: bool
+    /// Files the daemon can't read don't exist.
+    pub ignore_unreadable: bool
+    pub open_noatime: Option<bool>
+    /// Counted from the module's root.
+    pub temp_dir: str
+    pub max_verbosity: u32
+    pub log_file: str
+    pub log_format: str
+    /// Log each file, and not only each visit.
+    pub logs_files: bool
+    /// Where the system's log puts what's said here, when there's no file for it.
+    pub syslog_facility: str
+    pub syslog_tag: str
+    /// Commands for when somebody has been let in, for when it's known what they want, and for
+    /// when it's over.
+    pub early_exec: str
+    pub before_exec: str
+    pub after_exec: str
+    /// A program that knows users and groups.
+    pub converter: str
+    /// The weakest digest of a password to accept.
+    pub auth_digest: str
+}
+
+pub fn Module.new() -> Module {
+    Module {
+        name: "", path: "", comment: "", read_only: true, write_only: false, listed: true, users: "", secrets: "", strict: true,
+        filter: "", include_from: "", include: "", exclude_from: "", exclude: "", user: "", group: "", munge: .None, chroot: .None,
+        charset: "", fake_super: false, numeric_ids: .None, max_connections: 0, lock_file: "/var/run/rsyncd.lock",
+        timeout: 0, allow: "", deny: "", reverse_lookup: true, forward_lookup: true, refuse: "", dont_compress: "", incoming_chmod: "",
+        outgoing_chmod: "", ignore_errors: false, ignore_unreadable: false, open_noatime: .None, temp_dir: "", max_verbosity: 1,
+        log_file: "", log_format: "%o %h [%a] %m (%u) %f %l", logs_files: false, syslog_facility: "daemon", syslog_tag: "rsyncd", early_exec: "", before_exec: "", after_exec: "", converter: "", auth_digest: "",
+    }
+}
+
+pub struct DaemonConfig {
+    pub port: Option<u16>
+    pub address: str
+    pub motd: str
+    pub pid_file: str
+    pub backlog: i32
+    pub sockopts: str
+    /// Connections come from a proxy, which says first who is behind them, and these are its hosts.
+    pub proxied: bool
+    pub proxies: str
+    /// Who the daemon itself runs as.
+    pub user: str
+    pub group: str
+    /// The root of what it sees once it serves somebody.
+    pub root: str
+    /// What modules start with. A visitor who isn't in a module yet is under these.
+    pub defaults: Module
+    pub modules: Vec<Module>
+}
+
+/// Texts that a module without one of its own takes from `[global]`, also when it comes later.
+/// Anything else is settled where the module starts, as in stock rsync.
+priv const LATE: str = " comment path authusers secretsfile filter includefrom include excludefrom exclude uid gid charset hostsallow hostsdeny refuseoptions incomingchmod outgoingchmod tempdir earlyexec pre-xferexec post-xferexec nameconverter "
+
+/// Where a line belongs: to every module after it, or to the module `at`. `given` has the settings
+/// that each module has got so far, and `global` those of all of them. The modules from `first` on
+/// are those of the file being read.
+priv struct Reading { config: DaemonConfig, in_module: bool, at: u64, given: Vec<str>, global: str, first: u64 }
+
+pub fn DaemonConfig.parse(text: str) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
+    let r = Reading {
+        config: DaemonConfig { port: .None, address: "", motd: "", pid_file: "", backlog: 5, sockopts: "", proxied: false, proxies: "", user: "", group: "", root: "", defaults: Module.new(), modules: Vec.new() },
+        in_module: false, at: 0, given: Vec.new(), global: " ", first: 0,
+    }
+    r.read(text, "", 0)?
+    // Otherwise anybody could say they are somebody else.
+    if r.config.proxied && r.config.proxies == "" { fail Fault.new(EXIT_SYNTAX, "\"proxy protocol\" needs \"proxy protocol hosts\", to know whom to believe") }
+    for m in r.config.modules { if m.path == "" { fail Fault.new(EXIT_SYNTAX, "module ${m.name} has no path") } }
+    // Stock rsync applies those to what's read from a module, but not to what's written.
+    for m in r.config.modules {
+        if split_rules(m.filter).any({ rule => rule.starts_with(":") || rule.starts_with("dir-merge") }) { fail Fault.new(EXIT_SYNTAX, "module ${m.name}: a filter can't have rules from a file in each directory") }
+    }
+    // The process that waits to run them is this program, and it isn't in there.
+    for m in r.config.modules {
+        if r.config.root != "" && (m.before_exec != "" || m.after_exec != "" || m.converter != "") { fail Fault.new(EXIT_SYNTAX, "module ${m.name}: programs to run around a transfer don't go with \"daemon chroot\"") }
+    }
+    r.config
+}
+
+priv fn yes(value: str) -> Option<bool> {
+    let word: str = std.text.ascii_lower_str(value).clone()
+    match word { "yes" | "true" | "1" => .Some(true), "no" | "false" | "0" => .Some(false), _ => .None }
+}
+
+/// Names of settings ignore case and spaces.
+priv fn packed(name: str) -> str {
+    let out: str = std.text.ascii_lower_str(name).clone().replace(" ", "").replace("\t", "")
+    out
+}
+
+priv fn Reading.read(mut r: Reading, text: str, file: str, depth: u32) needs { std.os.Libc, Posix } fails { Fault } {
+    let place: str = if file == "" { "config" } else { file.clone() }
+    let number: u64 = 0
+    let so_far: str = ""
+    for raw in text.lines() {
+        number += 1
+        // A line that ends in a backslash goes on in the next one.
+        let piece: str = if so_far == "" { raw.trim() } else { raw.clone() }
+        if piece.ends_with("\\") && !piece.starts_with("#") { so_far.push(piece[0..piece.len() - 1]); continue }
+        so_far.push(piece)
+        let whole: str = std.mem.replace(mut so_far, "")
+        let line: str = whole.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("&") { r.read_other(line, place, number, depth)?; continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let title: str = line[1..line.len() - 1].clone()
+            let name: str = ""
+            for w in title.split(" ") { if !w.is_empty() { if name != "" { name.push(" ") }; name.push(w) } }
+            r.in_module = name != "global"
+            if !r.in_module { continue }
+            if name == "" || name.contains("/") || name.contains("]") { fail Fault.new(EXIT_SYNTAX, "$place line $number: bad module name: $line") }
+            // One that was there goes on.
+            r.at = r.config.modules.find_index({ m => m.name == name }) ?? r.config.modules.len()
+            if r.at < r.config.modules.len() { continue }
+            let m: Module = r.config.defaults.clone()
+            m.name = move name
+            r.config.modules.push(move m)
+            r.given.push(r.global.clone())
+            continue
+        }
+        let eq: u64 = line.find("=") ?? fail Fault.new(EXIT_SYNTAX, "$place line $number has no \"=\"")
+        let key: str = packed(line[0..eq].clone())
+        let value: str = line[eq + 1..line.len()].trim()
+        let known: bool = if r.in_module {
+            r.given[r.at] = "${r.given[r.at]}$key "
+            r.config.modules[r.at].set(key, value)
+        } else if r.config.set(key, value) { true } else {
+            r.global = "${r.global}$key "
+            if LATE.contains(" $key ") {
+                for i in r.first..r.given.len() { if !r.given[i].contains(" $key ") { let _ = r.config.modules[i].set(key, value) } }
+            }
+            r.config.defaults.set(key, value)
+        }
+        if !known { fail Fault.new(EXIT_SYNTAX, "unsupported setting, or a bad value for it, on $place line $number: $line") }
+    }
+    if so_far != "" { fail Fault.new(EXIT_SYNTAX, "$place ends in the middle of a line") }
+}
+
+/// `&include` and `&merge`, of a file or of all of a directory's.
+priv fn Reading.read_other(mut r: Reading, line: str, place: str, number: u64, depth: u32) needs { std.os.Libc, Posix } fails { Fault } {
+    let space: u64 = line.find(" ") ?? line.find("\t") ?? fail Fault.new(EXIT_SYNTAX, "$place line $number: $line names no file")
+    let path: Vec<u8> = std.bytes.of_str(line[space..line.len()].trim())
+    let merge: bool = match line[0..space] {
+        "&merge" => true,
+        "&include" => false,
+        _ => fail Fault.new(EXIT_SYNTAX, "$place line $number: unknown directive: $line"),
+    }
+    if depth > 8 { fail Fault.new(EXIT_SYNTAX, "$place line $number: files that include each other") }
+    let files: Vec<Vec<u8>> = [path.clone()]
+    try {
+        if stat_trusted(Trust.new(), path)? is .Some(m) && is_dir(m.mode) {
+            let dir: Tree = Tree.open_trusted(Trust.new(), path)?
+            defer Tree.close(move dir)
+            let tail: [u8] = if merge { ".inc" } else { ".conf" }
+            files = [join_path(path, d.name) for d in list_names(dir.root_dir())? if d.name.len() > tail.len() && std.bytes.eq(d.name[d.name.len() - tail.len()..d.name.len()], tail)]
+            files.sort_by { (a: Vec<u8>, b: Vec<u8>) -> std.Ordering => std.bytes.cmp(a, b) }
+        }
+    } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
+    for f in files {
+        let text: Vec<u8> = try { read_trusted(Trust.new(), f)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(f)}", e) }
+        if merge { r.read(as_text(text), shown(f), depth + 1)?; continue }
+        // An included file starts with what modules start with here, and leaves that as it was.
+        let (defaults, in_module, at, global, first) = (r.config.defaults.clone(), r.in_module, r.at, r.global.clone(), r.first)
+        r.in_module = false
+        r.first = r.given.len()
+        r.read(as_text(text), shown(f), depth + 1)?
+        r.config.defaults = move defaults
+        r.in_module = in_module
+        r.at = at
+        r.global = global
+        r.first = first
+    }
+}
+
+priv fn DaemonConfig.set(mut c: DaemonConfig, key: str, value: str) -> bool {
+    match key {
+        "port" => c.port = .Some((std.num.parse_u64(value) ?? return false).to_u16()),
+        "address" => c.address = value.clone(),
+        "motdfile" => c.motd = value.clone(),
+        "pidfile" => c.pid_file = value.clone(),
+        "listenbacklog" => c.backlog = (std.num.parse_u64(value) ?? return false).to_i32(),
+        "socketoptions" => c.sockopts = value.clone(),
+        "proxyprotocol" => c.proxied = yes(value) ?? return false,
+        "proxyprotocolhosts" => c.proxies = value.clone(),
+        "daemonuid" => c.user = value.clone(),
+        "daemongid" => c.group = value.clone(),
+        "daemonchroot" => c.root = value.clone(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn Module.set(mut m: Module, key: str, value: str) -> bool {
+    match key {
+        "path" => m.path = value.clone(),
+        "comment" => m.comment = value.clone(),
+        "readonly" => m.read_only = yes(value) ?? return false,
+        "writeonly" => m.write_only = yes(value) ?? return false,
+        "list" => m.listed = yes(value) ?? return false,
+        "authusers" => m.users = value.clone(),
+        "secretsfile" => m.secrets = value.clone(),
+        "strictmodes" => m.strict = yes(value) ?? return false,
+        "filter" => m.filter = value.clone(),
+        "includefrom" => m.include_from = value.clone(),
+        "include" => m.include = value.clone(),
+        "excludefrom" => m.exclude_from = value.clone(),
+        "exclude" => m.exclude = value.clone(),
+        "uid" => m.user = value.clone(),
+        "gid" => m.group = value.clone(),
+        "charset" => m.charset = value.clone(),
+        "fakesuper" => m.fake_super = yes(value) ?? return false,
+        "mungesymlinks" => m.munge = .Some(yes(value) ?? return false),
+        // Links out of the module are never followed, whoever made them.
+        "insecurelinks" => if yes(value) ?? true { return false },
+        "numericids" => m.numeric_ids = .Some(yes(value) ?? return false),
+        "usechroot" => m.chroot = if value == "unset" { .None } else { .Some(yes(value) ?? return false) },
+        "maxconnections" => m.max_connections = std.num.parse_i64(value) ?? return false,
+        "lockfile" => m.lock_file = value.clone(),
+        "timeout" => m.timeout = std.num.parse_u64(value) ?? return false,
+        "hostsallow" => m.allow = value.clone(),
+        "hostsdeny" => m.deny = value.clone(),
+        "reverselookup" => m.reverse_lookup = yes(value) ?? return false,
+        "forwardlookup" => m.forward_lookup = yes(value) ?? return false,
+        "refuseoptions" => m.refuse = value.clone(),
+        "dontcompress" => m.dont_compress = value.clone(),
+        "incomingchmod" => m.incoming_chmod = value.clone(),
+        "outgoingchmod" => m.outgoing_chmod = value.clone(),
+        "ignoreerrors" => m.ignore_errors = yes(value) ?? return false,
+        "ignorenonreadable" => m.ignore_unreadable = yes(value) ?? return false,
+        "opennoatime" => m.open_noatime = if value == "unset" { .None } else { .Some(yes(value) ?? return false) },
+        "tempdir" => m.temp_dir = value.clone(),
+        "maxverbosity" => m.max_verbosity = (std.num.parse_u64(value) ?? return false).to_u32(),
+        "logfile" => m.log_file = value.clone(),
+        "logformat" => { if (try check_format(value, true)).is_err() { return false }; m.log_format = value.clone() },
+        "syslogfacility" => { if facility_number(value).is_none() { return false }; m.syslog_facility = value.clone() },
+        "syslogtag" => m.syslog_tag = value.clone(),
+        "earlyexec" => m.early_exec = value.clone(),
+        "pre-xferexec" => m.before_exec = value.clone(),
+        "post-xferexec" => m.after_exec = value.clone(),
+        "nameconverter" => m.converter = value.clone(),
+        "authdigest" => { if value != "" && !" $PASSWORD_SUMS ".contains(" $value ") { return false }; m.auth_digest = value.clone() },
+        "transferlogging" => m.logs_files = yes(value) ?? return false,
+        _ => return false,
+    }
+    true
+}
+
+/// Fills in `%NAME%`. What isn't a known name stays as it is: an empty text in its place could
+/// turn a path into another one. So does `%%`.
+pub fn fill_in(text: str, vars: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next: u64 = at
+        while next < text.len() && text.byte(next) != '%' { next += 1 }
+        out.push(text[at..next])
+        if next == text.len() { break }
+        let end: u64 = next + 1
+        while end < text.len() && text.byte(end) != '%' { end += 1 }
+        if end == text.len() { out.push(text[next..end]); break }
+        let name: str = text[next + 1..end].clone()
+        if name == "" { out.push("%%"); at = end + 1; continue }
+        let value: Option<str> = .None
+        for (n, v) in vars { if n == name { value = .Some(v.clone()) } }
+        if value.is_none() { value = try { .Some(std.os.env(name)?) } catch { NotFound { .. } => .None } }
+        if value is .Some(v) { out.push(v); at = end + 1 } else { out.push(text[next..end]); at = end }
+    }
+    out
+}
+
+pub fn facility_number(name: str) -> Option<u32> {
+    let lower: str = std.text.ascii_lower_str(name).clone()
+    if lower.starts_with("local") && lower.len() == 6 && lower.byte(5) >= '0' && lower.byte(5) <= '7' { return .Some(16 + (lower.byte(5) - '0').to_u32()) }
+    let names: Vec<str> = "kern user mail daemon auth syslog lpr news uucp cron authpriv ftp".split(" ")
+    if lower == "security" { return .Some(4) }
+    .Some((names.index_of(lower) ?? return .None).to_u32())
+}
+
+/// Splits a list at spaces and commas. One that starts with a comma is only split at commas, so
+/// that names can have spaces.
+pub fn split_list(text: str) -> Vec<str> {
+    let list: str = text.trim()
+    let plain: str = if list.starts_with(",") { list.clone() } else { list.replace("\t", ",").replace(" ", ",") }
+    [w.trim() for w in plain.split(",") if !w.trim().is_empty()]
+}
+
+/// The rules of a module, in the order that its settings count.
+pub fn Module.hidden(m: Module, vars: Vec<(str, str)>) -> Vec<Rule> needs { std.os.Libc, Posix, std.sys.Env } fails { Fault } {
+    let f = Filter.new()
+    for rule in split_rules(fill_in(m.filter, vars)) { f.add_filter(rule)? }
+    for (include, from, list) in [(true, m.include_from.clone(), m.include.clone()), (false, m.exclude_from.clone(), m.exclude.clone())] {
+        if from != "" { f.add_lines(include, read_patterns(Trust.new(), std.bytes.of_str(fill_in(from, vars)))?) }
+        let sign: Option<bool> = .None
+        for word in fill_in(list, vars).replace("\t", " ").split(" ") {
+            if word.is_empty() { continue }
+            if word == "-" || word == "+" { sign = .Some(word == "+"); continue }
+            f.add_pattern(sign ?? include, word)
+            sign = .None
+        }
+    }
+    f.rules
+}
+
+/// The rules in a `filter` setting. They're separated by spaces, but have one inside too.
+priv fn split_rules(text: str) -> Vec<str> {
+    let rules: Vec<str> = []
+    let rule: str = ""
+    for word in text.replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        let starts: bool = rule != "" && (word.starts_with("-") || word.starts_with("+") || word.starts_with(".") || word.starts_with(":")
+            || " merge dir-merge exclude include hide show protect risk clear ! P R H S ".contains(" $word "))
+        if starts && rule.contains(" ") { rules.push(rule.clone()); rule = "" }
+        if rule != "" { rule.push(" ") }
+        rule.push(word)
+        if word == "!" || word == "clear" { rules.push(rule.clone()); rule = "" }
+    }
+    if rule != "" { rules.push(rule) }
+    rules
+}
+
+/// What a rule of `auth users` lets in.
+@derive(Copy, Eq, Show)
+pub enum Access { AsModule, Denied, ReadOnly, ReadWrite }
+
+/// The first rule of `auth users` for `user`: what it allows, and the group it was for, if any.
+pub fn auth_rule(rules: str, user: str) -> Option<(Access, str)> needs { Accounts } {
+    for word in split_list(rules) {
+        let colon: u64 = word.find(":") ?? word.len()
+        let who: str = word[0..colon].trim()
+        let access: Access = match if colon < word.len() { word[colon + 1..word.len()].trim() } else { "" } {
+            "" => .AsModule, "deny" => .Denied, "ro" => .ReadOnly, "rw" => .ReadWrite,
+            // Whatever it means, it isn't an invitation.
+            _ => .Denied,
+        }
+        if who.starts_with("@") {
+            let group: str = who[1..who.len()].clone()
+            for id in Accounts.group_numbers(user) {
+                if Accounts.name_of(.Group, id) is .Some(name) && wild_match(group, name) { return .Some((access, as_text(name))) }
+            }
+        } else if wild_match(who, user) {
+            return .Some((access, ""))
+        }
+    }
+    .None
+}

@@ -147,12 +147,14 @@ pub struct Fields {
     /// Bytes of each file's digest, or zero.
     pub digest: u64
     pub ids_by_name: bool
+    /// Those names are expected, but this side doesn't look them up.
+    pub nameless: bool = false
 }
 
 pub fn Fields.of(o: Options, kind: HashKind) -> Fields {
     Fields {
         uid: o.owner, gid: o.group, devices: o.devices, specials: o.specials, links: o.links,
-        hard: o.hard_links, xattrs: o.xattrs, acls: o.acls, atimes: o.atimes, crtimes: o.crtimes, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
+        hard: o.hard_links, xattrs: o.xattrs, acls: o.acls, atimes: o.atimes, crtimes: o.crtimes, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids, nameless: o.without_names,
     }
 }
 
@@ -174,6 +176,15 @@ priv struct Last {
 
 /// What entries refer to by number: many files share it.
 pub struct Extras { pub xattrs: XattrStore, pub acls: AclStores }
+
+/// Reads what the options ask for of the attributes that `h` holds, for an entry of mode `mode`.
+pub fn Extras.read(mut x: Extras, mut e: Entry, o: Options, h: Holder, mode: u32, reach: Reach) needs { XattrSys } fails { std.os.Errno } {
+    if o.xattrs { e.xattrs = .Some(x.xattrs.add(read_xattrs(h, reach)?)) }
+    if o.acls && !is_link(mode) {
+        let AclPair { access, default } = read_acls(h, mode, o.fakes())?
+        e.acls = .Some((x.acls.access.add(move access), x.acls.default.add(move default)))
+    }
+}
 
 /// Number zero is the empty list, for whatever has none.
 pub fn Extras.new() -> Extras {
@@ -209,7 +220,7 @@ pub fn ListWriter.send(mut w: ListWriter, mut c: Conn, list: Vec<Entry>, from: u
         w.send_entry(mut c, list[i], w.start + (i - from).to_i32(), f)?
         if f.acls && !is_link(list[i].mode) {
             let (access, default) = list[i].acls ?? (0, 0)
-            let named: bool = w.in_pieces && f.ids_by_name
+            let named: bool = w.in_pieces && f.ids_by_name && !f.nameless
             extras.acls.access.write(mut c, access, named)?
             if is_dir(list[i].mode) { extras.acls.default.write(mut c, default, named)? }
         }
@@ -234,10 +245,10 @@ pub fn ListWriter.send(mut w: ListWriter, mut c: Conn, list: Vec<Entry>, from: u
 }
 
 /// The name to send with an id that hasn't been sent yet.
-priv fn ListWriter.name_for(mut w: ListWriter, f: Fields, kind: IdKind, id: u32) -> Option<Vec<u8>> needs { Accounts } {
-    if !w.in_pieces || !f.ids_by_name { return .None }
+priv fn ListWriter.name_for(mut w: ListWriter, via: Option<Converter>, f: Fields, kind: IdKind, id: u32) -> Option<Vec<u8>> needs { std.os.Libc, Accounts } fails { Fault } {
+    if !w.in_pieces || !f.ids_by_name || f.nameless { return .None }
     if !(if kind is .User { w.users.insert(id) } else { w.groups.insert(id) }) { return .None }
-    let name: Vec<u8> = Accounts.name_of(kind, id) ?? return .None
+    let name: Vec<u8> = name_here(via, kind, id)? ?? return .None
     if name.is_empty() || name.len() > 255 { .None } else { .Some(move name) }
 }
 
@@ -283,8 +294,8 @@ priv fn ListWriter.send_entry(mut w: ListWriter, mut c: Conn, e: Entry, index: i
     let rest: u64 = e.name.len() - shared
     if shared > 0 { flags = flags | X_SAME_NAME }
     if rest > 255 { flags = flags | X_LONG_NAME }
-    let user: Option<Vec<u8>> = if f.uid && flags & X_SAME_UID == 0 { w.name_for(f, .User, e.uid) } else { .None }
-    let group: Option<Vec<u8>> = if f.gid && flags & X_SAME_GID == 0 { w.name_for(f, .Group, e.gid) } else { .None }
+    let user: Option<Vec<u8>> = if f.uid && flags & X_SAME_UID == 0 { w.name_for(c.names_from, f, .User, e.uid)? } else { .None }
+    let group: Option<Vec<u8>> = if f.gid && flags & X_SAME_GID == 0 { w.name_for(c.names_from, f, .Group, e.gid)? } else { .None }
     if user.is_some() { flags = flags | X_UID_NAME }
     if group.is_some() { flags = flags | X_GID_NAME }
 

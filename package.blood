@@ -7,7 +7,9 @@ Package {
     ffi: Ffi { symbols: [
         "readlinkat", "symlinkat", "utimensat", "setattrlistat", "fsetattrlist", "fchmodat", "fchownat", "fchmod", "fchown", "mknodat", "mkfifoat",
         "umask", "geteuid", "getegid", "getgroups", "getpwuid", "getpwnam",
-        "getgrgid", "getgrnam", "posix_spawnp", "flistxattr", "fgetxattr", "fsetxattr", "fremovexattr", "llistxattr", "listxattr", "lgetxattr", "getxattr", "lsetxattr", "setxattr", "lremovexattr", "removexattr", "fchdir", "chdir", "freadlink", "initgroups", "getcwd", "setuid", "setgid", "setgroups",
-        "iconv_open", "iconv", "setlocale", "nl_langinfo", "malloc", "free",
+        "getgrgid", "getgrnam", "posix_spawnp", "flistxattr", "fgetxattr", "fsetxattr", "fremovexattr", "llistxattr", "listxattr", "lgetxattr", "getxattr",
+        "lsetxattr", "setxattr", "lremovexattr", "removexattr", "fchdir", "chdir", "freadlink", "initgroups", "getcwd", "setuid", "setgid", "setgroups",
+        "iconv_open", "iconv", "setlocale", "nl_langinfo", "malloc", "free", "getgrouplist", "socket", "connect", "chroot", "daemon", "faccessat", "lockf",
+        "getpeername", "getnameinfo",
     ], macos: Link { libs: ["iconv"] } }
 }

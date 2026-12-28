@@ -59,14 +59,12 @@ priv fn octal(x: u32) -> str {
 }
 
 /// Opens what's at `path` to look at its attributes.
-priv fn open_to_look(mut tree: Tree, path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    let at_root: bool = std.bytes.eq(path, b".")
-    let dir = if at_root { tree.root_dir() } else { tree.parent(path)? }
-    dir.open_at_bytes(if at_root { b".".to_vec() } else { leaf_of(path).to_vec() }, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+priv fn open_to_look(mut tree: Tree, path: [u8]) -> std.os.Fd needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    tree.open_file(path, O_RDONLY | nonblock_flag(), false, false)?
 }
 
 /// What is at `path`, or with `fake` what it stands for.
-pub fn Tree.stat_as(mut t: Tree, path: [u8], fake: bool) -> Option<Meta> needs { std.os.Libc, XattrSys } fails { std.os.Errno } {
+pub fn Tree.stat_as(mut t: Tree, path: [u8], fake: bool) -> Option<Meta> needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
     let found: Option<Meta> = t.stat(path)?
     if !fake { return found }
     let .Some(m) = found else { return .None }

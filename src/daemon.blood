@@ -296,151 +296,123 @@ priv fn talk_to_daemon(
 
 // ---- server
 
-pub struct Module {
-    pub name: str
-    pub path: Vec<u8>
-    pub comment: str
-    pub read_only: bool
-    pub write_only: bool
-    pub listed: bool
-    pub users: Vec<str>
-    pub secrets: Vec<u8>
-    /// What the module keeps to itself, and the exceptions.
-    pub rules: Filter
-    pub shown: Filter
-    /// Who a daemon started by root becomes for this module: a name or a number.
-    pub user: str
-    pub group: str
-    /// Whether symlinks are kept disarmed here. By default only without `use chroot`, as in stock
-    /// rsync, where that decides whether other programs share the module's idea of the root.
-    pub munge: Option<bool>
-    pub chroot: Option<bool>
-    /// The character set of the names here. Without one there's no `--iconv`.
-    pub charset: Vec<u8>
-    /// Write down what only root may give, as with `--fake-super`.
-    pub fake_super: bool
-}
-
-pub struct DaemonConfig {
-    pub port: Option<u16>
-    pub address: str
-    pub motd: Vec<u8>
-    pub modules: Vec<Module>
-}
-
-priv fn yes(value: str) -> bool { value == "yes" || value == "true" || value == "1" }
-
-/// Reads the subset of `rsyncd.conf` this daemon understands. A setting it doesn't know is an
-/// error: ignoring `hosts allow` would open what the user meant to close.
-pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
-    let c = DaemonConfig { port: .None, address: "", motd: Vec.new(), modules: Vec.new() }
-    let defaults = Module {
-        name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
-        users: Vec.new(), secrets: Vec.new(), rules: Filter.new(), shown: Filter.new(),
-        user: "nobody", group: "", munge: .None, chroot: .None, charset: Vec.new(), fake_super: false,
-    }
-    let number: u64 = 0
-    for raw in text.lines() {
-        number += 1
-        let line: str = raw.trim()
-        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
-        if line.starts_with("[") && line.ends_with("]") {
-            let m: Module = defaults.clone()
-            m.name = line[1..line.len() - 1].trim()
-            c.modules.push(move m)
-            continue
-        }
-        let eq: u64 = line.find("=") ?? fail Fault.new(EXIT_SYNTAX, "config line $number has no \"=\"")
-        // Names of settings ignore case and spaces.
-        let packed: str = line[0..eq].clone().replace(" ", "")
-        let key: str = std.text.ascii_lower_str(packed).clone()
-        let value: str = line[eq + 1..line.len()].trim()
-        let known: bool = true
-        if c.modules.is_empty() {
-            match key {
-                "port" => c.port = .Some((std.num.parse_u64(value) ?? fail Fault.new(EXIT_SYNTAX, "bad port on config line $number")).to_u16()),
-                "address" => c.address = value.clone(),
-                "motdfile" => c.motd = std.bytes.of_str(value),
-                // Nothing here writes these files, detaches or changes user.
-                "pidfile" | "logfile" => {},
-                _ => known = set_module(mut defaults, key, value),
-            }
-        } else {
-            let last: u64 = c.modules.len() - 1
-            known = set_module(mut c.modules[last], key, value)
-        }
-        if !known { fail Fault.new(EXIT_SYNTAX, "unsupported setting on config line $number: $line") }
-    }
-    for m in c.modules { if m.path.is_empty() { fail Fault.new(EXIT_SYNTAX, "module ${m.name} has no path") } }
-    c
-}
-
-priv fn set_module(mut m: Module, key: str, value: str) -> bool {
-    match key {
-        "path" => m.path = std.bytes.of_str(value),
-        "comment" => m.comment = value.clone(),
-        "readonly" => m.read_only = yes(value),
-        "writeonly" => m.write_only = yes(value),
-        "list" => m.listed = yes(value),
-        "authusers" => m.users = [w.trim() for w in value.replace(",", " ").split(" ") if !w.trim().is_empty()],
-        "secretsfile" => m.secrets = std.bytes.of_str(value),
-        "uid" => m.user = value.clone(),
-        "gid" => m.group = value.clone(),
-        "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
-        "include" => for w in value.split(" ") { if !w.is_empty() { m.shown.add_pattern(true, w) } },
-        "charset" => m.charset = std.bytes.of_str(value),
-        "fakesuper" => m.fake_super = yes(value),
-        "mungesymlinks" => m.munge = .Some(yes(value)),
-        // It never leaves the module's directory anyway, whatever symlinks there are.
-        "usechroot" => m.chroot = if value == "unset" { .None } else { .Some(yes(value)) },
-        _ => return false,
-    }
-    true
-}
-
 priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
     let path: Vec<u8> = if o.config.is_empty() { b"/etc/rsyncd.conf".to_vec() } else { o.config.clone() }
     let text: Vec<u8> = try { read_trusted(Trust.new(), path)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
     DaemonConfig.parse(as_text(text))?
 }
 
+/// `/sub` in a module without a root of its own is `sub`, and `/` is `.`.
+priv fn below_root(path: [u8]) -> [u8] {
+    if path.is_empty() || path[0] != '/' { return path }
+    if path.len() == 1 { return "." }
+    path[1..path.len()]
+}
+
 /// Waits for connections and starts a process for each. With a connection as standard input, as
 /// inetd gives it, serves that one.
 pub fn run_daemon(o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, NameSys, std.sys.Dns, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
     fails { Fault }
 {
     let config: DaemonConfig = load_config(o)?
-    if o.server || is_socket(0) { return serve_connection(config)? }
+    if o.server || is_socket(0) { return serve_connection(config, o)? }
     let port: u16 = if o.port != 873 { o.port } else { config.port ?? 873 }
-    let address: str = if o.address != "" { o.address.clone() } else if config.address != "" { config.address.clone() } else { "0.0.0.0" }
+    let address: str = if o.address != "" { o.address.clone() } else { config.address.clone() }
     let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
     let argv: Vec<Vec<u8>> = [std.bytes.of_str(me), b"--server".to_vec(), b"--daemon".to_vec()]
     if !o.config.is_empty() { argv.push(join_bytes(b"--config=", o.config)) }
-    let where_to: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(address, port)? } catch {
-        std.Malformed { .. } => fail Fault.new(EXIT_SYNTAX, "bad address: $address"),
+    if !o.no_detach {
+        // Relative paths in the options still count from here.
+        try { let _ = Posix.daemon(1, 0)? } catch { e => fail Fault.os(EXIT_IPC, "can't go to the background", e) }
     }
+    let log = Logger.new()
+    log.set_clock()
+    log.pid = std.os.current_pid()
+    log.switch_to(if o.log_file.is_empty() { fill_in(config.defaults.log_file, []) } else { as_text(o.log_file) })
+    log.use_syslog(config.defaults.syslog_facility, fill_in(config.defaults.syslog_tag, []))
+    let pid_file: str = fill_in(config.pid_file, [])
+    if pid_file != "" { take_pid_file(pid_file)? }
+    // On its way out, however that comes, it takes the file along.
+    defer if pid_file != "" { std.os.unlink_quiet(pid_file) }
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") } }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let stop_fd: i32 = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
+    if !o.log_file.is_empty() { argv.push(join_bytes(b"--log-file=", o.log_file)) }
+    let sockopts: Vec<SocketOption> = if o.socket_options.is_empty() { parse_socket_options(config.sockopts)? } else { [s for s in o.socket_options] }
     try {
-        let listener: std.os.Fd = std.os.tcp_listen_with(where_to, std.sys.ListenOptions {})?
+        let listener: std.os.Fd = listen_at(address, port, config.backlog)?
         defer std.os.close(move listener) ?? ()
-        std.os.write_stderr("brsync: listening on $address port $port\n")
+        for s in sockopts { std.os.set_option(listener, s.level, s.name, s.value) ?? () }
+        // Whoever knocked may be gone by the time it's their turn.
+        std.os.set_nonblocking(listener)?
+        log.keep("rsyncd version $VERSION starting, listening on port $port")
+        std.os.write_stderr("brsync: listening on ${if address == "" { "every address" } else { address }} port $port\n")
         loop {
             let status = std.sys.SpawnStatus { value: 0 }
             // Collect the sessions that ended meanwhile (WNOHANG).
             while (std.sys.ProcSys.wait(-1, mut status, 1) ?? 0) > 0 {}
+            let batch = std.os.poll_batch_fd(listener.borrow(), std.os.POLLIN)
+            batch.items[1] = std.os.PollFd { fd: stop_fd, events: std.os.POLLIN, revents: 0 }
+            try { let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)? } catch { std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } } }
+            if batch.items[1].revents != 0 { return EXIT_SIGNAL }
+            if batch.items[0].revents == 0 { continue }
             let peer: std.os.Fd = try { std.os.accept(listener)? } catch {
                 std.os.Errno { code } => {
-                    if code == std.os.EINTR || code == std.os.ECONNABORTED { continue }
+                    if code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.EAGAIN { continue }
                     fail std.os.Errno { code }
                 },
             }
             let raw: i32 = peer.borrow().raw_fd()
+            // Some systems pass that on to the connection.
+            std.os.fcntl_nonblocking(raw, false) ?? ()
             try { let _ = spawn(argv, raw, raw, Vec.new())? } catch {
                 std.os.Errno { code } => std.os.write_stderr("brsync: can't start a session: ${std.os.Errno { code }.message()}\n"),
             }
             std.os.close(move peer) ?? ()
         }
-    } catch { e => fail Fault.os(EXIT_SOCKET, "can't listen on $address port $port", e) }
+    } catch {
+        std.os.Errno { code } => {
+            log.keep("can't listen on $address port $port: ${std.os.Errno { code }.message()}")
+            fail Fault.os(EXIT_SOCKET, "can't listen on $address port $port", std.os.Errno { code })
+        },
+    }
+}
+
+/// `daemon uid` and `daemon gid`: who serves a connection from here on. The process that listens
+/// stays who it was: the next connection has to find the configuration readable.
+priv fn become_daemon_user(config: DaemonConfig) needs { Posix, Accounts, std.sys.Env } fails { Fault } {
+    if Posix.geteuid() != 0 || (config.user == "" && config.group == "") { return }
+    let user: str = fill_in(config.user, [])
+    let uid: u32 = if user == "" { 0 } else { id_from(.User, user) ?? fail Fault.new(EXIT_SYNTAX, "daemon uid: there is no user $user") }
+    let groups: Vec<u32> = [id_from(.Group, g) ?? fail Fault.new(EXIT_SYNTAX, "daemon gid: there is no group $g") for g in split_list(fill_in(config.group, []))]
+    if groups.is_empty() { groups.push(Accounts.group_of(uid) ?? 0) }
+    try { become_member(uid, groups)? } catch { e => fail Fault.os(EXIT_SYNTAX, "the daemon can't become $user", e) }
+}
+
+/// Listens on one address, or on all of them: with a single IPv6 socket for both families where
+/// there's IPv6.
+priv fn listen_at(address: str, port: u16, backlog: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if address != "" {
+        let at: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(address, port)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        return std.os.tcp_listen_with(at, std.sys.ListenOptions { backlog })?
+    }
+    try { std.os.tcp_listen_with(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions { backlog, v6_only: .Some(false) })? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EADDRINUSE || code == std.os.EACCES { fail std.os.Errno { code } }
+            std.os.tcp_listen_with(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions { backlog })?
+        },
+    }
+}
+
+/// Writes the daemon's number into its file, and keeps the file locked so that a second daemon
+/// notices the first.
+priv fn take_pid_file(path: str) needs { std.os.Libc, Posix } fails { Fault } {
+    let fd: std.os.Fd = try { open_trusted(Trust.new(), std.bytes.of_str(path), O_RDWR | std.os.O_CREAT, 0o644)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't open the pid file $path", e) }
+    if !lock_bytes(fd.borrow().raw_fd(), 0, 4) { std.os.close(move fd) ?? (); fail Fault.new(EXIT_FILE_IO, "can't lock the pid file $path: another daemon has it") }
+    try { std.os.ftruncate(mut fd, 0)? } catch { std.os.Errno { .. } => {} }
+    let raw: i32 = std.os.into_raw(move fd)
+    write_fully(raw, "${std.os.current_pid()}\n")
 }
 
 priv fn refuse(mut c: Conn, why: str) -> u8 needs { std.os.Libc } fails { Fault } {
@@ -449,61 +421,203 @@ priv fn refuse(mut c: Conn, why: str) -> u8 needs { std.os.Libc } fails { Fault 
     EXIT_START
 }
 
-priv fn serve_connection(config: DaemonConfig) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { Fault }
+/// A client that a daemon is talking to.
+priv struct Guest { visitor: Visitor, module: Module, user: str, read_only: bool, write_only: bool }
+
+/// What `%NAME%` stands for in this visit.
+priv fn Guest.vars(v: Guest) -> Vec<(str, str)> {
+    [("RSYNC_MODULE_NAME", v.module.name.clone()), ("RSYNC_HOST_ADDR", v.visitor.address.clone()),
+     ("RSYNC_HOST_NAME", v.visitor.name.clone()), ("RSYNC_USER_NAME", v.user.clone()), ("RSYNC_PID", "${std.os.current_pid()}")]
+}
+
+priv fn Guest.from(v: Guest) -> str { "${v.visitor.name} (${v.visitor.address})" }
+
+priv fn serve_connection(config: DaemonConfig, own: Options) -> u8
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, NameSys, std.tasks.Tasks, std.sys.ProcSys, std.sys.Process, std.sys.Dns, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
 {
     let c = Conn.new(0, 1)
     c.is_server = true
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
+    let visitor: Visitor = visitor_at(0)
+    c.log.set_clock()
+    c.log.pid = std.os.current_pid()
+    c.log.switch_to(if own.log_file.is_empty() { fill_in(config.defaults.log_file, []) } else { as_text(own.log_file) })
+    c.log.use_syslog(config.defaults.syslog_facility, fill_in(config.defaults.syslog_tag, []))
+    if config.root != "" {
+        let root: Vec<u8> = std.bytes.of_str(fill_in(config.root, []))
+        try { change_dir(root)?; change_root()? } catch {
+            e => { c.log.keep("daemon chroot ${shown(root)}: ${e.message()}"); fail Fault.os(EXIT_START, "can't make ${shown(root)} the daemon's root", e) },
+        }
+    }
+    become_daemon_user(config)?
     set_nonblocking(0)
     set_nonblocking(1)
     // Strangers don't get to hold a process forever.
     c.timeout_ms = 60_000
+    if config.proxied {
+        if !visitor.is_in(config.proxies, false) {
+            c.log.keep("connection from ${visitor.address}, which isn't one of the proxies")
+            return EXIT_START
+        }
+        if read_proxy_header(mut c)? is .Some(real) { visitor = real }
+    }
+    if config.defaults.reverse_lookup { visitor.look_up() }
+    let who: str = "${visitor.name} (${visitor.address})"
+    c.log.keep("connect from $who")
     try { greet(mut c, PROTOCOL_MAX)? } catch {
         // Whoever can't be answered at all hangs up by itself.
         Fault { code, message } => { if code == EXIT_STREAM { fail Fault { code, message } }; return refuse(mut c, message)? },
     }
     let wanted: str = c.read_line()?
+    // What the client gives a program that runs early.
+    let early: Vec<u8> = []
     if wanted.starts_with(EARLY_INPUT) {
-        // It's for a script that runs early, and there isn't one.
         let len: u64 = std.num.parse_u64(wanted[EARLY_INPUT.len()..wanted.len()]) ?? 0
         if len == 0 || len > EARLY_MAX { return refuse(mut c, "invalid early_input length")? }
-        let _ = c.take(len)?
+        early = c.take(len)?.to_vec()
         wanted = c.read_line()?
     }
-    if !config.motd.is_empty() {
-        let motd: Vec<u8> = read_trusted(Trust.new(), config.motd) ?? Vec.new<u8>()
+    if config.motd != "" {
+        let motd: Vec<u8> = read_trusted(Trust.new(), std.bytes.of_str(fill_in(config.motd, []))) ?? Vec.new<u8>()
         if !motd.is_empty() { c.write(motd)?; c.write("\n")? }
     }
     if wanted == "" || wanted == "#list" {
+        c.log.keep("module-list request from $who")
         for m in config.modules {
             if !m.listed { continue }
             let pad: str = ""
             for _ in m.name.len()..15 { pad.push(" ") }
-            c.write("${m.name}$pad\t${m.comment}\n")?
+            c.write("${m.name}$pad\t${fill_in(m.comment, [])}\n")?
         }
         c.write("@RSYNCD: EXIT\n")?
         c.flush()?
         return 0
     }
-    let index: u64 = config.modules.find_index({ m => m.name == wanted }) ?? return refuse(mut c, "Unknown module '${shown(wanted)}'")?
-    let module: Module = config.modules[index]
-    if !module.users.is_empty() {
+    if wanted.starts_with("#") { return refuse(mut c, "Unknown command '${shown(wanted)}'")? }
+    let index: u64 = config.modules.find_index({ m => m.name == wanted }) ?? {
+        c.log.keep("unknown module '${shown(wanted)}' tried from $who")
+        return refuse(mut c, "Unknown module '${shown(wanted)}'")?
+    }
+    let v = Guest { visitor, module: config.modules[index].clone(), user: "", read_only: false, write_only: false }
+    // The list may have names in it, but finding out who this is can take long.
+    if v.module.reverse_lookup && (v.module.allow != "" || v.module.deny != "") { v.visitor.look_up() }
+    if !v.visitor.may_enter(v.module) {
+        c.log.keep("rsync denied on module ${v.module.name} from ${v.from()}")
+        return refuse(mut c, if v.module.listed { "access denied to ${v.module.name} from ${v.from()}" } else { "Unknown module '${shown(wanted)}'" })?
+    }
+    c.log.keep("rsync allowed access on module ${v.module.name} from ${v.from()}")
+    if !claim_place(v.module) { c.log.keep("max connections (${v.module.max_connections}) reached"); return refuse(mut c, "max connections (${v.module.max_connections}) reached -- try again later")? }
+    v.read_only = v.module.read_only
+    v.write_only = v.module.write_only
+    if v.module.users != "" {
+        // They're in order, strongest first.
+        let given: str = if c.password_sum == "seeded md4" { "md4" } else { c.password_sum.clone() }
+        if v.module.auth_digest != "" && (PASSWORD_SUMS.find(given) ?? 0) > (PASSWORD_SUMS.find(v.module.auth_digest) ?? 0) {
+            c.log.keep("auth digest ${c.password_sum} is weaker than ${v.module.auth_digest} on module ${v.module.name} from ${v.from()}")
+            return refuse(mut c, "auth failed on module ${v.module.name}")?
+        }
         let challenge: str = std.enc.base64_str(std.crypto.md5("${random_number()?}${random_number()?}"), .StandardNoPad)
         c.write("@RSYNCD: AUTHREQD $challenge\n")?
         c.flush()?
         let reply: str = c.read_line()?
-        if !is_authorized(module, challenge, reply, c.password_sum) { return refuse(mut c, "auth failed on module ${module.name}")? }
+        match authorize(mut v, challenge, reply, c.password_sum) {
+            .AsModule => {},
+            .ReadOnly => v.read_only = true,
+            .ReadWrite => { v.read_only = false },
+            .Denied => {
+                c.log.keep("auth failed on module ${v.module.name} from ${v.from()} for ${shown(reply[0..reply.find(" ") ?? reply.len()])}")
+                return refuse(mut c, "auth failed on module ${v.module.name}")?
+            },
+        }
     }
-    try { change_dir(module.path)? } catch {
-        std.os.Errno { code } => {
-            std.os.write_stderr("brsync: can't enter ${shown(module.path)}: ${std.os.Errno { code }.message()}\n")
-            return refuse(mut c, "chdir failed")?
+    let vars: Vec<(str, str)> = v.vars()
+    vars.push(("RSYNC_MODULE_PATH", fill_in(v.module.path, vars)))
+    // The one for the end waits from here on, whatever happens.
+    let hooked: bool = std.os.env_bytes("RSYNC_NO_XFER_EXEC").is_none()
+    let after: Option<Hook> = .None
+    let before: Option<Hook> = .None
+    let converter: Option<Hook> = .None
+    try {
+        // In a root of its own the daemon wouldn't find itself, and then there's nothing to run.
+        let me: str = if config.root == "" { std.sys.Process.self_path()? } else { "" }
+        if v.module.converter != "" { converter = .Some(Hook.start(me, hook_command(v.module.converter, vars)?, vars, .Meanwhile)?) }
+        if hooked {
+            // All of them have to be fit to run before one does.
+            let first: str = hook_command(v.module.before_exec, vars)?
+            let last: str = hook_command(v.module.after_exec, vars)?
+            if last != "" { after = .Some(Hook.start(me, last, vars, .After)?) }
+            if first != "" { before = .Some(Hook.start(me, first, vars, .Before)?) }
+        }
+    } catch {
+        Fault { message, .. } => { c.log.keep(message); return refuse(mut c, "the module's programs can't run")? },
+        e => { let _ = e; return refuse(mut c, "the module's programs can't run")? },
+    }
+    let code: u8 = try {
+        if hooked && v.module.early_exec != "" {
+            let asked: Vec<(str, str)> = vars.clone()
+            asked.push(("RSYNC_REQUEST", "(NONE)"))
+            let status: i32 = try { run_hook(hook_command(v.module.early_exec, vars)?, asked, early)? } catch { std.os.Errno { .. } => -1, Fault { message, .. } => { c.log.keep(message); -1 } }
+            if status != 0 { c.log.keep("early exec failed: $status"); let _ = refuse(mut c, "early exec failed")?; fail Fault.new(255, "") }
+        }
+        v.host(mut c, vars, before, converter, own, config.defaults.log_file)?
+    } catch {
+        Fault { code, message } => {
+            if after is .Some(h) { let _ = h.run([("RSYNC_EXIT_STATUS", "$code"), ("RSYNC_RAW_STATUS", "${code.to_u64() * 256}")]) }
+            if message == "" { return EXIT_START }
+            fail Fault { code, message }
         },
     }
-    let munge: bool = module.munge ?? !(module.chroot ?? (Posix.geteuid() == 0))
-    if !drop_root(module) { return refuse(mut c, "can't change user")? }
+    if after is .Some(h) { let _ = h.run([("RSYNC_EXIT_STATUS", "$code"), ("RSYNC_RAW_STATUS", "${code.to_u64() * 256}")]) }
+    code
+}
+
+/// Serves somebody who has been let into a module. `own` are the options of the daemon.
+priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<Hook>, converter: Option<Hook>, own: Options, daemon_log: str) -> u8
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, NameSys, std.tasks.Tasks, std.sys.ProcSys, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Fault }
+{
+    let path: Vec<u8> = std.bytes.of_str(fill_in(v.module.path, vars))
+    let hidden: Vec<Rule> = v.module.hidden(vars)?
+    if own.log_file.is_empty() && v.module.log_file != daemon_log { c.log.switch_to(fill_in(v.module.log_file, vars)) }
+    c.log.visit = Visit { address: v.visitor.address.clone(), host: if v.module.reverse_lookup { v.visitor.name.clone() } else { NOBODY_LOOKED }, module: v.module.name.clone(), path: as_text(path), user: v.user.clone() }
+    c.log.file_format = if v.module.logs_files { v.module.log_format.clone() } else { "" }
+    // Whoever is to serve has to be found while there are files that say who's who.
+    let member: Option<(u32, Vec<u32>)> = try { v.module.member(vars)? } catch {
+        Fault { message, .. } => {
+            c.log.keep(message)
+            std.os.write_stderr("brsync: module ${v.module.name}: $message\n")
+            return refuse(mut c, "invalid uid or gid")?
+        },
+    }
+    // "/outer/./inner": what's before the dot is the root, and what's after it the module.
+    let split: u64 = std.bytes.find(path, 0, path.len(), b"/./")
+    let jailed: bool = false
+    try {
+        change_dir(if v.module.chroot == Option.Some(false) || split == path.len() { path.clone() } else if split == 0 { b"/".to_vec() } else { path[0..split].to_vec() })?
+        if v.module.chroot != Option.Some(false) {
+            // The character set's tables are out of reach from inside.
+            if v.module.charset != "" { let _ = (try NameCodec.open(std.bytes.of_str(fill_in(v.module.charset, vars)))).is_ok() }
+            try { change_root()?; jailed = true } catch {
+                std.os.Errno { code } => {
+                    // It was only to be tried, unless the settings ask for it.
+                    if v.module.chroot is .Some(_) || split < path.len() { fail std.os.Errno { code } }
+                    c.log.keep("chroot isn't possible here: ${std.os.Errno { code }.message()}")
+                },
+            }
+            if split < path.len() { change_dir(join_bytes(b"./", path[split + 3..path.len()]))? }
+        }
+    } catch {
+        std.os.Errno { code } => {
+            c.log.keep("can't enter ${shown(path)}: ${std.os.Errno { code }.message()}")
+            std.os.write_stderr("brsync: can't enter ${shown(path)}: ${std.os.Errno { code }.message()}\n")
+            return refuse(mut c, if v.module.chroot == Option.Some(true) { "chroot failed" } else { "chdir failed" })?
+        },
+    }
+    let munge: bool = v.module.munge ?? !(jailed && split == path.len())
+    if member is .Some((uid, groups)) {
+        let done: bool = (try become_member(uid, groups)).is_ok() && Posix.geteuid() == uid
+        if !done { c.log.keep("can't become ${v.module.user}"); return refuse(mut c, "can't change user")? }
+    }
     c.write("@RSYNCD: OK\n")?
     c.flush()?
     let stop: u8 = if c.protocol >= 30 { 0 } else { '\n' }
@@ -514,39 +628,101 @@ priv fn serve_connection(config: DaemonConfig) -> u8
         if args.len() >= 10_000 { fail Fault.stream("too many arguments") }
         args.push(move arg)
     }
-    let refusal: str = ""
-    let o: Options = try { Options.parse_from(args, true)? } catch {
-        Fault { message, .. } => { refusal = message; Options.new() },
-    }
-    if o.iconv is .Some(_) {
-        if module.charset.is_empty() { refusal = "module ${module.name} has no charset for --iconv" }
-        o.iconv = .Some(module.charset.clone())
-    }
+    let refusal: Option<Fault> = .None
+    let o: Options = try { Options.parse_from(args, true)? } catch { e => { refusal = .Some(e); Options.new() } }
+    let charset: Vec<u8> = std.bytes.of_str(fill_in(v.module.charset, vars))
+    let converts: bool = o.iconv is .Some(spec) && !spec.is_empty()
+    if converts { o.iconv = .Some(charset.clone()) }
     if o.secluded ?? false {
         let codec: Option<NameCodec> = o.name_codec()?
         // Older clients repeat the paths, which are among the rest too.
         let all: Vec<Vec<u8>> = [a.clone() for a in args if a[0] == '-']
         all.append_move(c.read_secluded(codec)?)
-        o = try { Options.parse_from(all, true)? } catch { Fault { message, .. } => { refusal = message; Options.new() } }
-        if o.iconv is .Some(_) { o.iconv = .Some(module.charset.clone()) }
+        o = try { Options.parse_from(all, true)? } catch { e => { refusal = .Some(e); Options.new() } }
+        if converts { o.iconv = .Some(charset.clone()) }
     }
     o.server = true
-    o.munge_links = munge
-    if module.fake_super { o.fake_super = true }
-    if munge { try { check_munging()? } catch { Fault { message, .. } => { refusal = message } } }
-    if refusal == "" {
-        if o.sender && module.write_only { refusal = "module ${module.name} is write only" }
-        else if !o.sender && module.read_only { refusal = "module ${module.name} is read only" }
-        else if o.follows_links() { refusal = "this daemon doesn't follow symlinks" }
-        else if o.daemon { refusal = "a daemon doesn't start another" }
+    o.sums_offered = own.sums_offered.clone()
+    o.zips_offered = own.zips_offered.clone()
+    if munge { try { check_munging()? } catch { e => { refusal = .Some(e) } } }
+    if refusal.is_none() { refusal = v.refusal(o, converts) }
+    if before.is_some() || converter.is_some() {
+        let request: Vec<(str, str)> = [("RSYNC_ARG0", "rsyncd")]
+        let number: u64 = 1
+        let options: bool = true
+        for a in args {
+            // Paths come after the dot, without the module's name.
+            let inside: [u8] = if !options && starts_with(a, v.module.name) { a[v.module.name.len()..a.len()] } else { a }
+            request.push(("RSYNC_ARG$number", as_text(if options || jailed { inside } else { below_root(inside) })))
+            if std.bytes.eq(a, b".") { options = false }
+            number += 1
+        }
+        let words: str = ""
+        for i in 1..o.paths.len() { if i > 1 { words.push(" ") }; words.push(as_text(o.paths[i])) }
+        request.push(("RSYNC_REQUEST", words))
+        if converter is .Some(h) { c.names_from = .Some(h.converse(request)) }
+        let (status, said) = if before is .Some(h) { h.run(request) } else { (0i32, Vec.new<u8>()) }
+        if status != 0 {
+            c.log.keep("pre-xfer exec returned failure ($status)")
+            refusal = .Some(Fault.new(EXIT_UNSUPPORTED, "pre-xfer exec returned failure ($status):\n${as_text(said).trim()}"))
+        }
     }
+    let asked: str = ""
+    for i in 1..o.paths.len() { if i > 1 { asked.push(" ") }; asked.push(shown(o.paths[i])) }
+    c.log.keep("rsync ${if o.sender { "on" } else { "to" }} $asked from ${if v.user != "" { "${v.user}@" } else { "" }}${v.from()}")
     // The first path is ".", as for any server. The others start with the module's name.
-    for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
-    o.filter.hidden = module.shown.rules.clone()
-    for r in module.rules.rules { o.filter.hidden.push(r.clone()) }
+    for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], v.module.name, o.relative) }
+    o.filter.hidden = move hidden
+    o.own_root = jailed && split == path.len()
     o.expand_paths(true)
+    o.munge_links = munge
+    o.tame_links = !munge && !o.own_root
+    try { v.module.settle(mut o, jailed, vars)? } catch { e => { refusal = .Some(e) } }
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() } else { c.timeout_ms = -1 }
     serve(mut c, mut o, true, refusal)
+}
+
+/// Why this visit can't have what it asks for, if so.
+priv fn Guest.refusal(v: Guest, o: Options, converts: bool) -> Option<Fault> {
+    let name: str = v.module.name.clone()
+    if o.sender && v.write_only { return .Some(Fault.new(EXIT_SYNTAX, "module $name is write only")) }
+    if !o.sender && v.read_only { return .Some(Fault.new(EXIT_SYNTAX, "module $name is read only")) }
+    if o.daemon { return .Some(Fault.new(EXIT_SYNTAX, "a daemon doesn't start another")) }
+    if converts && v.module.charset == "" { return .Some(Fault.new(EXIT_UNSUPPORTED, "The server is configured to refuse --iconv: module $name has no charset")) }
+    if o.refused_by(v.module.refuse, converts) is .Some(option) { return .Some(Fault.new(EXIT_UNSUPPORTED, "The server is configured to refuse $option")) }
+    .None
+}
+
+/// Applies what the module says about how its files are copied, over what the client asked for.
+priv fn Module.settle(m: Module, mut o: Options, jailed: bool, vars: Vec<(str, str)>) needs { std.sys.Env } fails { Fault } {
+    if m.fake_super { o.fake_super = true }
+    if m.timeout > 0 { o.timeout = m.timeout }
+    if m.ignore_errors { o.ignore_errors = true }
+    o.ignore_unreadable = m.ignore_unreadable
+    if m.open_noatime is .Some(on) { o.open_noatime = on }
+    if m.numeric_ids ?? (jailed && m.converter == "") { o.without_names = true }
+    if m.temp_dir != "" { o.temp_dir = std.bytes.of_str(fill_in(m.temp_dir, vars)) }
+    let modes: str = fill_in(if o.sender { m.outgoing_chmod } else { m.incoming_chmod }, vars)
+    if modes != "" { o.own_chmod = parse_chmod(modes)? }
+    if o.compress && split_list(m.dont_compress).contains("*") { o.compress_level = .Some(1) }
+    o.verbose = std.num.min(o.verbose, m.max_verbosity)
+    o.info.cap(Info.of(m.max_verbosity))
+    o.debug.cap(Debug.of(m.max_verbosity))
+}
+
+/// Takes one of the places that `max connections` allows. `false` when there's none. Each is four
+/// locked bytes of a file, as in stock rsync, and is free again when this process ends.
+priv fn claim_place(m: Module) -> bool needs { std.os.Libc, Posix, std.sys.Env } {
+    if m.max_connections == 0 { return true }
+    if m.max_connections < 0 { return false }
+    let path: Vec<u8> = std.bytes.of_str(fill_in(m.lock_file, []))
+    let fd: std.os.Fd = try { open_trusted(Trust.new(), path, O_RDWR | std.os.O_CREAT, 0o600)? } catch {
+        e => { std.os.write_stderr("brsync: can't open the lock file ${shown(path)}: ${e.message()}\n"); return false },
+    }
+    let raw: i32 = std.os.into_raw(move fd)
+    for i in 0..m.max_connections.to_u64() { if lock_bytes(raw, i * 4, 4) { return true } }
+    close_raw(raw)
+    false
 }
 
 /// `module/a/../b/` as `b/`. A path can't climb above the module: there's nothing there. With
@@ -580,38 +756,49 @@ pub fn path_in_module(path: [u8], module: str, marks: bool) -> Vec<u8> {
     out
 }
 
-/// A daemon that root started doesn't serve as root unless the module says so. `false` when it
-/// can't be done, and then the module isn't served.
-priv fn drop_root(m: Module) -> bool needs { std.os.Libc, Posix, Accounts } {
-    if Posix.geteuid() != 0 { return true }
-    let uid: Option<u32> = id_from(.User, m.user)
-    // Debian calls nobody's group nogroup.
-    let gid: Option<u32> = id_from(.Group, if m.group != "" { m.group } else { m.user })
-    if gid.is_none() && m.group == "" { gid = id_from(.Group, "nogroup") }
-    if uid is .Some(u) && gid is .Some(g) {
-        if u == 0 && g == 0 { return true }
-        return try { become(u, g)?; Posix.geteuid() == u } catch {
-            std.os.Errno { code } => {
-                std.os.write_stderr("brsync: can't become ${m.user}: ${std.os.Errno { code }.message()}\n")
-                false
-            },
-        }
+/// Who serves this module, and in which groups. `.None` for whoever runs the daemon. Root doesn't
+/// serve as root unless the module says so, and anybody else can't become who the module names.
+priv fn Module.member(m: Module, vars: Vec<(str, str)>) -> Option<(u32, Vec<u32>)> needs { Posix, Accounts, std.sys.Env } fails { Fault } {
+    let root: bool = Posix.geteuid() == 0
+    if !root && m.user == "" && m.group == "" { return .None }
+    let user: str = fill_in(m.user, vars)
+    if user == "" && root { user = "nobody" }
+    let uid: u32 = if user == "" { Posix.geteuid() } else { id_from(.User, user) ?? fail Fault.new(EXIT_START, "there is no user $user") }
+    let groups: Vec<u32> = []
+    for word in split_list(fill_in(m.group, vars)) {
+        if word == "*" && groups.is_empty() { groups.append_move(Accounts.group_numbers(Accounts.name_of(.User, uid) ?? Vec.new())); continue }
+        groups.push(id_from(.Group, word) ?? fail Fault.new(EXIT_START, "there is no group $word"))
     }
-    std.os.write_stderr("brsync: module ${m.name}: no such user or group: ${m.user} ${m.group}\n")
-    false
+    // Debian calls nobody's group nogroup.
+    if groups.is_empty() && root { groups.push(id_from(.Group, "nobody") ?? id_from(.Group, "nogroup") ?? fail Fault.new(EXIT_START, "there is no group nobody")) }
+    .Some((uid, groups))
 }
 
-priv fn is_authorized(m: Module, challenge: str, reply: str, sum: str) -> bool needs { std.os.Libc, Posix } {
-    let space: u64 = reply.find(" ") ?? return false
+/// What `auth users` and the passwords make of the answer to a challenge.
+priv fn authorize(mut v: Guest, challenge: str, reply: str, sum: str) -> Access needs { std.os.Libc, Posix, Accounts, std.sys.Env } {
+    let space: u64 = reply.find(" ") ?? return .Denied
     let user: str = reply[0..space].clone()
     let answer: str = reply[space + 1..reply.len()].clone()
-    if !m.users.contains(user) { return false }
-    let secrets: str = as_text(read_trusted(Trust.new(), m.secrets) ?? return false)
+    let (access, group) = auth_rule(fill_in(v.module.users, v.vars()), user) ?? return .Denied
+    if access is .Denied { return .Denied }
+    let path: Vec<u8> = std.bytes.of_str(fill_in(v.module.secrets, v.vars()))
+    let there: Meta = (try { stat_trusted(Trust.new(), path)? } catch { std.os.Errno { .. } => .None }) ?? return .Denied
+    if v.module.strict && (there.mode & 0o006 != 0 || (Posix.geteuid() == 0 && there.uid != 0)) {
+        std.os.write_stderr("brsync: ${shown(path)} must be out of reach of other users, or strict modes off\n")
+        return .Denied
+    }
+    let secrets: str = as_text(read_trusted(Trust.new(), path) ?? return .Denied)
     for line in secrets.lines() {
         if line.starts_with("#") { continue }
         let colon: u64 = line.find(":") ?? continue
-        if line[0..colon] != user { continue }
-        return std.crypto.ct_eq(std.bytes.of_str(answer_to(challenge, line[colon + 1..line.len()], sum)), std.bytes.of_str(answer))
+        let who: str = line[0..colon].clone()
+        if who != user && !(group != "" && who == "@$group") { continue }
+        if std.crypto.ct_eq(std.bytes.of_str(answer_to(challenge, line[colon + 1..line.len()], sum)), std.bytes.of_str(answer)) {
+            v.user = user
+            return access
+        }
+        // One line for each user, but a group's may still let them in.
+        if group == "" { return .Denied }
     }
-    false
+    .Denied
 }

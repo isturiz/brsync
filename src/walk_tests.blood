@@ -81,3 +81,12 @@ test "a server only sends what was asked for" {
     assert asked("a/*.txt", "b.txt", false) && !asked("a/*.txt", "b.sh", false)
     assert asked("a/b", "a", true) && asked("a/b", "a/b/c", true) && !asked("a/b", "a/c", true)
 }
+
+test "symlinks from others stay below the top" {
+    let cases = [
+        ("/etc/passwd", "etc/passwd", "etc/passwd"), ("../x", "x", "../x"), ("../../x", "x", "../x"), ("a/../../x", "x", "../x"), ("./b", "b", "b"),
+        ("//b/c", "b/c", "b/c"), ("a//b", "a/b", "a/b"), ("..", ".", ".."), ("../..", ".", "../"), ("/", ".", "."), ("a/..", ".", "."), ("../", ".", "../"),
+        ("a/", "a/", "a/"), ("d/../e", "e", "e"), ("a/b/../../../../x", "x", "../x"), ("..a/x", "..a/x", "..a/x"),
+    ]
+    for (target, top, below) in cases { assert shown(tame_target(target, 0)) == top && shown(tame_target(target, 1)) == below }
+}
