@@ -1,0 +1,31 @@
+/// The one error type: what went wrong, and the exit status rsync gives it.
+namespace brsync
+
+pub const EXIT_SYNTAX: u8 = 1
+pub const EXIT_PROTOCOL: u8 = 2
+pub const EXIT_FILE_SELECT: u8 = 3
+pub const EXIT_UNSUPPORTED: u8 = 4
+pub const EXIT_START: u8 = 5
+pub const EXIT_SOCKET: u8 = 10
+pub const EXIT_FILE_IO: u8 = 11
+pub const EXIT_STREAM: u8 = 12
+pub const EXIT_IPC: u8 = 14
+pub const EXIT_PARTIAL: u8 = 23
+pub const EXIT_VANISHED: u8 = 24
+pub const EXIT_DEL_LIMIT: u8 = 25
+pub const EXIT_TIMEOUT: u8 = 30
+
+@derive(Eq, Show)
+pub struct Fault {
+    pub code: u8
+    pub message: str
+}
+
+pub fn Fault.new(code: u8, message: str) -> Fault { Fault { code, message: message.clone() } }
+
+/// The peer sent something the protocol doesn't allow.
+pub fn Fault.stream(message: str) -> Fault { Fault.new(EXIT_STREAM, message) }
+
+pub fn Fault.os(code: u8, what: str, e: std.os.Errno) -> Fault {
+    Fault.new(code, "$what: ${e.message()} (${e.code})")
+}

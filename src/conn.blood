@@ -1,0 +1,439 @@
+/// The connection to the other rsync: buffering, multiplexing and polling.
+///
+/// Both ends write whenever they like, so a side that blocks on a write while its peer does
+/// the same never wakes up. Every wait here watches both directions: a full output pipe still
+/// drains the input, and an empty input still pushes the output.
+namespace brsync
+
+/// A frame's tag is its message number plus this.
+priv const TAG_BASE: u32 = 7
+
+pub const MSG_DATA: u32 = 0
+pub const MSG_ERROR_XFER: u32 = 1
+pub const MSG_INFO: u32 = 2
+pub const MSG_ERROR: u32 = 3
+pub const MSG_WARNING: u32 = 4
+pub const MSG_ERROR_SOCKET: u32 = 5
+pub const MSG_LOG: u32 = 6
+pub const MSG_CLIENT: u32 = 7
+pub const MSG_ERROR_UTF8: u32 = 8
+pub const MSG_REDO: u32 = 9
+pub const MSG_IO_ERROR: u32 = 22
+pub const MSG_IO_TIMEOUT: u32 = 33
+pub const MSG_NOOP: u32 = 42
+pub const MSG_ERROR_EXIT: u32 = 86
+pub const MSG_SUCCESS: u32 = 100
+pub const MSG_DELETED: u32 = 101
+pub const MSG_NO_SEND: u32 = 102
+
+priv const READ_SIZE: u64 = 262144
+/// Output kept back until this much is waiting, or someone flushes.
+priv const OUT_HIGH: u64 = 65536
+/// How much unread input a blocked write may pile up before it only writes.
+priv const IN_HIGH: u64 = 67108864
+/// Longest frame written. rsync accepts 24 bits of length; short frames keep messages prompt.
+priv const FRAME_MAX: u64 = 32764
+
+pub struct Conn {
+    priv in_fd: i32
+    priv out_fd: i32
+    priv chunk: Vec<u8>
+    /// Demultiplexed input, read from `input_at`.
+    priv input: std.bytes.Bytes
+    priv input_at: u64
+    /// Framing state: header bytes seen so far, then what is left of the frame.
+    priv head: [u8; 4]
+    priv head_len: u64
+    priv frame_tag: u32
+    priv frame_left: u64
+    priv message: std.bytes.Bytes
+    priv output: std.bytes.Bytes
+    priv output_at: u64
+    /// Where the header of the frame being filled is, when there is one.
+    priv open_frame: Option<u64>
+    priv mux_in: bool
+    priv mux_out: bool
+    priv eof: bool
+    priv ndx_in: NdxCodec
+    priv ndx_out: NdxCodec
+    /// This side was started by the other: its messages go through the connection.
+    pub is_server: bool
+    pub protocol: i32
+    pub timeout_ms: i32
+    pub bytes_in: u64
+    pub bytes_out: u64
+    /// The peer said some of its files couldn't be read.
+    pub io_error: i32
+    /// The peer reported an error in a message.
+    pub got_error: bool
+    /// Names the peer deleted, for the client to list.
+    pub quiet: bool
+}
+
+pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
+    Conn {
+        in_fd,
+        out_fd,
+        chunk: Vec.new(),
+        input: std.bytes.Bytes.new(),
+        input_at: 0,
+        head: [0u8; 4],
+        head_len: 0,
+        frame_tag: 0,
+        frame_left: 0,
+        message: std.bytes.Bytes.new(),
+        output: std.bytes.Bytes.new(),
+        output_at: 0,
+        open_frame: .None,
+        mux_in: false,
+        mux_out: false,
+        eof: false,
+        ndx_in: NdxCodec.new(),
+        ndx_out: NdxCodec.new(),
+        is_server: false,
+        protocol: PROTOCOL_MAX,
+        timeout_ms: -1,
+        bytes_in: 0,
+        bytes_out: 0,
+        io_error: 0,
+        got_error: false,
+        quiet: false,
+    }
+}
+
+/// A connection that only reads `data`, for tests.
+pub fn Conn.over(data: [u8]) -> Conn {
+    let c = Conn.new(-1, -1)
+    c.input.push_bytes(data)
+    c.eof = true
+    c
+}
+
+/// Input read ahead of the switch belongs to the first frame.
+pub fn Conn.start_mux_in(mut c: Conn) needs { std.os.Libc } fails { Fault } {
+    if c.mux_in { return }
+    c.mux_in = true
+    let ahead: Vec<u8> = c.input.view_range(c.input_at, c.input.len()).to_vec()
+    c.input.clear()
+    c.input_at = 0
+    c.demux(ahead)?
+}
+
+pub fn Conn.start_mux_out(mut c: Conn) { c.mux_out = true }
+
+// ---- output
+
+priv fn Conn.close_frame(mut c: Conn) {
+    if c.open_frame is .Some(at) {
+        let len: u64 = c.output.len() - at - 4
+        c.output.put_u32_le(at, (TAG_BASE << 24) | len.to_u32())
+        c.open_frame = .None
+    }
+}
+
+priv fn Conn.frame_room(mut c: Conn) -> u64 {
+    if !c.mux_out { return std.u64.MAX }
+    if c.open_frame is .Some(at) {
+        let used: u64 = c.output.len() - at - 4
+        if used < FRAME_MAX { return FRAME_MAX - used }
+        c.close_frame()
+    }
+    c.open_frame = .Some(c.output.len())
+    c.output.push_u32_le(0)
+    FRAME_MAX
+}
+
+/// Queues `data`, sending what has piled up once there's plenty of it.
+pub fn Conn.write(mut c: Conn, data: [u8]) needs { std.os.Libc } fails { Fault } {
+    let at: u64 = 0
+    while at < data.len() {
+        let take: u64 = std.num.min(c.frame_room(), data.len() - at)
+        c.output.push_bytes(data[at..at + take])
+        at += take
+    }
+    if c.output.len() - c.output_at >= OUT_HIGH { c.drain(OUT_HIGH / 2)? }
+}
+
+pub fn Conn.write_u8(mut c: Conn, x: u8) needs { std.os.Libc } fails { Fault } { c.write([x])? }
+
+pub fn Conn.write_u16(mut c: Conn, x: u16) needs { std.os.Libc } fails { Fault } {
+    c.write([(x & 0xff).to_u8(), (x >> 8).to_u8()])?
+}
+
+pub fn Conn.write_i32(mut c: Conn, x: i32) needs { std.os.Libc } fails { Fault } {
+    let b = std.bytes.Bytes.with_capacity(4)
+    put_i32(mut b, x)
+    c.write(b)?
+}
+
+/// A size, time or count in the encoding of the agreed protocol.
+pub fn Conn.write_varlong(mut c: Conn, x: i64, floor: u64) needs { std.os.Libc } fails { Fault } {
+    let b = std.bytes.Bytes.with_capacity(12)
+    if c.protocol >= 30 { put_varlong(mut b, x, floor) } else { put_longint(mut b, x) }
+    c.write(b)?
+}
+
+pub fn Conn.write_ndx(mut c: Conn, ndx: i32) needs { std.os.Libc } fails { Fault } {
+    let b = std.bytes.Bytes.with_capacity(8)
+    if c.protocol >= 30 { c.ndx_out.put(mut b, ndx) } else { put_i32(mut b, ndx) }
+    c.write(b)?
+}
+
+/// Queues an out-of-band message. Only a multiplexed connection has room for one.
+pub fn Conn.write_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.Libc } fails { Fault } {
+    if !c.mux_out { return }
+    c.close_frame()
+    c.output.push_u32_le(((TAG_BASE + tag) << 24) | body.len().to_u32())
+    c.output.push_bytes(body)
+}
+
+/// Sends everything queued.
+pub fn Conn.flush(mut c: Conn) needs { std.os.Libc } fails { Fault } { c.drain(0)? }
+
+priv fn Conn.pending(c: Conn) -> u64 { c.output.len() - c.output_at }
+
+/// Writes until at most `left` bytes are waiting.
+priv fn Conn.drain(mut c: Conn, left: u64) needs { std.os.Libc } fails { Fault } {
+    c.close_frame()
+    while c.pending() > left {
+        if !c.push_some()? {
+            let hungry: bool = !c.eof && c.input.len() - c.input_at < IN_HIGH
+            c.wait(hungry, true)?
+            if hungry { let _ = c.pull_some()? }
+        }
+    }
+}
+
+/// One non-blocking write. `false` when the pipe is full.
+priv fn Conn.push_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
+    if c.pending() == 0 { return true }
+    let sent: i64 = try {
+        std.os.Libc.write(c.out_fd, c.output.view_range(c.output_at, c.output.len()))?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+            fail Fault.os(EXIT_STREAM, "write to the other side failed", std.os.Errno { code })
+        },
+    }
+    c.output_at += sent.to_u64()
+    c.bytes_out += sent.to_u64()
+    if c.output_at == c.output.len() {
+        c.output.clear()
+        c.output_at = 0
+    } else if c.output_at >= 4 * OUT_HIGH && c.open_frame.is_none() {
+        c.output.consume(c.output_at)
+        c.output_at = 0
+    }
+    true
+}
+
+// ---- waiting
+
+priv fn Conn.wait(c: Conn, read: bool, write: bool) needs { std.os.Libc } fails { Fault } {
+    let batch = std.os.poll_batch(if read { c.in_fd } else { -1 }, std.os.POLLIN)
+    batch.items[1] = std.os.PollFd {
+        fd: if write { c.out_fd } else { -1 }, events: std.os.POLLOUT, revents: 0,
+    }
+    let ready: i32 = try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), c.timeout_ms)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR { return }
+            fail Fault.os(EXIT_IPC, "poll", std.os.Errno { code })
+        },
+    }
+    if ready == 0 { fail Fault.new(EXIT_TIMEOUT, "the other side has been silent for too long") }
+}
+
+/// One non-blocking read. `false` when nothing was there.
+priv fn Conn.pull_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
+    if c.eof { return false }
+    if c.chunk.is_empty() { c.chunk = std.Vec.filled(READ_SIZE, 0u8) }
+    let chunk: Vec<u8> = std.mem.take(mut c.chunk)
+    let got: i64 = try { std.os.Libc.read(c.in_fd, mut chunk)? } catch {
+        std.os.Errno { code } => {
+            c.chunk = move chunk
+            if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+            if code == std.os.ECONNRESET { c.eof = true; return true }
+            fail Fault.os(EXIT_STREAM, "read from the other side failed", std.os.Errno { code })
+        },
+    }
+    if got == 0 {
+        c.eof = true
+    } else {
+        c.bytes_in += got.to_u64()
+        if c.mux_in {
+            c.demux(chunk[0..got.to_u64()])?
+        } else {
+            c.input.push_bytes(chunk[0..got.to_u64()])
+        }
+    }
+    c.chunk = move chunk
+    true
+}
+
+// ---- input
+
+/// Sorts raw input into data and messages.
+priv fn Conn.demux(mut c: Conn, raw: [u8]) needs { std.os.Libc } fails { Fault } {
+    let at: u64 = 0
+    while at < raw.len() {
+        if c.head_len < 4 {
+            c.head[c.head_len] = raw[at]
+            c.head_len += 1
+            at += 1
+            if c.head_len < 4 { continue }
+            let word: u32 = std.bytes.load_u32_le(c.head, 0)
+            if word >> 24 < TAG_BASE { fail Fault.stream("a frame with an impossible tag") }
+            c.frame_tag = (word >> 24) - TAG_BASE
+            c.frame_left = (word & 0xff_ffff).to_u64()
+            c.message.clear()
+        }
+        let take: u64 = std.num.min(c.frame_left, raw.len() - at)
+        if c.frame_tag == MSG_DATA {
+            c.input.push_bytes(raw[at..at + take])
+        } else {
+            c.message.push_bytes(raw[at..at + take])
+        }
+        at += take
+        c.frame_left -= take
+        if c.frame_left == 0 {
+            c.head_len = 0
+            if c.frame_tag != MSG_DATA {
+                let body: std.bytes.Bytes = std.mem.replace(mut c.message, std.bytes.Bytes.new())
+                c.receive_message(c.frame_tag, body)?
+            }
+        }
+    }
+}
+
+priv fn message_number(body: [u8]) -> i32 {
+    if body.len() < 4 { 0 } else { std.bytes.load_u32_le(body, 0).to_i32() }
+}
+
+priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.Libc } fails { Fault } {
+    if tag == MSG_ERROR || tag == MSG_ERROR_XFER || tag == MSG_ERROR_SOCKET || tag == MSG_ERROR_UTF8 {
+        c.got_error = true
+        std.os.write_stderr(body)
+    } else if tag == MSG_WARNING {
+        std.os.write_stderr(body)
+    } else if tag == MSG_INFO || tag == MSG_CLIENT {
+        if !c.quiet { write_fully(1, body) }
+    } else if tag == MSG_IO_ERROR {
+        c.io_error = c.io_error | message_number(body)
+    } else if tag == MSG_ERROR_EXIT {
+        let code: i32 = message_number(body)
+        if code != 0 { fail Fault.new((code & 0xff).to_u8(), "the other side gave up (code $code)") }
+    } else if tag == MSG_DELETED {
+        if !c.quiet && body.len() > 0 {
+            // A directory's name ends in NUL.
+            let dir: bool = body[body.len() - 1] == 0
+            let line = std.bytes.Bytes.new()
+            line.push_str("deleting ")
+            line.push_bytes(if dir { body[0..body.len() - 1] } else { body })
+            line.push_str(if dir { "/\n" } else { "\n" })
+            write_fully(1, line)
+        }
+    }
+    // MSG_LOG, MSG_NOOP, MSG_SUCCESS, MSG_REDO, MSG_NO_SEND and MSG_IO_TIMEOUT need no answer:
+    // the phases already account for files that never arrive.
+}
+
+/// Best effort: a closed terminal is no reason to stop a transfer.
+pub fn write_fully(fd: i32, data: [u8]) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent: i64 = try { std.os.Libc.write(fd, data[at..data.len()])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN { continue }
+                return
+            },
+        }
+        at += sent.to_u64()
+    }
+}
+
+/// Waits until `n` bytes of data can be read.
+priv fn Conn.need(mut c: Conn, n: u64) needs { std.os.Libc } fails { Fault } {
+    if c.input.len() - c.input_at >= n { return }
+    if c.input_at == c.input.len() {
+        c.input.clear()
+        c.input_at = 0
+    } else if c.input_at > READ_SIZE {
+        c.input.consume(c.input_at)
+        c.input_at = 0
+    }
+    c.close_frame()
+    while c.input.len() - c.input_at < n {
+        if c.eof { fail Fault.stream("the connection closed unexpectedly") }
+        let _ = c.push_some()?
+        if !c.pull_some()? { c.wait(true, c.pending() > 0)? }
+    }
+}
+
+/// `true` when `n` bytes can be read without waiting for the other side.
+pub fn Conn.has(mut c: Conn, n: u64) -> bool needs { std.os.Libc } fails { Fault } {
+    if c.input.len() - c.input_at >= n { return true }
+    let _ = c.pull_some()?
+    c.input.len() - c.input_at >= n
+}
+
+/// The next `n` bytes, on loan until the connection is used again.
+pub fn Conn.take(mut c: Conn, n: u64) -> [u8] needs { std.os.Libc } fails { Fault } {
+    c.need(n)?
+    let from: u64 = c.input_at
+    c.input_at += n
+    c.input.view_range(from, from + n)
+}
+
+pub fn Conn.read_u8(mut c: Conn) -> u8 needs { std.os.Libc } fails { Fault } { c.take(1)?[0] }
+
+pub fn Conn.read_u16(mut c: Conn) -> u16 needs { std.os.Libc } fails { Fault } {
+    std.bytes.load_u16_le(c.take(2)?, 0)
+}
+
+pub fn Conn.read_i32(mut c: Conn) -> i32 needs { std.os.Libc } fails { Fault } {
+    std.bytes.load_u32_le(c.take(4)?, 0).to_i32()
+}
+
+/// A length or count, refused when it's negative or over `most`.
+pub fn Conn.read_count(mut c: Conn, what: str, most: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let x: i32 = c.read_i32()?
+    if x < 0 || x.to_u64() > most { fail Fault.stream("impossible $what: $x") }
+    x.to_u64()
+}
+
+priv fn Conn.read_prefixed(mut c: Conn, floor: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let first: u8 = c.read_u8()?
+    let rest: u64 = floor - 1 + prefixed_extra(first)
+    if rest > 8 { fail Fault.stream("a number with too many bytes") }
+    prefixed_value(first, c.take(rest)?)
+}
+
+pub fn Conn.read_varint(mut c: Conn) -> i32 needs { std.os.Libc } fails { Fault } {
+    c.read_prefixed(1)?.to_i32()
+}
+
+/// Counterpart of [[Conn.write_varlong]].
+pub fn Conn.read_varlong(mut c: Conn, floor: u64) -> i64 needs { std.os.Libc } fails { Fault } {
+    if c.protocol >= 30 { return c.read_prefixed(floor)?.to_i64() }
+    let x: i32 = c.read_i32()?
+    if x != -1 { return x.to_i64() }
+    std.bytes.load_u64_le(c.take(8)?, 0).to_i64()
+}
+
+pub fn Conn.read_ndx(mut c: Conn) -> i32 needs { std.os.Libc } fails { Fault } {
+    if c.protocol < 30 { return c.read_i32()? }
+    let first: u8 = c.read_u8()?
+    let negative: bool = first == 0xff
+    if negative { first = c.read_u8()? } else if first == 0 { return NDX_DONE }
+    if first != 0xfe { return c.ndx_in.settle(negative, first.to_i32(), true) }
+    let a: u8 = c.read_u8()?
+    let b: u8 = c.read_u8()?
+    if a & 0x80 == 0 {
+        return c.ndx_in.settle(negative, (a.to_i32() << 8) | b.to_i32(), true)
+    }
+    let high: u16 = c.read_u16()?
+    let value: u32 = ((a & 0x7f).to_u32() << 24) | (high.to_u32() << 8) | b.to_u32()
+    c.ndx_in.settle(negative, value.to_i32(), false)
+}

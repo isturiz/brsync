@@ -1,0 +1,85 @@
+namespace brsync
+
+priv fn varint_bytes(x: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_varint(mut b, x)
+    b.into_vec()
+}
+
+test "varint uses the documented lengths" {
+    assert varint_bytes(0) == [0u8]
+    assert varint_bytes(0x7f) == [0x7fu8]
+    assert varint_bytes(0x80) == [0x80u8, 0x80u8]
+    assert varint_bytes(0x3fff) == [0xbfu8, 0xffu8]
+    assert varint_bytes(0x4000) == [0xc0u8, 0x00u8, 0x40u8]
+    assert varint_bytes(-1) == [0xf0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+}
+
+test "varints survive a round trip" (seed: u64) {
+    provide { std.os.Libc } {
+        let x: i32 = (0x9e37_79b9u64.wrapping_mul(seed + 1) >> (seed * 3)).to_i32()
+        for v in [x, -x, 0, 1, 127, 128, 255, 256, 65535, 65536, std.i32.MAX, std.i32.MIN] {
+            let b = std.bytes.Bytes.new()
+            put_varint(mut b, v)
+            b.push_byte(9)
+            let c = Conn.over(b)
+            assert c.read_varint()? == v
+            assert c.read_u8()? == 9
+        }
+    }
+}
+
+test "varlongs survive a round trip at both ages of the protocol" {
+    provide { std.os.Libc } {
+        for protocol in [29i32, 31] {
+            for floor in [3u64, 4] {
+                for shift in 0i64..63 {
+                    for v in [1i64 << shift, (1i64 << shift) - 1, 0i64 - (1i64 << shift)] {
+                        let b = std.bytes.Bytes.new()
+                        if protocol >= 30 { put_varlong(mut b, v, floor) } else { put_longint(mut b, v) }
+                        b.push_byte(9)
+                        let c = Conn.over(b)
+                        c.protocol = protocol
+                        assert c.read_varlong(floor)? == v
+                        assert c.read_u8()? == 9
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "file indexes survive a round trip" {
+    provide { std.os.Libc } {
+        let all: Vec<i32> = [0, 1, 2, 255, 256, 600, 599, 40000, 40001, 5, NDX_DONE, 6, -101, -102, 9000000, 7]
+        let b = std.bytes.Bytes.new()
+        let codec = NdxCodec.new()
+        for ndx in all { codec.put(mut b, ndx) }
+        let c = Conn.over(b)
+        for ndx in all { assert c.read_ndx()? == ndx }
+    }
+}
+
+test "messages are lifted out of the data around them" {
+    provide { std.os.Libc } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le((7u32 << 24) | 2)
+        raw.push_bytes(b"ab")
+        raw.push_u32_le(((7u32 + MSG_IO_ERROR) << 24) | 4)
+        raw.push_u32_le(1)
+        raw.push_u32_le((7u32 << 24) | 3)
+        raw.push_bytes(b"cde")
+        let c = Conn.over(raw)
+        c.start_mux_in()?
+        assert std.bytes.eq(c.take(5)?, b"abcde")
+        assert c.io_error == 1
+    }
+}
+
+test "a truncated stream fails instead of trapping" {
+    provide { std.os.Libc } {
+        let c = Conn.over(b"abc")
+        let got = try c.read_i32()
+        assert got.is_err()
+    }
+}

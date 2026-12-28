@@ -11,7 +11,7 @@ rsync wire protocol, so the other end can be a stock `rsync`.
 ## Status
 
 - [x] MD4 and MD5, streaming
-- [ ] Wire encoding, multiplexed connection
+- [x] Wire encoding, multiplexed connection
 - [ ] File list, filters
 - [ ] Push and pull over a remote shell
 - [ ] Delta transfer, compression (`-z`)

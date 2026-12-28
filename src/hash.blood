@@ -9,8 +9,7 @@ pub const DIGEST_LEN: u64 = 16
 @derive(Copy, Eq, Show)
 pub enum HashKind { Md4, Md5 }
 
-/// A running digest. `Copy`, so a checkpoint is a plain assignment.
-@derive(Copy)
+/// A running digest.
 pub struct Hasher {
     priv kind: HashKind
     priv state: [u32; 4]
@@ -76,7 +75,7 @@ priv fn compress(kind: HashKind, mut state: [u32; 4], blocks: [u8]) {
     }
 }
 
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn word(m: [u8], i: u64) -> u32 { std.bytes.load_u32_le(m, i * 4) }
 
 @inline(always) @overflow(wrap)
