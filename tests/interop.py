@@ -1455,6 +1455,14 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     return result
 
 
+def measure(sc, ref, *args, **more):
+    """What stock rsync does. It hangs once in a thousand runs, which says nothing about ours."""
+    for _ in range(3):
+        want = run(sc, ref, ref, *args, **more)
+        if want["status"] != "HANG": break
+    return want
+
+
 CONF = """port = {port}
 address = 127.0.0.1
 munge symlinks = no
@@ -1587,7 +1595,7 @@ def daemon_checks(ours, ref, ctx):
             for protocol in (27, 29, 30, 31, None) if sc["protocols"] else (None,):
                 for direction in ("push", "pull"):
                     itemize = sc["itemize"] and (protocol or 31) >= 29
-                    want = run(sc, ref, ref, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[ref]}/open")
+                    want = measure(sc, ref, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[ref]}/open")
                     for client, server in ((ours, ref), (ref, ours), (ours, ours)):
                         got = run(sc, client, server, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[server]}/open")
                         bad = differences(want, got, itemize)
@@ -1850,11 +1858,11 @@ def main():
             for direction in ("push",) if sc.get("push_only") else ("pull",) if sc.get("pull_only") else ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29
-                want = run(sc, ref, ref, direction, protocol, ctx, itemize)
+                want = measure(sc, ref, direction, protocol, ctx, itemize)
                 pairs = [("ours->stock", ours, ref), ("stock->ours", ref, ours)] + ([("ours->ours", ours, ours)] if direction == "push" or sc.get("remote") else [])
                 if direction == "push" and protocol in (None, 31) and not sc.get("remote") and not sc.get("no_local"): pairs.append(("local", ours, ours))
                 for label, client, server in pairs:
-                    if label == "local": want = run(sc, ref, ref, "local", protocol, ctx, itemize)
+                    if label == "local": want = measure(sc, ref, "local", protocol, ctx, itemize)
                     got = run(sc, client, server, "local" if label == "local" else direction, protocol, ctx, itemize)
                     if not ctx.logs_deletions:
                         for r in (want, got): r["log"] = [l for l in r.get("log", []) if not l.startswith((b"*deleting", b"del. "))]
