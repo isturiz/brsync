@@ -1,0 +1,279 @@
+/// Include and exclude rules: parsing, matching and the form they take on the wire.
+///
+/// The first rule that matches decides. No match means the file is in.
+namespace brsync
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Included, Excluded, Unmatched }
+
+/// Which end asks: the sender hides files, the receiver protects them from deletion.
+@derive(Copy, Eq, Show)
+pub enum Side { Sending, Receiving }
+
+pub struct Rule {
+    pub include: bool
+    /// Without the leading slash of an anchored rule or the trailing one of a directory rule.
+    pub pattern: Vec<u8>
+    pub anchored: bool
+    pub dir_only: bool
+    /// `/***` at the end: the directory and everything in it.
+    pub whole_tree: bool
+    pub negated: bool
+    pub for_sender: bool
+    pub for_receiver: bool
+    priv has_slash: bool
+    priv has_deep: bool
+}
+
+pub struct Filter { pub rules: Vec<Rule> }
+
+pub fn Filter.new() -> Filter { Filter { rules: Vec.new() } }
+
+priv fn ends_with(text: [u8], tail: [u8]) -> bool {
+    text.len() >= tail.len() && std.bytes.eq(text[text.len() - tail.len()..text.len()], tail)
+}
+
+priv fn starts_with(text: [u8], head: [u8]) -> bool {
+    text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head)
+}
+
+pub fn Rule.new(include: bool, text: [u8]) -> Rule {
+    let from: u64 = 0
+    let to: u64 = text.len()
+    let anchored: bool = text.len() > 0 && text[0] == '/'
+    if anchored { from = 1 }
+    let whole_tree: bool = to - from > 4 && ends_with(text, b"/***")
+    if whole_tree { to -= 4 }
+    let dir_only: bool = !whole_tree && to - from > 1 && text[to - 1] == '/'
+    if dir_only { to -= 1 }
+    let pattern: Vec<u8> = text[from..to].to_vec()
+    let slash: bool = std.bytes.find_byte(pattern, 0, pattern.len(), '/') < pattern.len()
+    let deep: bool = std.bytes.find(pattern, 0, pattern.len(), b"**") < pattern.len()
+    Rule {
+        include, pattern, anchored, dir_only, whole_tree,
+        negated: false, for_sender: true, for_receiver: true, has_slash: slash, has_deep: deep,
+    }
+}
+
+/// Reads a rule as `--filter` takes it: `- *.o`, `+ /keep/`, `P saved`, `-! x`, `!`.
+pub fn Filter.add_rule(mut f: Filter, text: [u8]) fails { Fault } {
+    if std.bytes.eq(text, b"!") || std.bytes.eq(text, b"clear") {
+        f.rules.clear()
+        return
+    }
+    let kind: u8 = 0
+    let at: u64 = 0
+    if starts_with(text, b"exclude") { kind = '-'; at = 7 }
+    else if starts_with(text, b"include") { kind = '+'; at = 7 }
+    else if starts_with(text, b"protect") { kind = 'P'; at = 7 }
+    else if starts_with(text, b"risk") { kind = 'R'; at = 4 }
+    else if starts_with(text, b"hide") { kind = 'H'; at = 4 }
+    else if starts_with(text, b"show") { kind = 'S'; at = 4 }
+    else if text.len() > 0 { kind = text[0]; at = 1 }
+    let include: bool = kind == '+' || kind == 'S' || kind == 'R'
+    if !include && kind != '-' && kind != 'P' && kind != 'H' {
+        fail Fault.new(EXIT_SYNTAX, "unsupported filter rule: ${shown(text)}")
+    }
+    if at < text.len() && text[at] == ',' { at += 1 }
+    let negated: bool = false
+    let absolute: bool = false
+    let sender: bool = kind != 'P' && kind != 'R'
+    let receiver: bool = kind != 'H' && kind != 'S'
+    let sided: bool = false
+    while at < text.len() && text[at] != ' ' && text[at] != '_' {
+        let m: u8 = text[at]
+        if m == '!' { negated = true }
+        else if m == '/' { absolute = true }
+        else if m == 's' { if !sided { receiver = false }; sender = true; sided = true }
+        else if m == 'r' { if !sided { sender = false }; receiver = true; sided = true }
+        else if m != 'p' { fail Fault.new(EXIT_SYNTAX, "unsupported modifier in filter rule: ${shown(text)}") }
+        at += 1
+    }
+    if at + 1 >= text.len() { fail Fault.new(EXIT_SYNTAX, "filter rule without a pattern: ${shown(text)}") }
+    if absolute { fail Fault.new(EXIT_SYNTAX, "absolute-path filter rules aren't supported: ${shown(text)}") }
+    let rule = Rule.new(include, text[at + 1..text.len()])
+    rule.negated = negated
+    rule.for_sender = sender
+    rule.for_receiver = receiver
+    f.rules.push(move rule)
+}
+
+/// Reads a line of `--exclude` or `--include`, where a leading `+ ` or `- ` still wins.
+pub fn Filter.add_pattern(mut f: Filter, include: bool, text: [u8]) {
+    if std.bytes.eq(text, b"!") { f.rules.clear(); return }
+    if starts_with(text, b"+ ") { f.rules.push(Rule.new(true, text[2..text.len()])) }
+    else if starts_with(text, b"- ") { f.rules.push(Rule.new(false, text[2..text.len()])) }
+    else { f.rules.push(Rule.new(include, text)) }
+}
+
+/// Reads a file of patterns: one a line, with `#` and `;` comments.
+pub fn Filter.add_lines(mut f: Filter, include: bool, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(data, mut at)
+        if end > start && data[start] != '#' && data[start] != ';' { f.add_pattern(include, data[start..end]) }
+    }
+}
+
+/// The rule in the syntax every protocol from 26 on reads.
+pub fn Rule.to_wire(r: Rule, protocol: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(if r.include { '+' } else { '-' })
+    if protocol >= 29 {
+        if r.negated { out.push('!') }
+        if r.for_sender && !r.for_receiver { out.push('s') }
+        if r.for_receiver && !r.for_sender { out.push('r') }
+    }
+    out.push(' ')
+    if r.anchored { out.push('/') }
+    out.push_bytes(r.pattern)
+    if r.whole_tree { out.push_bytes(b"/***") }
+    if r.dir_only { out.push('/') }
+    out
+}
+
+/// `path` is relative to the root of the transfer.
+pub fn Filter.verdict(f: Filter, path: [u8], dir: bool, side: Side) -> Verdict {
+    for r in f.rules {
+        let applies: bool = if side is .Sending { r.for_sender } else { r.for_receiver }
+        if applies && r.matches(path, dir) != r.negated {
+            return if r.include { .Included } else { .Excluded }
+        }
+    }
+    .Unmatched
+}
+
+pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {
+    f.verdict(path, dir, side) is .Excluded
+}
+
+pub fn Rule.matches(r: Rule, path: [u8], dir: bool) -> bool {
+    if r.dir_only && !dir { return false }
+    if r.whole_tree {
+        // The directory itself, or any prefix of the path that is that directory.
+        if dir && r.matches_name(path) { return true }
+        for at in 0..path.len() {
+            if path[at] == '/' && r.matches_name(path[0..at]) { return true }
+        }
+        return false
+    }
+    r.matches_name(path)
+}
+
+priv fn Rule.matches_name(r: Rule, path: [u8]) -> bool {
+    if r.anchored { return wild_match(r.pattern, path) }
+    if !r.has_slash && !r.has_deep { return wild_match(r.pattern, leaf_of(path)) }
+    // Free to start at any component.
+    if wild_match(r.pattern, path) { return true }
+    for at in 0..path.len() {
+        if path[at] == '/' && wild_match(r.pattern, path[at + 1..path.len()]) { return true }
+    }
+    false
+}
+
+/// `*` and `?` stop at a slash, `**` doesn't, `[...]` is a set and `\` quotes.
+///
+/// Iterative with two restart points, so a hostile pattern costs at most
+/// pattern x text x text steps instead of exponential time.
+pub fn wild_match(pattern: [u8], text: [u8]) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where to go on after the last `*` and the last `**`: pattern position, text position.
+    let star: Option<(u64, u64)> = .None
+    let deep: Option<(u64, u64)> = .None
+    loop {
+        let step: bool = false
+        if p < pattern.len() && pattern[p] == '*' {
+            let run: u64 = p
+            while run < pattern.len() && pattern[run] == '*' { run += 1 }
+            if run - p > 1 {
+                deep = .Some((run, t))
+                star = .None
+            } else {
+                star = .Some((run, t))
+            }
+            p = run
+            continue
+        }
+        if p == pattern.len() {
+            if t == text.len() { return true }
+        } else if t < text.len() {
+            let (hit, next) = match_one(pattern, p, text[t])
+            if hit {
+                p = next
+                t += 1
+                step = true
+            }
+        }
+        if step { continue }
+        // Give the nearest star one more byte; when it can't take it, ask the deep one.
+        if star is .Some((sp, st)) && st < text.len() && text[st] != '/' {
+            star = .Some((sp, st + 1))
+            p = sp
+            t = st + 1
+        } else if deep is .Some((dp, dt)) && dt < text.len() {
+            deep = .Some((dp, dt + 1))
+            star = .None
+            p = dp
+            t = dt + 1
+        } else {
+            return false
+        }
+    }
+}
+
+/// Matches one byte against the pattern item at `p`; answers where the next item starts.
+priv fn match_one(pattern: [u8], p: u64, c: u8) -> (bool, u64) {
+    let x: u8 = pattern[p]
+    if x == '?' { return (c != '/', p + 1) }
+    if x == '\\' && p + 1 < pattern.len() { return (pattern[p + 1] == c, p + 2) }
+    if x != '[' { return (x == c, p + 1) }
+    let at: u64 = p + 1
+    let negated: bool = at < pattern.len() && (pattern[at] == '!' || pattern[at] == '^')
+    if negated { at += 1 }
+    let first: u64 = at
+    let hit: bool = false
+    while at < pattern.len() && (pattern[at] != ']' || at == first) {
+        if pattern[at] == '[' && at + 1 < pattern.len() && pattern[at + 1] == ':' {
+            let end: u64 = std.bytes.find(pattern, at + 2, pattern.len(), b":]")
+            if end < pattern.len() {
+                if in_class(pattern[at + 2..end], c) { hit = true }
+                at = end + 2
+                continue
+            }
+        }
+        if pattern[at] == '\\' && at + 1 < pattern.len() { at += 1 }
+        let low: u8 = pattern[at]
+        let high: u8 = low
+        if at + 2 < pattern.len() && pattern[at + 1] == '-' && pattern[at + 2] != ']' {
+            at += 2
+            if pattern[at] == '\\' && at + 1 < pattern.len() { at += 1 }
+            high = pattern[at]
+        }
+        if c >= low && c <= high { hit = true }
+        at += 1
+    }
+    // An unclosed set is a literal bracket.
+    if at >= pattern.len() { return (c == '[', p + 1) }
+    (c != '/' && hit != negated, at + 1)
+}
+
+priv fn in_class(name: [u8], c: u8) -> bool {
+    let upper: bool = c >= 'A' && c <= 'Z'
+    let lower: bool = c >= 'a' && c <= 'z'
+    let digit: bool = c >= '0' && c <= '9'
+    if std.bytes.eq(name, b"alpha") { upper || lower }
+    else if std.bytes.eq(name, b"digit") { digit }
+    else if std.bytes.eq(name, b"alnum") { upper || lower || digit }
+    else if std.bytes.eq(name, b"upper") { upper }
+    else if std.bytes.eq(name, b"lower") { lower }
+    else if std.bytes.eq(name, b"space") { c == ' ' || (c >= 9 && c <= 13) }
+    else if std.bytes.eq(name, b"blank") { c == ' ' || c == 9 }
+    else if std.bytes.eq(name, b"punct") { c > 32 && c < 127 && !(upper || lower || digit) }
+    else if std.bytes.eq(name, b"xdigit") { digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+    else if std.bytes.eq(name, b"cntrl") { c < 32 || c == 127 }
+    else if std.bytes.eq(name, b"print") { c >= 32 && c < 127 }
+    else if std.bytes.eq(name, b"graph") { c > 32 && c < 127 }
+    else { false }
+}

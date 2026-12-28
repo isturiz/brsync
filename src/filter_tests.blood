@@ -1,0 +1,56 @@
+namespace brsync
+
+priv fn hits(pattern: str, path: str, dir: bool) -> bool { Rule.new(false, pattern).matches(path, dir) }
+
+test "wildcards stop at slashes unless doubled" {
+    assert wild_match(b"*.o", b"a.o")
+    assert !wild_match(b"*.o", b"a/b.o")
+    assert wild_match(b"**.o", b"a/b.o")
+    assert wild_match(b"a/**/z", b"a/b/c/z")
+    assert wild_match(b"a?c", b"abc") && !wild_match(b"a?c", b"a/c")
+    assert wild_match(b"[a-c]x", b"bx") && !wild_match(b"[!a-c]x", b"bx")
+    assert wild_match(b"[[:digit:]]*", b"7z") && !wild_match(b"[[:digit:]]*", b"z7")
+    assert wild_match(b"\\*", b"*") && !wild_match(b"\\*", b"x")
+    assert wild_match(b"[", b"[") && !wild_match(b"[]", b"x")
+    assert wild_match(b"*", b"") && !wild_match(b"?", b"")
+    assert wild_match(b"a*b*c", b"axxbyybzzc") && !wild_match(b"a*b*c", b"axxbyybzz")
+}
+
+test "hostile patterns finish" {
+    let text: Vec<u8> = std.Vec.filled(200, 'a')
+    assert !wild_match(b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", text)
+    assert !wild_match(b"**a**a**a**a**a**a**a**a**a**a**b", text)
+}
+
+test "a bare name matches at any depth, an anchored one only at the root" {
+    assert hits("foo", "a/b/foo", false) && hits("foo", "foo", false)
+    assert !hits("/foo", "a/foo", false) && hits("/foo", "foo", false)
+    assert hits("b/foo", "a/b/foo", false) && !hits("b/foo", "ab/foo", false)
+    assert !hits("foo/", "foo", false) && hits("foo/", "a/foo", true)
+    assert hits("foo/***", "foo", true) && hits("foo/***", "a/foo/x/y", false) && !hits("foo/***", "foo", false)
+}
+
+test "the first match decides, and only for its side" {
+    let f = Filter.new()
+    f.add_rule(b"+ *.c")?
+    f.add_rule(b"P saved")?
+    f.add_rule(b"H secret")?
+    f.add_pattern(false, b"*")
+    assert f.verdict(b"x.c", false, .Sending) is .Included
+    assert f.verdict(b"x.o", false, .Sending) is .Excluded
+    let g = Filter.new()
+    g.add_rule(b"P saved")?
+    g.add_rule(b"H secret")?
+    assert g.verdict(b"saved", false, .Sending) is .Unmatched
+    assert g.verdict(b"saved", false, .Receiving) is .Excluded
+    assert g.verdict(b"secret", false, .Receiving) is .Unmatched
+    assert g.verdict(b"secret", false, .Sending) is .Excluded
+}
+
+test "rules survive the wire" {
+    for text in ["- *.o", "+ /a/b/", "- x/***", "-r keep", "-s hide", "-! only"] {
+        let f = Filter.new()
+        f.add_rule(text)?
+        assert f.rules[0].to_wire(31) == std.bytes.of_str(text)
+    }
+}
