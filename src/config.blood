@@ -109,12 +109,20 @@ priv const LATE: str = " comment path authusers secretsfile filter includefrom i
 /// Where a line belongs: to every module after it, or to the module `at`. `given` has the settings
 /// that each module has got so far, and `global` those of all of them. The modules from `first` on
 /// are those of the file being read.
-priv struct Reading { config: DaemonConfig, in_module: bool, at: u64, given: Vec<str>, global: str, first: u64 }
+///
+/// `fixed` are the ones that the command line already gave, whatever the file says.
+priv struct Reading { config: DaemonConfig, fixed: str, in_module: bool, at: u64, given: Vec<str>, global: str, first: u64 }
 
-pub fn DaemonConfig.parse(text: str) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
+pub fn DaemonConfig.parse(text: str, given: Vec<str>) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
     let r = Reading {
         config: DaemonConfig { port: .None, address: "", motd: "", pid_file: "", backlog: 5, sockopts: "", proxied: false, proxies: "", user: "", group: "", root: "", defaults: Module.new(), modules: Vec.new() },
-        in_module: false, at: 0, given: Vec.new(), global: " ", first: 0,
+        fixed: " ", in_module: false, at: 0, given: Vec.new(), global: " ", first: 0,
+    }
+    for setting in given {
+        let eq: u64 = setting.find("=") ?? fail Fault.new(EXIT_SYNTAX, "--dparam: no \"=\" in $setting")
+        let (key, value) = (packed(setting[0..eq].clone()), setting[eq + 1..setting.len()].trim())
+        if !r.set_global(key, value) { fail Fault.new(EXIT_SYNTAX, "--dparam: unsupported setting, or a bad value for it: $setting") }
+        r.fixed.push("$key ")
     }
     r.read(text, "", 0)?
     // Otherwise anybody could say they are somebody else.
@@ -178,16 +186,19 @@ priv fn Reading.read(mut r: Reading, text: str, file: str, depth: u32) needs { s
         let known: bool = if r.in_module {
             r.given[r.at] = "${r.given[r.at]}$key "
             r.config.modules[r.at].set(key, value)
-        } else if r.config.set(key, value) { true } else {
-            r.global = "${r.global}$key "
-            if LATE.contains(" $key ") {
-                for i in r.first..r.given.len() { if !r.given[i].contains(" $key ") { let _ = r.config.modules[i].set(key, value) } }
-            }
-            r.config.defaults.set(key, value)
-        }
+        } else if r.fixed.contains(" $key ") { true } else { r.set_global(key, value) }
         if !known { fail Fault.new(EXIT_SYNTAX, "unsupported setting, or a bad value for it, on $place line $number: $line") }
     }
     if so_far != "" { fail Fault.new(EXIT_SYNTAX, "$place ends in the middle of a line") }
+}
+
+priv fn Reading.set_global(mut r: Reading, key: str, value: str) -> bool {
+    if r.config.set(key, value) { return true }
+    r.global.push("$key ")
+    if LATE.contains(" $key ") {
+        for i in r.first..r.given.len() { if !r.given[i].contains(" $key ") { let _ = r.config.modules[i].set(key, value) } }
+    }
+    r.config.defaults.set(key, value)
 }
 
 /// `&include` and `&merge`, of a file or of all of a directory's.

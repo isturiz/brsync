@@ -2,13 +2,13 @@ namespace brsync
 
 test "a configuration is read as rsync reads it" {
     provide { std.os.Libc, Posix } {
-        let c = DaemonConfig.parse("port = 8730\n# note\nread only = no\n[ data ]\n path = /srv/data\n Auth Users = ann, bob\nMax Connections=-3\n[www  site]\npath=/w\\\nww\nread only = YES\nlist=0\n[global]\ntimeout = 9\n[last]\npath=/l\n")?
+        let c = DaemonConfig.parse("port = 8730\n# note\nread only = no\n[ data ]\n path = /srv/data\n Auth Users = ann, bob\nMax Connections=-3\n[www  site]\npath=/w\\\nww\nread only = YES\nlist=0\n[global]\ntimeout = 9\n[last]\npath=/l\n", [])?
         assert c.port is .Some(p) && p == 8730
         assert c.modules.len() == 3 && c.modules[0].name == "data" && c.modules[0].users == "ann, bob" && c.modules[0].max_connections == -3
         assert !c.modules[0].read_only && c.modules[1].read_only && !c.modules[1].listed && c.modules[1].name == "www site" && c.modules[1].path == "/www"
         assert c.modules[1].timeout == 0 && c.modules[2].timeout == 9 && !c.modules[2].read_only
         for bad in ["[a]\ncomment = no path\n", "[a]\npath=/a\nhost allow = x\n", "[a]\npath=/a\nread only = maybe\n", "[a/b]\npath=/a\n", "[a]\npath /a\n", "&nothing here\n", "[a]\npath=/a\\"] {
-            assert (try DaemonConfig.parse(bad)).is_err()
+            assert (try DaemonConfig.parse(bad, [])).is_err()
         }
     }
 }
@@ -24,11 +24,11 @@ test "files are included, and merged" {
         std.sys.write_text("$top/d/x.inc", "timeout = 7\nport = 99\n")?
         std.sys.write_text("$top/d/ignored", "nonsense\n")?
         std.sys.write_text("$top/self", "&merge $top/self\n")?
-        let c = DaemonConfig.parse("comment = own\n&merge $top/d\n&include $top/d\n[c]\npath = /c\n")?
+        let c = DaemonConfig.parse("comment = own\n&merge $top/d\n&include $top/d\n[c]\npath = /c\n", [])?
         let seen: Vec<str> = ["${m.name}:${m.comment}:${m.timeout}" for m in c.modules]
         assert std.text.join(seen, " ") == "a:own:7 b:from b:7 c:own:7"
         assert c.port is .Some(p) && p == 99
-        assert (try DaemonConfig.parse("&include $top/none\n")).is_err() && (try DaemonConfig.parse("&merge $top/self\n")).is_err()
+        assert (try DaemonConfig.parse("&include $top/none\n", [])).is_err() && (try DaemonConfig.parse("&merge $top/self\n", [])).is_err()
     }
 }
 
@@ -70,13 +70,13 @@ test "addresses, masks and names" {
 test "settings that would mislead stop the daemon" {
     provide { std.os.Libc, Posix } {
         let fine: str = "[m]\npath = /m\n"
-        assert (try DaemonConfig.parse(fine)).is_ok()
+        assert (try DaemonConfig.parse(fine, [])).is_ok()
         for bad in ["insecure links = yes", "filter = - *.o dir-merge .rules", "filter = :- .rules", "auth digest = crc32", "nonsense = 1", "use chroot = perhaps"] {
-            assert (try DaemonConfig.parse("$fine$bad\n")).is_err()
+            assert (try DaemonConfig.parse("$fine$bad\n", [])).is_err()
         }
-        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}")).is_ok()
-        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}post-xfer exec = true\n")).is_err()
-        assert (try DaemonConfig.parse("proxy protocol = yes\n$fine")).is_err()
+        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}", [])).is_ok()
+        assert (try DaemonConfig.parse("daemon chroot = /jail\n${fine}post-xfer exec = true\n", [])).is_err()
+        assert (try DaemonConfig.parse("proxy protocol = yes\n$fine", [])).is_err()
     }
 }
 

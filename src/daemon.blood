@@ -319,7 +319,7 @@ priv fn talk_to_daemon(
 priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
     let path: Vec<u8> = if o.config.is_empty() { b"/etc/rsyncd.conf".to_vec() } else { o.config.clone() }
     let text: Vec<u8> = try { read_trusted(Trust.new(), path)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
-    DaemonConfig.parse(as_text(text))?
+    DaemonConfig.parse(as_text(text), o.dparams)?
 }
 
 /// `/sub` in a module without a root of its own is `sub`, and `/` is `.`.
@@ -337,11 +337,11 @@ pub fn run_daemon(o: Options) -> u8
 {
     let config: DaemonConfig = load_config(o)?
     if o.server || is_socket(0) { return serve_connection(config, o)? }
-    let port: u16 = if o.port != 873 { o.port } else { config.port ?? 873 }
+    let port: u16 = if o.words.any({ w => w.name == "port" }) { o.port } else { config.port ?? 873 }
     let address: str = if o.address != "" { o.address.clone() } else { config.address.clone() }
     let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
     let argv: Vec<Vec<u8>> = [std.bytes.of_str(me), b"--server".to_vec(), b"--daemon".to_vec()]
-    if !o.config.is_empty() { argv.push(join_bytes(b"--config=", o.config)) }
+    for w in o.words { if " config dparam bwlimit log-file log-file-format ".contains(" ${w.name} ") { argv.push(join_bytes("--${w.name}=", w.value ?? Vec.new())) } }
     if !o.no_detach {
         // Relative paths in the options still count from here.
         try { let _ = Posix.daemon(1, 0)? } catch { e => fail Fault.os(EXIT_IPC, "can't go to the background", e) }
@@ -358,38 +358,42 @@ pub fn run_daemon(o: Options) -> u8
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") } }
     defer std.sys.Signals.close(move watcher) ?? ()
     let stop_fd: i32 = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
-    if !o.log_file.is_empty() { argv.push(join_bytes(b"--log-file=", o.log_file)) }
     let sockopts: Vec<SocketOption> = if o.socket_options.is_empty() { parse_socket_options(config.sockopts)? } else { [s for s in o.socket_options] }
     try {
-        let listener: std.os.Fd = listen_at(address, port, config.backlog)?
-        defer std.os.close(move listener) ?? ()
-        for s in sockopts { std.os.set_option(listener, s.level, s.name, s.value) ?? () }
-        // Whoever knocked may be gone by the time it's their turn.
-        std.os.set_nonblocking(listener)?
+        let doors: Vec<std.os.Fd> = listen_at(address, port, config.backlog, o.family)?
+        defer std.Vec.drain_with(move doors) { move d => std.os.close(move d) ?? () }
+        let batch = std.os.poll_batch(stop_fd, std.os.POLLIN)
+        for k in 0..doors.len() {
+            for s in sockopts { std.os.set_option(doors[k], s.level, s.name, s.value) ?? () }
+            // Whoever knocked may be gone by the time it's their turn.
+            std.os.set_nonblocking(doors[k])?
+            batch.items[k + 1] = std.os.PollFd { fd: doors[k].borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+        }
         log.keep("rsyncd version $VERSION starting, listening on port $port")
         std.os.write_stderr("brsync: listening on ${if address == "" { "every address" } else { address }} port $port\n")
         loop {
             let status = std.sys.SpawnStatus { value: 0 }
             // Collect the sessions that ended meanwhile (WNOHANG).
             while (std.sys.ProcSys.wait(-1, mut status, 1) ?? 0) > 0 {}
-            let batch = std.os.poll_batch_fd(listener.borrow(), std.os.POLLIN)
-            batch.items[1] = std.os.PollFd { fd: stop_fd, events: std.os.POLLIN, revents: 0 }
-            try { let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)? } catch { std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } } }
-            if batch.items[1].revents != 0 { return EXIT_SIGNAL }
-            if batch.items[0].revents == 0 { continue }
-            let peer: std.os.Fd = try { std.os.accept(listener)? } catch {
-                std.os.Errno { code } => {
-                    if code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.EAGAIN { continue }
-                    fail std.os.Errno { code }
-                },
+            for k in 0..doors.len() + 1 { batch.items[k].revents = 0 }
+            try { let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(doors.len() + 1), -1)? } catch { std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } } }
+            if batch.items[0].revents != 0 { return EXIT_SIGNAL }
+            for k in 0..doors.len() {
+                if batch.items[k + 1].revents == 0 { continue }
+                let peer: std.os.Fd = try { std.os.accept(doors[k])? } catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.EAGAIN { continue }
+                        fail std.os.Errno { code }
+                    },
+                }
+                let raw: i32 = peer.borrow().raw_fd()
+                // Some systems pass that on to the connection.
+                std.os.fcntl_nonblocking(raw, false) ?? ()
+                try { let _ = spawn(argv, raw, raw, Vec.new())? } catch {
+                    std.os.Errno { code } => std.os.write_stderr("brsync: can't start a session: ${std.os.Errno { code }.message()}\n"),
+                }
+                std.os.close(move peer) ?? ()
             }
-            let raw: i32 = peer.borrow().raw_fd()
-            // Some systems pass that on to the connection.
-            std.os.fcntl_nonblocking(raw, false) ?? ()
-            try { let _ = spawn(argv, raw, raw, Vec.new())? } catch {
-                std.os.Errno { code } => std.os.write_stderr("brsync: can't start a session: ${std.os.Errno { code }.message()}\n"),
-            }
-            std.os.close(move peer) ?? ()
         }
     } catch {
         std.os.Errno { code } => {
@@ -410,13 +414,26 @@ priv fn become_daemon_user(config: DaemonConfig) needs { Posix, Accounts, std.sy
     try { become_member(uid, groups)? } catch { e => fail Fault.os(EXIT_SYNTAX, "the daemon can't become $user", e) }
 }
 
-/// Listens on one address, or on all of them: with a single IPv6 socket for both families where
-/// there's IPv6.
-priv fn listen_at(address: str, port: u16, backlog: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    if address != "" {
-        let at: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(address, port)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
-        return std.os.tcp_listen_with(at, std.sys.ListenOptions { backlog })?
+/// Listens on what `address` stands for, or on every address there is: with a single IPv6 socket for both families where
+/// there's IPv6 and `family` doesn't ask for one.
+priv fn listen_at(address: str, port: u16, backlog: i32, family: Option<std.sys.IpFamily>) -> Vec<std.os.Fd> needs { std.os.Libc, std.sys.Dns } fails { std.os.Errno } {
+    let doors: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    errdefer std.Vec.drain_with(move doors) { move d => std.os.close(move d) ?? () }
+    if address == "" { doors.push_linear(listen_everywhere(port, backlog, family)?); return move doors }
+    // A name can have several.
+    let code: i32 = std.os.EADDRNOTAVAIL
+    for a in std.sys.Dns.resolve(address) ?? Vec.new() {
+        let at: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(a, port)? } catch { std.Malformed { .. } => continue }
+        if doors.len() == 15 || (family is .Some(f) && (f is .V6) != a.contains(":")) { continue }
+        try { doors.push_linear(std.os.tcp_listen_with(at, std.sys.ListenOptions { backlog })?) } catch { e => code = e.code }
     }
+    if doors.is_empty() { fail std.os.Errno { code } }
+    move doors
+}
+
+priv fn listen_everywhere(port: u16, backlog: i32, family: Option<std.sys.IpFamily>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if family is .Some(.V4) { return std.os.tcp_listen_with(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions { backlog })? }
+    if family is .Some(.V6) { return std.os.tcp_listen_with(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions { backlog, v6_only: .Some(true) })? }
     try { std.os.tcp_listen_with(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions { backlog, v6_only: .Some(false) })? } catch {
         std.os.Errno { code } => {
             if code == std.os.EADDRINUSE || code == std.os.EACCES { fail std.os.Errno { code } }
@@ -600,7 +617,7 @@ priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<
     let hidden: Vec<Rule> = v.module.hidden(vars)?
     if own.log_file.is_empty() && v.module.log_file != daemon_log { c.log.switch_to(fill_in(v.module.log_file, vars)) }
     c.log.visit = Visit { address: v.visitor.address.clone(), host: if v.module.reverse_lookup { v.visitor.name.clone() } else { NOBODY_LOOKED }, module: v.module.name.clone(), path: as_text(path), user: v.user.clone() }
-    c.log.file_format = if v.module.logs_files { v.module.log_format.clone() } else { "" }
+    c.log.file_format = if own.log_file_format is .Some(f) { f.clone() } else if v.module.logs_files { v.module.log_format.clone() } else { "" }
     // Whoever is to serve has to be found while there are files that say who's who.
     let member: Option<(u32, Vec<u32>)> = try { v.module.member(vars)? } catch {
         Fault { message, .. } => {
@@ -666,6 +683,7 @@ priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<
     o.server = true
     o.sums_offered = own.sums_offered.clone()
     o.zips_offered = own.zips_offered.clone()
+    if own.bwlimit > 0 && (o.bwlimit == 0 || o.bwlimit > own.bwlimit) { o.bwlimit = own.bwlimit }
     if munge { try { check_munging()? } catch { e => { refusal = .Some(e) } } }
     if refusal.is_none() { refusal = v.refusal(o, converts) }
     if before.is_some() || converter.is_some() {

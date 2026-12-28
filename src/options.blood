@@ -88,6 +88,8 @@ pub struct Options {
     /// Chosen by the user instead of negotiated.
     pub zip_choice: Option<Zip>
     /// What to offer when nobody chooses, if not the usual.
+    /// Global settings that a daemon was started with.
+    pub dparams: Vec<str>
     pub sums_offered: str
     pub zips_offered: str
     pub sum_choice: Option<SumChoice>
@@ -270,7 +272,7 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: .None,
-        zip_choice: .None, sums_offered: "", zips_offered: "", sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
+        zip_choice: .None, dparams: Vec.new(), sums_offered: "", zips_offered: "", sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
         munge_links: false, tame_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
@@ -417,7 +419,7 @@ How to transfer
       --old-args           let it split and expand paths; twice, options too
       --iconv=LOCAL,REMOTE  convert file names between character sets; "." is the
                            locale's
-      --protocol=N         speak an older protocol (27 to 31)
+      --protocol=N         speak an older protocol (27 to 33)
       --port=PORT          daemon port
       --sockopts=OPTIONS   set options such as SO_SNDBUF=65536 on a daemon connection
   -4, --ipv4               only connect over IPv4
@@ -930,7 +932,71 @@ pub struct Word {
 pub fn Options.uses_batch(o: Options) -> bool { !o.write_batch.is_empty() || !o.read_batch.is_empty() || o.only_batch }
 
 /// Reads the arguments after the program's name.
-pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc, Posix } fails { Fault } { Options.parse_from(args, false)? }
+pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc, Posix } fails { Fault } {
+    for a in args { if std.bytes.eq(a, b"--") { break }; if std.bytes.eq(a, b"--daemon") { return Options.parse_for_daemon(args)? } }
+    Options.parse_from(args, false)?
+}
+
+pub const DAEMON_HELP: str = """
+Usage: brsync --daemon [OPTION]...
+
+      --config=FILE        the settings, instead of /etc/rsyncd.conf
+  -M, --dparam=NAME=VALUE  a global setting that goes over the one in the file
+      --address=ADDRESS    listen on this address only
+      --port=PORT          instead of 873
+  -4, --ipv4               only listen on IPv4
+  -6, --ipv6               only listen on IPv6
+      --sockopts=OPTIONS   options for the socket
+      --bwlimit=RATE       KiB per second at most for each client
+      --no-detach          stay in the foreground
+      --log-file=FILE      instead of the one in the settings
+      --log-file-format=FORMAT  record each file like this
+  -v, --verbose            say more
+  -h, --help               this text
+
+With a connection as its standard input, as inetd gives it, the daemon serves
+that one and ends.
+
+"""
+
+/// A daemon has options of its own. What a copy is like is up to its clients.
+priv fn Options.parse_for_daemon(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc, Posix } fails { Fault } {
+    let o = Options.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: Vec<u8> = args[i].clone()
+        i += 1
+        if arg.len() < 2 || arg[0] != '-' { o.paths.push(move arg); continue }
+        let long: bool = arg[1] == '-'
+        let eq: u64 = if long { std.bytes.find_byte(arg, 0, arg.len(), '=') } else { arg.len() }
+        let at: u64 = 1
+        while at < eq {
+            let letter: str = if long { "" } else { as_text(arg[at..at + 1]) }
+            let name: str = if long { as_text(arg[2..eq]) } else {
+                match letter { "M" => "dparam", "4" => "ipv4", "6" => "ipv6", "v" => "verbose", "h" => "help", _ => "" }
+            }
+            at = if long { eq } else { at + 1 }
+            if " daemon server detach no-detach ipv4 ipv6 verbose no-verbose help ".contains(" $name ") {
+                if eq < arg.len() { fail Fault.new(EXIT_SYNTAX, "--$name takes no value") }
+                if name == "help" { o.help_on = DAEMON_HELP }
+                let _ = o.set_flag(if name.starts_with("no-") { name[3..name.len()].clone() } else { name.clone() }, !name.starts_with("no-"))
+                continue
+            }
+            if !" config dparam address port sockopts bwlimit log-file log-file-format ".contains(" $name ") {
+                fail Fault.new(EXIT_SYNTAX, "unknown option for a daemon: ${if long { as_text(arg) } else { "-$letter" }} (brsync --daemon --help lists them)")
+            }
+            let value: Vec<u8> = []
+            if long && eq < arg.len() { value.push_bytes(arg[eq + 1..arg.len()]) } else if !long && at < arg.len() { value.push_bytes(arg[at..arg.len()]) } else if i < args.len() {
+                value.push_bytes(args[i])
+                i += 1
+            } else { fail Fault.new(EXIT_SYNTAX, "--$name needs a value") }
+            if name == "dparam" { o.dparams.push(as_text(value)) } else { o.set_value(name, value)? }
+            o.words.push(Word { name, flags: Vec.new(), value: .Some(move value) })
+            break
+        }
+    }
+    o
+}
 
 /// Arguments from a daemon's client are `confined`: they can't name files to read, nor
 /// anything outside the module.

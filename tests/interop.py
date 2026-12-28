@@ -1803,6 +1803,24 @@ echo "out of $1"; exit ${{2:-0}}
             c, _ = s.accept(); p = subprocess.Popen([program, "--daemon", f"--config={conf}"], stdin=c, stdout=c, stderr=subprocess.DEVNULL); c.close(); p.wait(timeout=30)
         t = threading.Thread(target=serve); t.start(); seen[program] = pull(ref, port); t.join(); s.close()
     same("started by inetd", seen)
+    # What the command line of a daemon does. The first one of each pair is the port, if it moves.
+    spare = random.randint(20000, 32000)
+    for args in (["--dparam=port={spare}"], ["-M", "port = {spare}"], ["--port={spare}"], ["-Mread only=no", "--dparam=comment=x"], ["-M", "path=/nowhere"], ["-M", "nonsense=1"], ["-M", "port"], ["-Mhosts deny=*"], ["-4"], ["-6"], ["--ipv4", "--address=127.0.0.1"], ["--address=localhost"],
+                 ["--bwlimit=100"], ["--bwlimit=x"], ["-v"], ["-a"], ["-q"], ["--delete"], ["--no-verbose"], ["--port"], ["--log-file-format=%n is %l"], ["--sockopts=SO_RCVBUF=65536"], ["extra"]):
+        seen = {}
+        for program in (ref, ours):
+            fresh(); write(f"{w}/m/big", noise(150_000)); conf, port = configure(program, "use chroot = no\nlog file = {tmp}/log.service\n[m]\npath = {w}/m\n[n]\npath = {w}/m\nhosts deny =\ncomment = own\n"); s = open(conf).read().replace("address = 127.0.0.1\n", ""); write(conf, s); write(f"{ctx.tmp}/log.service", "")
+            words = [a.replace("{spare}", str(spare)).replace("{tmp}", ctx.tmp) for a in args]; there = spare if str(spare) in " ".join(words) else port
+            d = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}", *words], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                until(lambda: d.poll() is not None or any(socket.socket(f).connect_ex((h, there)) == 0 for f, h in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")))); got = [d.poll() is None]
+                for host in ("127.0.0.1", "[::1]"):
+                    begun = time.time(); p = subprocess.run([ref, "-rt", f"rsync://{host}:{there}/m/", f"{w}/o/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=30)
+                    got += [p.returncode == 0, time.time() - begun > 0.8]
+                got.append(subprocess.run([ref, f"rsync://127.0.0.1:{there}/"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=30).stdout); got.append(subprocess.run([ref, "-r", f"{w}/x/", f"rsync://127.0.0.1:{there}/n/"], stderr=subprocess.DEVNULL, timeout=30).returncode == 0)
+            finally: d.terminate(); d.wait()
+            time.sleep(0.05); seen[program] = got, sorted(l.split("] ")[1] for l in open(f"{ctx.tmp}/log.service") if re.search(r" is \d+$", l))
+        same(f"a daemon with {' '.join(args)}", seen)
     v2 = b"\r\n\r\n\0\r\nQUIT\n"; four = v2 + b"\x21\x11\0\x0c" + bytes([10, 1, 2, 3, 10, 0, 0, 1, 4, 87, 3, 105]); six = v2 + b"\x21\x21\0\x24" + socket.inet_pton(socket.AF_INET6, "2001:db8::7") + bytes(16) + b"\4\x57\3\x69"
     for title, module, head in (("a first version", "four", b"PROXY TCP4 10.1.2.3 10.0.0.1 1111 873\r\n"), ("another address", "four", b"PROXY TCP4 10.1.2.4 10.0.0.1 1111 873\r\n"), ("a first version, IPv6", "six", b"PROXY TCP6 2001:db8::7 ::1 1111 873\r\n"),
                                 ("a second version", "four", four), ("a second version, IPv6", "six", six), ("a second version, wrong module", "six", four), ("its own connection", "local", v2 + b"\x20\0\0\0"),

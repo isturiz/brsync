@@ -65,3 +65,14 @@ test "the format decides whether changes are itemized" {
         for bad in ["--out-format=%C", "--outbuf=X", "--stderr=x", "--stop-after=0", "--info=x", "--debug=x", "--max-alloc=100", "--compress-threads=x"] { assert (try parsed("-a $bad a b")).is_err() }
     }
 }
+
+test "a daemon has options of its own" {
+    provide { std.os.Libc, Posix } {
+        let words: fn(str) -> Vec<Vec<u8>> = { t => [std.bytes.of_str(w) for w in t.split(" ")] }
+        let o: Options = Options.parse(words("--daemon --no-detach -v4Mport=99 --dparam comment=x --bwlimit=10 --log-file=/l"))?
+        assert o.daemon && o.no_detach && o.family.is_some() && o.dparams == ["port=99", "comment=x"] && o.bwlimit == 10240 && as_text(o.log_file) == "/l"
+        for bad in ["--daemon -a", "--daemon --delete", "--daemon -vq", "--daemon --port", "--daemon --detach=1"] { assert (try Options.parse(words(bad))).is_err() }
+        // After "--" it's a file like any other.
+        assert !Options.parse(words("-r -- --daemon x"))?.daemon
+    }
+}
