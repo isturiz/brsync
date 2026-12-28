@@ -32,7 +32,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     for base in w.bases {
         let opened: Result<Tree, std.os.Errno> = if o.confined { try Tree.open_confined(base) } else { try Tree.open(base) }
         match move opened {
-            .Ok(t) => { t.follow = o.copy_links; trees.push_linear(move t) },
+            .Ok(t) => { t.follow = o.follows_links(); trees.push_linear(move t) },
             // The walk already complained, and no entry has this base.
             .Err(_) => trees.push_linear(try { Tree.open(b".")? } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't open the current directory", e) }),
         }
@@ -74,7 +74,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         let sums: Sums = read_sums(mut c, seeding.kind.len(), !(append is .Off))?
         let trouble: i32 = try {
             let dir = trees[e.root].parent(e.name)?
-            let nofollow: i32 = if o.copy_links { 0 } else { std.os.o_nofollow() }
+            let nofollow: i32 = if o.follows_links() { 0 } else { std.os.o_nofollow() }
             let fd: std.os.Fd = dir.open_at_bytes(leaf_of(e.name), O_RDONLY | nofollow | cloexec_flag() | nonblock_flag(), 0)?
             defer std.os.close(move fd) ?? ()
             let m = Meta.from_stat(fd.fstat()?)

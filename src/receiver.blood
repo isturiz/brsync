@@ -29,6 +29,8 @@ pub struct Receiver {
     dirs: Vec<DirFix>
     /// Every name in the list. The other side chose them, hence the keyed hash.
     names: std.SecureMap<Vec<u8>, bool>
+    /// Symlinks to directories that `--keep-dirlinks` can neither follow nor replace.
+    blocked: Vec<Vec<u8>>
     /// What excluded files to spare when deleting.
     filter: Filter
     backup_root: Vec<u8>
@@ -65,7 +67,13 @@ priv enum Basis {
 priv struct Sibling { name: Vec<u8>, size: i64, mtime: i64 }
 
 @derive(Copy)
-priv struct DirFix { index: u64, mode: u32, time: bool }
+priv struct DirFix {
+    index: u64
+    mode: u32
+    time: bool
+    /// Really a symlink to one, kept by `--keep-dirlinks`.
+    linked: bool
+}
 
 /// How far reading and writing one file got.
 @derive(Copy, Eq, Show)
@@ -97,6 +105,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if !o.wanted.is_empty() { refuse_uninvited(mut c, o, mut list)? }
     sort_list(mut list, c.protocol)
     if c.protocol < 30 { spread_content(mut list) }
+    if o.prune_empty { prune_empty_dirs(o, mut list) }
     count_totals(list, mut totals)
     if list.is_empty() && !c.is_server { return }
 
@@ -108,12 +117,13 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         list, xattrs: std.mem.replace(mut got.xattrs, XattrStore.new()), seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
-        names, filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
+        names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
         seen_dir: .None, seen: Vec.new(), removed: 0, delete_refused: false, salt: random_number()?,
     }
     r.asked = std.Vec.filled(count, false)
     let tree: Tree = r.open_destination(mut c, o, dest)?
+    tree.follow_inside = o.keep_dirlinks
     defer Tree.close(move tree)
     let others: Vec<Tree> = Vec.new_linear<Tree>()
     defer std.Vec.drain_with(move others) { move t => Tree.close(move t) }
@@ -187,6 +197,22 @@ priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { 
         if !excluded && was_asked_for(o.wanted, e.name, o.relative) { continue }
         c.complain("refusing \"${shown(e.name)}\": the server sent it although ${if excluded { "it's excluded" } else { "nobody asked for it" }}")?
         list[i].skipped = true
+    }
+}
+
+/// Leaves out the directories that hold no files, however deep, except the ones a rule protects.
+/// In the sorted list a directory comes before what is in it.
+priv fn prune_empty_dirs(o: Options, mut list: Vec<Entry>) {
+    let filled: std.Set<Vec<u8>> = std.Set.new()
+    let i: u64 = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].skipped || list[i].is_root() { continue }
+        if is_dir(list[i].mode) && !filled.contains(list[i].name) && !o.filter.excludes(list[i].name, true, .Receiving) {
+            list[i].skipped = true
+            continue
+        }
+        let _ = filled.insert(parent_of(list[i].name).to_vec())
     }
 }
 
@@ -439,7 +465,22 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
         return
     }
-    if is_dir(mode) { return r.make_dir(mut c, o, mut tree, i, path, there)? }
+    for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
+    if mode == 0 { return r.delete_missing(mut c, o, mut tree, path, there)? }
+    if is_dir(mode) {
+        if there is .Some(m) && is_link(m.mode) {
+            let behind: Option<Meta> = tree.linked_dir(path)
+            if behind.is_some() { return r.make_dir(mut c, o, mut tree, i, path, behind, true)? }
+            let elsewhere: Option<Meta> = if o.keep_dirlinks { try { tree.stat_through(path)? } catch { std.os.Errno { .. } => .None } } else { .None }
+            if elsewhere is .Some(d) && is_dir(d.mode) {
+                // The user wants this symlink kept, and following it would leave the destination.
+                c.complain("\"${shown(path)}\" is a symlink that leads out of the destination: skipping what goes inside")?
+                r.blocked.push(path)
+                return
+            }
+        }
+        return r.make_dir(mut c, o, mut tree, i, path, there, false)?
+    }
     if r.list[i].hard is .Some(group) {
         if r.leaders.lookup(group).is_some() {
             // Another name of a file handled before. It may still be on its way.
@@ -561,7 +602,7 @@ priv fn Receiver.announce(mut r: Receiver, mut c: Conn, o: Options, i: u64, flag
     }
 }
 
-priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, move there: Option<Meta>)
+priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, move there: Option<Meta>, linked: bool)
     needs { std.os.Libc, Posix, XattrSys } fails { Fault }
 {
     if there is .Some(m) && !is_dir(m.mode) {
@@ -580,8 +621,8 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             // Work inside needs the owner's permissions, whatever the final ones are.
             let open_mode: u32 = wanted | (if r.root { 0 } else { 0o700 })
             try {
-                let dir = tree.parent(path)?
-                let leaf: Vec<u8> = if e.is_root() { b".".to_vec() } else { leaf_of(path).to_vec() }
+                let dir = if linked { tree.dir(path)? } else { tree.parent(path)? }
+                let leaf: Vec<u8> = if linked || e.is_root() { b".".to_vec() } else { leaf_of(path).to_vec() }
                 change_owner(dir, leaf, e, flags)?
                 if open_mode != m.mode & 0o7777 { set_mode(dir, leaf, open_mode)? }
             } catch {
@@ -606,7 +647,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             },
         }
     }
-    if !o.dry_run { r.dirs.push(DirFix { index: i, mode: wanted, time: keeps_time(o, e.mode) }) }
+    if !o.dry_run { r.dirs.push(DirFix { index: i, mode: wanted, time: keeps_time(o, e.mode), linked }) }
 }
 
 /// The ownership flags for something this process just made.
@@ -1240,6 +1281,17 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     }
 }
 
+/// Deletes what was copied from a source that is gone, for `--delete-missing-args`.
+priv fn Receiver.delete_missing(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, path: Vec<u8>, there: Option<Meta>) needs { std.os.Libc } fails { Fault } {
+    let .Some(m) = there else { return }
+    if !(o.missing is .Delete) { return }
+    if is_dir(m.mode) && !o.force && o.delete is .Never {
+        let inside: Vec<DirItem> = try { list_names(tree.dir(path)?)? } catch { std.os.Errno { .. } => Vec.new() }
+        if !inside.is_empty() { return c.inform("cannot delete non-empty directory: ${shown(path)}")? }
+    }
+    let _ = r.remove(mut c, o, mut tree, path, m, true)?
+}
+
 /// Removes something of another type that's in the way.
 priv fn Receiver.clear_way(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc } fails { Fault } {
     if o.dry_run { return true }
@@ -1393,9 +1445,9 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
     for d in fixes {
         let e: Entry = r.list[d.index]
         try {
-            let m: Meta = tree.stat(e.name)? ?? continue
-            let dir = tree.parent(e.name)?
-            let leaf: Vec<u8> = if e.is_root() { b".".to_vec() } else { leaf_of(e.name).to_vec() }
+            let m: Meta = (if d.linked { tree.linked_dir(e.name) } else { tree.stat(e.name)? }) ?? continue
+            let dir = if d.linked { tree.dir(e.name)? } else { tree.parent(e.name)? }
+            let leaf: Vec<u8> = if d.linked || e.is_root() { b".".to_vec() } else { leaf_of(e.name).to_vec() }
             if m.mode & 0o7777 != d.mode { set_mode(dir, leaf, d.mode)? }
             if d.time && (m.mtime != e.mtime || m.nsec != e.nsec) { set_mtime(dir, leaf, e.mtime, e.nsec)? }
         } catch {

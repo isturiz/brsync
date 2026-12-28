@@ -28,8 +28,8 @@ pub struct Rule {
     pub for_receiver: bool
     /// Doesn't keep a directory alive that is being deleted.
     pub perishable: bool
-    /// One of the patterns of `-C`: perishable only where the protocol knows what that is.
-    pub from_cvs: bool
+    /// Not the user's own: perishable only where the protocol knows what that is.
+    pub lenient: bool
     /// Matches the path from the root of the file system.
     pub absolute: bool
     /// Stands for the rules of a file in each directory: `Filter.merges[merge]`.
@@ -74,7 +74,7 @@ pub fn Rule.new(include: bool, text: [u8]) -> Rule {
     let deep: bool = std.bytes.find(pattern, 0, pattern.len(), b"**") < pattern.len()
     Rule {
         include, pattern, anchored, dir_only, whole_tree,
-        negated: false, for_sender: true, for_receiver: true, perishable: false, from_cvs: false, absolute: false,
+        negated: false, for_sender: true, for_receiver: true, perishable: false, lenient: false, absolute: false,
         merge: .None, implied: false, strip: Vec.new(), lead: Vec.new(), has_slash: slash, has_deep: deep,
     }
 }

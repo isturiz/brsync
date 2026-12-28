@@ -337,7 +337,7 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     if refusal == "" {
         if o.sender && module.write_only { refusal = "module ${module.name} is write only" }
         else if !o.sender && module.read_only { refusal = "module ${module.name} is read only" }
-        else if o.copy_links { refusal = "this daemon doesn't follow symlinks (--copy-links)" }
+        else if o.follows_links() { refusal = "this daemon doesn't follow symlinks" }
         else if o.daemon { refusal = "a daemon doesn't start another" }
     }
     // The first path is ".", as for any server. The others start with the module's name.

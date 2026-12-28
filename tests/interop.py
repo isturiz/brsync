@@ -566,6 +566,91 @@ def cvs_rules(s, d): cvs_exclude(s, d)
 def bad_filter_file(s, d): write(f"{s}/f"); write(f"{s}/.r", "nonsense\n")
 
 
+# ---- symlinks followed or kept, empty directories, sources that aren't there
+
+def linked(s, d):
+    write(f"{s}/real/f", "f"); write(f"{s}/real/sub/g", "g"); write(f"{s}/../out/o", "out"); write(f"{s}/../out/od/p", "p")
+    for n, t in (("dl", "real"), ("fl", "real/f"), ("uf", "../out/o"), ("ud", "../out/od"), ("bad", "nowhere"), ("real/uf2", "../../out/o")): os.symlink(t, f"{s}/{n}")
+
+@scenario("-a --copy-unsafe-links", protocols=True)
+def copy_unsafe_links(s, d): linked(s, d)
+
+@scenario("-a --copy-unsafe-links", itemize=False)
+def copy_unsafe_dangling(s, d): linked(s, d); os.symlink("../out/none", f"{s}/ubad")
+
+@scenario("-a --copy-unsafe-links")
+def copy_unsafe_arguments(s, d): linked(s, d)
+copy_unsafe_arguments.sources = lambda s: [f"{s}/ud", f"{s}/uf", f"{s}/dl"]
+
+@scenario("-ak", protocols=True)
+def copy_dirlinks(s, d): linked(s, d)
+
+@scenario("-a -k --copy-unsafe-links --safe-links")
+def copy_dirlinks_and_unsafe(s, d): linked(s, d)
+
+@scenario("-aL", itemize=False)
+def link_loop(s, d): write(f"{s}/a/f"); os.symlink(".", f"{s}/a/loop"); os.symlink("self", f"{s}/self")
+
+@scenario("-ak", itemize=False)
+def dirlink_loop(s, d): write(f"{s}/f"); os.symlink(".", f"{s}/loop")
+
+@scenario("-aL --exclude=bad")
+def excluded_dangling_link(s, d): write(f"{s}/f"); os.symlink("nope", f"{s}/bad")
+
+@scenario("-aK", protocols=True)
+def keep_dirlinks(s, d):
+    write(f"{s}/real/f", "f"); write(f"{s}/real/sub/g", "g"); write(f"{s}/two/x"); write(f"{s}/three/y"); write(f"{s}/four/z")
+    write(f"{d}/inner/old"); write(f"{d}/deep/er/f", "old", T0 - 1); os.symlink("inner", f"{d}/real"); os.symlink("real/../deep/er", f"{d}/two"); os.symlink("gone", f"{d}/three"); os.symlink("inner/old", f"{d}/four")
+# Stock rsync gives the time of such a directory to the symlink. brsync gives it to the directory.
+keep_dirlinks.no_dir_times = keep_dirlinks.no_link_times = True
+
+@scenario("-aK --delete")
+def keep_dirlinks_delete(s, d): write(f"{s}/a/f"); write(f"{s}/z/f"); write(f"{d}/z/extra"); os.symlink("z", f"{d}/a")
+keep_dirlinks_delete.no_dir_times = keep_dirlinks_delete.no_link_times = True
+
+@scenario("-aK", itemize=False)
+def keep_dirlinks_outside(s, d):
+    write(f"{s}/up/f"); write(f"{s}/abs/f"); write(f"{s}/fine"); write(f"{d}/../outside/x"); os.symlink("../outside", f"{d}/up"); os.symlink(os.path.realpath(f"{d}/../outside"), f"{d}/abs")
+keep_dirlinks_outside.no_dir_times = keep_dirlinks_outside.no_link_times = True
+
+def hollow(s, d):
+    os.makedirs(f"{s}/e1/e2"); os.makedirs(f"{s}/keep/me"); write(f"{s}/full/f"); write(f"{s}/skip/a.o"); os.makedirs(f"{d}/e1/e2"); os.makedirs(f"{d}/other")
+
+@scenario("-am", protocols=(29, 30, 31))
+def prune(s, d): hollow(s, d)
+
+@scenario("-am --delete --exclude=*.o")
+def prune_delete(s, d): hollow(s, d)
+
+@scenario(["-am", "--delete", "--filter=P me/", "--filter=P e2/"])
+def prune_protected(s, d): hollow(s, d)
+
+@scenario("-am --min-size=1")
+def prune_by_size(s, d): hollow(s, d)
+
+def vanished(s, d): write(f"{s}/f", "f"); write(f"{d}/gone/x/y"); write(f"{d}/old"); os.makedirs(f"{d}/g2")
+missing_args = lambda s: [f"{s}/{n}" for n in ("f", "old", "gone", "never", "g2")]
+
+@scenario("-a --ignore-missing-args", protocols=True)
+def ignore_missing(s, d): vanished(s, d)
+ignore_missing.sources = missing_args
+
+@scenario("-a --delete-missing-args", protocols=True)
+def delete_missing(s, d): vanished(s, d)
+delete_missing.sources = missing_args
+
+@scenario("-a --delete-missing-args --force")
+def delete_missing_force(s, d): vanished(s, d)
+delete_missing_force.sources = missing_args
+
+@scenario("-an --delete-missing-args")
+def delete_missing_dry(s, d): vanished(s, d)
+delete_missing_dry.sources = missing_args
+
+@scenario("-a --delete --partial-dir=.part")
+def partial_dir_left_behind(s, d): write(f"{s}/f"); write(f"{d}/gone/.part/half"); write(f"{d}/kept/x"); write(f"{s}/kept/x"); write(f"{d}/kept/.part/half")
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -764,9 +849,14 @@ OPENRSYNC_DIFFERS = {
     "one_level": "changes directory times", "remove_source": "leaves directories' links",
     "link_dest": "links files whose mode differs", "link_dest_over_files": "the same", "link_dest_twice": "fails an assertion",
     "compare_dest": "copies symlinks it could leave out", "executability": "has its own idea of it", "omit_link_times": "has no such option",
+    "keep_dirlinks": "has no such option", "keep_dirlinks_delete": "the same", "keep_dirlinks_outside": "the same",
     "perishable": "speaks protocol 29, which has none", "cvs_exclude": "deletes what it excludes", "cvs_rules": "the same",
     "absolute_rules": "takes them for relative ones", "merge_file": "reads nested files its own way",
 }
+OPENRSYNC_DIFFERS.update({n: "gives up on symlinks that lead nowhere" for n in ("copy_unsafe_links", "copy_unsafe_dangling", "copy_dirlinks", "copy_dirlinks_and_unsafe", "excluded_dangling_link")})
+OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", "dirlink_loop")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
+OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 

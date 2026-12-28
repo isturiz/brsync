@@ -201,15 +201,26 @@ pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno, Fault } {
     let tree: Tree = if o.confined { Tree.open_confined(s.base)? } else { Tree.open(s.base)? }
     defer Tree.close(move tree)
-    tree.follow = o.copy_links
-    let .Some(meta) = tree.stat(s.name)? else { fail std.os.Errno { code: std.os.ENOENT } }
+    tree.follow = o.follows_links()
+    tree.report_links = true
+    let links: u32 = 0
+    let .Some(meta) = w.find(mut c, o, mut tree, s.name, mut links)? else {
+        if o.missing is .Complain || links > 0 { fail std.os.Errno { code: std.os.ENOENT } }
+        if o.missing is .Delete {
+            // An entry without a type tells the receiver.
+            let gone = Entry.new(s.name.clone(), Meta { mode: 0, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 })
+            gone.root = index
+            w.list.push(move gone)
+        }
+        return
+    }
     // Older receivers make the directories they miss. Newer ones want to be told.
     if o.relative && (o.implied_dirs || c.protocol >= 30) && !std.bytes.eq(s.name, b".") {
         // The directories on the way, without their contents.
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
             let above: Vec<u8> = s.name[0..at].to_vec()
-            if tree.stat(above)? is .Some(m) {
+            if (if o.follows_links() { tree.stat_through(above)? } else { tree.stat(above)? }) is .Some(m) {
                 let e = Entry.new(move above, m)
                 e.root = index
                 e.implied = true
@@ -233,10 +244,14 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     w.list[before].content = descend
     if !descend { return }
 
-    let pending: Vec<Vec<u8>> = [s.name.clone()]
+    // With each directory, how many symlinks lead there.
+    let pending: Vec<(Vec<u8>, u32)> = [(s.name.clone(), links)]
     loop {
-        let dir: Vec<u8> = pending.pop() ?? break
-        let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch {
+        let (dir, hops) = pending.pop() ?? break
+        let names: Vec<DirItem> = try {
+            if hops > most_links() { fail std.os.Errno { code: std.os.ELOOP } }
+            list_names(tree.dir(dir)?)?
+        } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | (if code == std.os.ENOENT { IOERR_VANISHED } else { IOERR_GENERAL })
                 c.complain("opendir \"${shown(dir)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
@@ -246,15 +261,19 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         o.filter.enter(mut tree, dir)?
         for item in names {
             let path: Vec<u8> = join_path(dir, item.name)
-            let found: Option<Meta> = try { tree.stat(path)? } catch {
+            let through: u32 = hops
+            let found: Option<Meta> = try { w.find(mut c, o, mut tree, path, mut through)? } catch {
+                Fault { code, message } => fail Fault { code, message },
                 std.os.Errno { code } => {
+                    // Nobody has to hear about what is excluded anyway.
+                    if o.filter.excludes(path, false, .Sending) || o.filter.excludes(path, true, .Sending) { continue }
                     w.io_error = w.io_error | IOERR_GENERAL
                     c.complain("readlink_stat(\"${shown(path)}\") failed: ${std.os.Errno { code }.message()} ($code)")?
                     continue
                 },
             }
             let .Some(m) = found else {
-                if o.copy_links {
+                if through > hops && !o.filter.excludes(path, false, .Sending) && !o.filter.excludes(path, true, .Sending) {
                     w.io_error = w.io_error | IOERR_GENERAL
                     c.complain("symlink has no referent: \"${shown(path)}\"")?
                 }
@@ -266,10 +285,37 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
             w.add(mut c, o, mut tree, path, m, index, kind)?
             if into && w.list.len() > at {
                 w.list[at].content = true
-                pending.push(move path)
+                pending.push((move path, through))
             }
         }
     }
+}
+
+/// A directory behind more symlinks than this isn't opened: they must go in circles. The system
+/// stops there too when it follows them all by itself.
+priv fn most_links() -> u32 { if std.os.macos() { 32 } else { 40 } }
+
+/// What is at `path`, or behind it if it's a symlink the options say to follow. `links` counts
+/// the ones followed, so it grows when `.None` means a symlink that leads nowhere.
+priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], mut links: u32) -> Option<Meta>
+    needs { std.os.Libc, Posix } fails { std.os.Errno, Fault }
+{
+    let _ = w.io_error
+    let .Some(m) = tree.stat(path)? else { return .None }
+    if !is_link(m.mode) || !o.follows_links() { return .Some(m) }
+    let follow: bool = o.copy_links
+    if !follow && o.copy_unsafe_links {
+        let target: Vec<u8> = read_link(tree.parent(path)?, leaf_of(path))?
+        follow = is_unsafe_link(path, target)
+        if follow && o.verbose > 0 { c.inform("copying unsafe symlink \"${shown(path)}\" -> \"${shown(target)}\"")? }
+    }
+    if !follow {
+        let there: Option<Meta> = if o.copy_dirlinks { try { tree.stat_through(path)? } catch { std.os.Errno { .. } => .None } } else { .None }
+        if there is .Some(d) && is_dir(d.mode) { follow = true } else { return .Some(m) }
+    }
+    links += 1
+    if links > most_links() + 1 { fail std.os.Errno { code: std.os.ELOOP } }
+    tree.stat_through(path)?
 }
 
 /// Adds one file, unless the options leave its type out.

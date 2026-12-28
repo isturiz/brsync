@@ -248,15 +248,19 @@ pub linear struct Tree {
     priv root: std.os.DirFd
     priv names: Vec<Vec<u8>>
     priv dirs: Vec<std.os.DirFd>
-    /// Walk through symlinks after all, for `--copy-links`.
+    /// Walk through symlinks after all, for `--copy-links` and its relatives.
     pub follow: bool
+    /// While walking through them, still report a symlink as one.
+    pub report_links: bool
+    /// Walk through the ones that stay below the root, for `--keep-dirlinks`.
+    pub follow_inside: bool
 }
 
 /// Opens `path`, which may itself be a symlink to a directory.
 pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let here: [u8] = b"."
     let root: std.os.DirFd = std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false }
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
 }
 
 /// Opens `path` below the current directory, refusing symlinks on the way.
@@ -264,11 +268,11 @@ pub fn Tree.open_confined(path: [u8]) -> Tree needs { std.os.Libc } fails { std.
     let here = Tree.open(b".")?
     defer Tree.close(move here)
     let root: std.os.DirFd = here.dir(path)?.open_dir_at_bytes(b".")?
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false }
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
 }
 
 pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
-    let Tree { root, names: _, dirs, follow: _ } = move t
+    let Tree { root, names: _, dirs, follow: _, report_links: _, follow_inside: _ } = move t
     std.os.DirFd.close_quiet(move root)
     std.Vec.drain_with(move dirs) { move d => std.os.DirFd.close_quiet(move d) }
 }
@@ -277,6 +281,51 @@ pub fn Tree.root_dir(t: Tree) -> std.os.BorrowedDirFd from { t } { t.root.borrow
 
 /// Opens the directory `path` (relative, `.` for the root) and lends it.
 pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
+    if t.follow_inside {
+        let real: Vec<u8> = t.resolve(path)?
+        return t.walk(real)?
+    }
+    t.walk(path)?
+}
+
+/// Replaces the symlinks in `path` with where they lead. One that leads out of the tree, or
+/// starts at the root of the file system, fails as a loop would.
+priv fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let done: Vec<u8> = []
+    let rest: Vec<u8> = path.to_vec()
+    let hops: u64 = 0
+    loop {
+        let start: u64 = 0
+        while start < rest.len() && rest[start] == '/' { start += 1 }
+        if start == rest.len() { return done }
+        let end: u64 = std.bytes.find_byte(rest, start, rest.len(), '/')
+        let part: Vec<u8> = rest[start..end].to_vec()
+        rest = rest[end..rest.len()].to_vec()
+        if std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") {
+            if done.is_empty() { fail std.os.Errno { code: std.os.ELOOP } }
+            done = parent_of(done).to_vec()
+            continue
+        }
+        let target: Vec<u8> = std.Vec.filled(4096, 0u8)
+        let len: u64 = try {
+            let name: str = std.text.from_utf8_slice(part)?
+            t.walk(done)?.readlinkat(name, mut target)?
+        } catch {
+            // Not a symlink. Or not there, which opening it will say.
+            std.os.Errno { .. } | std.Malformed { .. } => 0,
+        }
+        if len == 0 {
+            done = if done.is_empty() { move part } else { join_path(done, part) }
+            continue
+        }
+        hops += 1
+        if hops > 40 || target[0] == '/' { fail std.os.Errno { code: std.os.ELOOP } }
+        rest = join_bytes(target[0..len], rest)
+    }
+}
+
+priv fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
     let depth: u64 = 0
     let at: u64 = 0
     while at < path.len() {
@@ -326,7 +375,7 @@ pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } 
             t.root.fstatat_bytes(b".", 0)?
         } else {
             let dir = t.parent(path)?
-            dir.fstatat_bytes(leaf_of(path), if t.follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+            dir.fstatat_bytes(leaf_of(path), if t.follow && !t.report_links { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
         }
     } catch {
         std.os.Errno { code } => {
@@ -335,6 +384,23 @@ pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } 
         },
     }
     .Some(Meta.from_stat(st))
+}
+
+/// What is at the end of the symlink `path`. `.None` when it leads nowhere.
+pub fn Tree.stat_through(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } fails { std.os.Errno } {
+    let st: std.sys.CStat = try { t.parent(path)?.fstatat_bytes(leaf_of(path), 0)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(Meta.from_stat(st))
+}
+
+/// The directory `path`, if a symlink that stays in the tree leads to one.
+pub fn Tree.linked_dir(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } {
+    if !t.follow_inside { return .None }
+    try { .Some(Meta.from_stat(t.dir(path)?.fstatat_bytes(b".", 0)?)) } catch { std.os.Errno { .. } => .None }
 }
 
 pub struct DirItem { pub name: Vec<u8>, pub kind: u8 }

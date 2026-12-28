@@ -163,7 +163,7 @@ pub fn Filter.add_cvs(mut f: Filter, own: Vec<Vec<u8>>, perishable: bool) {
     for p in patterns {
         let rule = Rule.new(false, p)
         rule.perishable = perishable
-        rule.from_cvs = true
+        rule.lenient = true
         f.rules.push(move rule)
     }
 }

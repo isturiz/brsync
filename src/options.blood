@@ -37,6 +37,9 @@ pub enum AltUse {
     Link,
 }
 
+@derive(Copy, Eq, Show)
+pub enum Missing { Complain, Ignore, Delete }
+
 pub struct Options {
     pub verbose: u32
     pub quiet: bool
@@ -45,6 +48,12 @@ pub struct Options {
     pub relative: bool
     pub links: bool
     pub copy_links: bool
+    pub copy_unsafe_links: bool
+    pub copy_dirlinks: bool
+    pub keep_dirlinks: bool
+    pub prune_empty: bool
+    /// What to do about sources that aren't there.
+    pub missing: Missing
     pub safe_links: bool
     pub hard_links: bool
     pub perms: bool
@@ -156,7 +165,7 @@ pub struct Options {
 pub fn Options.new() -> Options {
     Options {
         verbose: 0, quiet: false, recursive: false, dirs: false, relative: false, links: false,
-        copy_links: false, safe_links: false, hard_links: false, perms: false, times: false,
+        copy_links: false, copy_unsafe_links: false, copy_dirlinks: false, keep_dirlinks: false, prune_empty: false, missing: .Complain, safe_links: false, hard_links: false, perms: false, times: false,
         omit_dir_times: false, omit_link_times: false, executability: false, chmod: Vec.new(), usermap: "", groupmap: "", owner: false, group: false, devices: false, specials: false,
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
@@ -193,6 +202,8 @@ What to copy
       --no-implied-dirs    without the attributes of the directories on the way
   -l, --links              copy symlinks as symlinks
   -L, --copy-links         copy what symlinks point to
+      --copy-unsafe-links  only the ones that point outside the tree
+  -k, --copy-dirlinks      only the ones that point to directories
       --safe-links         skip symlinks that point outside the tree
   -H, --hard-links         keep hard links
   -p, --perms              keep permissions
@@ -220,6 +231,8 @@ What to copy
   -F                       read rules from .rsync-filter in every directory;
                            twice, don't copy those files
   -C, --cvs-exclude        skip what CVS ignores
+      --ignore-missing-args  don't mind sources that aren't there
+  -m, --prune-empty-dirs   leave out directories without files
       --max-size=SIZE      skip bigger files
       --min-size=SIZE      skip smaller files
 
@@ -235,7 +248,10 @@ What counts as changed
 At the destination
       --delete             delete files the source doesn't have
       --delete-before, --delete-during, --delete-after, --delete-excluded
+      --delete-missing-args  delete what a missing source was copied to
       --max-delete=N       delete at most N files
+  -K, --keep-dirlinks      use a symlink to a directory as that directory, if it
+                           stays inside the destination
       --ignore-errors      delete even after read errors
       --force              replace directories that aren't empty
       --link-dest=DIR      link files that are unchanged in DIR instead of copying them
@@ -363,6 +379,12 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "from0" => o.from0 = on,
         "links" => o.links = on,
         "copy-links" => o.copy_links = on,
+        "copy-unsafe-links" => o.copy_unsafe_links = on,
+        "copy-dirlinks" => o.copy_dirlinks = on,
+        "keep-dirlinks" => o.keep_dirlinks = on,
+        "prune-empty-dirs" => o.prune_empty = on,
+        "ignore-missing-args" => o.missing = if on { .Ignore } else { .Complain },
+        "delete-missing-args" => o.missing = if on { .Delete } else { .Complain },
         "safe-links" => o.safe_links = on,
         "hard-links" => o.hard_links = on,
         "perms" => o.perms = on,
@@ -542,7 +564,7 @@ priv fn long_of(c: u8) -> str {
         'v' => "verbose", 'q' => "quiet", 'c' => "checksum", 'a' => "archive", 'r' => "recursive",
         'd' => "dirs", 'R' => "relative", 'b' => "backup", 'u' => "update", 'l' => "links",
         'L' => "copy-links", 'H' => "hard-links", 'p' => "perms", 't' => "times",
-        'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
+        'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'k' => "copy-dirlinks", 'K' => "keep-dirlinks", 'm' => "prune-empty-dirs", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
         'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'X' => "xattrs", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
@@ -641,6 +663,9 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
     if !o.partial_dir.is_empty() && o.partial_dir[0] != '/' {
         let rule = Rule.new(false, o.partial_dir)
         rule.dir_only = true
+        // A leftover one doesn't keep a deleted directory alive.
+        rule.perishable = true
+        rule.lenient = true
         o.filter.rules.push(move rule)
     }
     if o.preallocate && !std.os.linux() { fail Fault.new(EXIT_UNSUPPORTED, "--preallocate only works on Linux") }
@@ -657,6 +682,9 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
     o
 }
 
+/// Whether files may be reached through symlinks on the sending side.
+pub fn Options.follows_links(o: Options) -> bool { o.copy_links || o.copy_unsafe_links || o.copy_dirlinks }
+
 /// The command that starts the other side, after the program's name.
 pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = [b"--server".to_vec()]
@@ -669,6 +697,9 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.dry_run { short.push_byte('n') }
     if o.links { short.push_byte('l') }
     if o.copy_links { short.push_byte('L') }
+    if o.copy_dirlinks && !sending { short.push_byte('k') }
+    if o.keep_dirlinks && sending { short.push_byte('K') }
+    if o.prune_empty && sending { short.push_byte('m') }
     if o.whole_file is .Some(on) && on { short.push_byte('W') }
     if o.hard_links { short.push_byte('H') }
     if o.owner { short.push_byte('o') }
@@ -701,7 +732,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (o.partial && o.partial_dir.is_empty(), "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
         (o.inplace && o.append is .Off, "--inplace"), (!(o.append is .Off), "--append"), (o.append is .Verify, "--append"),
-        (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"),
+        (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"), (o.copy_unsafe_links, "--copy-unsafe-links"),
+        (o.missing is .Delete, "--delete-missing-args"), (o.missing is .Ignore && !sending, "--ignore-missing-args"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
         (sending && o.itemize, "--log-format=%i"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
         (!o.implied_dirs, "--no-implied-dirs"),

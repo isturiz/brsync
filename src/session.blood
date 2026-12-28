@@ -127,7 +127,7 @@ pub fn random_number() -> u64 needs { std.sys.Random } fails { Fault } {
 
 /// The receiver needs the rules only to know what not to delete.
 priv fn receiver_wants_rules(c: Conn, o: Options) -> bool {
-    !(o.delete is .Never) && (!o.delete_excluded || c.protocol >= 29)
+    o.prune_empty || (!(o.delete is .Never) && (!o.delete_excluded || c.protocol >= 29))
 }
 
 /// Passes the client's rules to the server, each to the side it's for.
@@ -136,7 +136,7 @@ pub fn exchange_rules(mut c: Conn, mut o: Options, sending: bool) needs { std.os
     // because the server knows -C too.
     if o.cvs_exclude && !o.server && sending { o.add_cvs_rules(c.protocol)? }
     if c.protocol < 30 {
-        for i in 0..o.filter.rules.len() { if o.filter.rules[i].from_cvs { o.filter.rules[i].perishable = false } }
+        for i in 0..o.filter.rules.len() { if o.filter.rules[i].lenient { o.filter.rules[i].perishable = false } }
     }
     if o.delete_excluded {
         // Excluded files are to go, so plain rules stop protecting them.
