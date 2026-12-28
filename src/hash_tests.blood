@@ -1,0 +1,46 @@
+namespace brsync
+
+priv fn hex_of(kind: HashKind, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in digest_of(kind, text) {
+        for nibble in [b >> 4, b & 15] {
+            out.push_byte(if nibble < 10 { 48 + nibble } else { 87 + nibble })
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+test "md4 matches the RFC 1320 vectors" {
+    assert hex_of(.Md4, "") == "31d6cfe0d16ae931b73c59d7e0c089c0"
+    assert hex_of(.Md4, "abc") == "a448017aaf21d8525fc10ae87aa6729d"
+    assert hex_of(.Md4, "12345678901234567890123456789012345678901234567890123456789012345678901234567890") == "e33b4ddc9c38f2199c3e7b164fcc0536"
+}
+
+test "md5 matches the RFC 1321 vectors" {
+    assert hex_of(.Md5, "") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hex_of(.Md5, "abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert hex_of(.Md5, "12345678901234567890123456789012345678901234567890123456789012345678901234567890") == "57edf4a22be3c955ac49da2e2107b67a"
+}
+
+test "a digest does not depend on how the input was cut" (seed: u64) {
+    let data: Vec<u8> = []
+    for i in 0u64..400 { data.push(((i * 131 + seed * 17) & 0xff).to_u8()) }
+    for kind in [HashKind.Md4, HashKind.Md5] {
+        let whole = digest_of(kind, data)
+        let h = Hasher.new(kind)
+        let at: u64 = 0
+        let step: u64 = 1 + seed * 13
+        while at < data.len() {
+            let end = std.num.min(at + step, data.len())
+            h.update(data[at..end])
+            at = end
+        }
+        assert h.digest() == whole
+    }
+}
+
+test "md5 agrees with std" (seed: u64) {
+    let data: Vec<u8> = []
+    for i in 0..(seed * 37 + 1) { data.push(((i * 7 + seed) & 0xff).to_u8()) }
+    assert digest_of(.Md5, data) == std.crypto.md5(data)
+}
