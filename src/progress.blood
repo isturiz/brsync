@@ -10,11 +10,19 @@ pub struct Progress {
     started: u64 = 0
     shown_at: u64 = 0
     files: u64 = 0
+    /// `--info=progress2`: of everything instead of each file.
+    pub whole: bool = false
+    pub total_size: u64 = 0
+    pub total_files: u64 = 0
+    before: u64 = 0
 }
 
 /// Call often: it draws once a second, and at the end of each file.
-pub fn Conn.show_progress(mut c: Conn, done: u64, size: u64, last: bool) needs { std.os.Libc } {
+pub fn Conn.show_progress(mut c: Conn, file_done: u64, file_size: u64, last: bool) needs { std.os.Libc } {
     if !c.progress.on || c.is_server { return }
+    let whole: bool = c.progress.whole
+    let done: u64 = if whole { c.progress.before + file_done } else { file_done }
+    let size: u64 = if whole { c.progress.total_size } else { file_size }
     let now: u64 = std.perf.now_ns()
     if c.progress.started == 0 {
         c.progress.started = now
@@ -25,15 +33,19 @@ pub fn Conn.show_progress(mut c: Conn, done: u64, size: u64, last: bool) needs {
     let elapsed: u64 = std.num.max(now - c.progress.started, 1000)
     let rate: f64 = done.to_f64() * 1_000_000_000.0 / elapsed.to_f64()
     let percent: u64 = if size == 0 { 100 } else { std.num.min(done * 100 / size, 100) }
-    let seconds: u64 = if last { elapsed / 1_000_000_000 } else if rate < 1.0 { 0 } else { ((size - std.num.min(done, size)).to_f64() / rate).to_u64() }
+    let seconds: u64 = if last && !whole { elapsed / 1_000_000_000 } else if rate < 1.0 { 0 } else { ((size - std.num.min(done, size)).to_f64() / rate).to_u64() }
     let line: str = "\r${right(bytes_text(done, c.progress.human), 15)} ${right("$percent", 3)}% ${right(rate_text(rate), 11)}  ${right("${seconds / 3600}", 3)}:${two_digits(seconds / 60 % 60)}:${two_digits(seconds % 60)}"
     if last {
         c.progress.files += 1
-        c.progress.started = 0
-        line.push(" (xfr#${c.progress.files}, to-chk=${c.progress.left})\n")
+        c.progress.before += file_done
+        if !whole { c.progress.started = 0 }
+        line.push(" (xfr#${c.progress.files}, to-chk=${c.progress.left}/${c.progress.total_files})${if whole { "" } else { "\n" }}")
     }
-    write_fully(1, line)
+    write_fully(c.log.out_fd, line)
 }
+
+/// Ends the line that `--info=progress2` keeps redrawing.
+pub fn Progress.ending(p: Progress) -> str { if p.on && p.whole && p.files > 0 { "\n" } else { "" } }
 
 priv fn right(text: str, width: u64) -> str {
     let out: str = ""

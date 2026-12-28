@@ -24,6 +24,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     c.flush()?
     c.io_error = c.io_error | w.io_error
     count_totals(w.list, mut totals)
+    c.progress.total_files = w.list.len()
+    c.progress.total_size = totals.size.to_u64()
     // A client with nothing to receive hangs up here.
     if w.list.is_empty() && c.is_server { return }
 
@@ -38,6 +40,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         }
     }
 
+    c.log.roots = w.bases.clone()
     let out = TokenWriter.new(seeding.zip, o.compress_level)
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
@@ -51,7 +54,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             continue
         }
         let e: Entry = w.list[item.ndx.to_u64()]
-        if item.flags & ITEM_NEW != 0 { totals.created += 1 }
+        if item.flags & ITEM_NEW != 0 { totals.created.add(e.mode) }
         let asks: bool = o.xattrs && !o.dry_run && item.flags & ITEM_XATTR != 0
         if asks { item.wants = read_wants(mut c)? }
         if item.flags & ITEM_TRANSFER == 0 {
@@ -143,7 +146,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
 
 pub fn warn(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
     let line: str = "brsync: $text\n"
-    if c.is_server { c.write_message(MSG_WARNING, line)? } else { std.os.write_stderr(line) }
+    if c.is_server { c.write_message(MSG_WARNING, line)? } else { c.log.protest(line) }
 }
 
 /// `--remove-source-files`: deletes what the receiver says it has.
@@ -162,7 +165,11 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime { continue }
             dir.unlink_at_bytes(leaf_of(e.name), 0)?
         } catch {
-            std.os.Errno { code } => c.complain("can't remove \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?,
+            std.os.Errno { code } => {
+                c.complain("can't remove \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?
+                continue
+            },
         }
+        if o.info.remove > 0 { c.inform("sender removed ${shown(e.name)}")? }
     }
 }

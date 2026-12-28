@@ -43,3 +43,25 @@ test "sizes" {
     assert parse_size("1.5m")? == 1572864 && parse_size("2KB")? == 2000
     assert (try parse_size("ten")).is_err()
 }
+
+test "the other side hears what it has to tell" {
+    provide { std.os.Libc } {
+        let push = joined(parsed("-a --info=skip2,remove,progress a h:b")?.server_args(true))
+        assert push.contains("--info=SKIP2") && !push.contains("REMOVE") && !push.contains("--log-format")
+        let pull = joined(parsed("-a --info=skip2,remove h:a b")?.server_args(false))
+        assert pull.contains("--info=REMOVE") && !pull.contains("SKIP")
+        assert joined(parsed("-a --info=name a h:b")?.server_args(true)).contains("--log-format=X --info=NAME")
+        assert joined(parsed("-av a h:b")?.server_args(true)) == "--server -vlogDtpre.LfxCv"
+        assert joined(parsed("-aii a h:b")?.server_args(true)).contains("--log-format=%i%I")
+    }
+}
+
+test "the format decides whether changes are itemized" {
+    provide { std.os.Libc } {
+        assert !parsed("-ai --out-format=%n a b")?.itemize
+        assert parsed("-a --out-format=%-20i%n a b")?.itemize
+        assert parsed("-avq --info=name2 a b")?.info == Info { nonreg: 0 }
+        assert parsed("-a --stats --info=stats0 a b")?.info.stats == 0
+        for bad in ["--out-format=%C", "--outbuf=B", "--stderr=x", "--stop-after=0", "--info=x", "--debug=all"] { assert (try parsed("-a $bad a b")).is_err() }
+    }
+}

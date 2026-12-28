@@ -49,6 +49,7 @@ pub struct Receiver {
     seen_dir: Option<Vec<u8>>
     seen: Vec<Sibling>
     removed: u64
+    removed_kinds: Kinds
     delete_refused: bool
     /// Makes the names of temporary files.
     salt: u64
@@ -115,6 +116,8 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     if c.protocol < 30 { spread_content(mut list) }
     if o.prune_empty { prune_empty_dirs(o, mut list) }
     count_totals(list, mut totals)
+    c.progress.total_files = list.len()
+    c.progress.total_size = totals.size.to_u64()
     if list.is_empty() && !c.is_server { return }
 
     let names: std.SecureMap<Vec<u8>, bool> = try { std.SecureMap.new()? } catch {
@@ -127,7 +130,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
-        seen_dir: .None, seen: Vec.new(), removed: 0, delete_refused: false, salt: random_number()?,
+        seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, delete_refused: false, salt: random_number()?,
     }
     r.asked = std.Vec.filled(count, false)
     let tree: Tree = r.open_destination(mut c, o, dest)?
@@ -173,7 +176,8 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     r.finish_links(mut c, o, mut tree, false)?
     if o.delete is .After { r.delete_everywhere(mut c, o, mut tree)? }
     r.finish_dirs(mut c, o, mut tree)?
-    totals.deleted = r.removed
+    totals.deleted = r.removed_kinds
+    if c.is_server && c.protocol >= 31 && o.info.stats > 1 && !(o.delete is .Never) { write_deleted(mut c, r.removed_kinds)? }
     if r.delete_refused { c.io_error = c.io_error | IOERR_DEL_LIMIT }
     if c.protocol >= 31 {
         c.write_ndx(NDX_DONE)?
@@ -253,7 +257,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
             defer Tree.close(move from)
             from.follow = !o.confined
             let made: u64 = make_dirs(mut from, parent_of(bare), r.mask)?
-            if made > 0 && (o.verbose > 0 || o.itemize) {
+            if made > 0 && (o.info.name > 0 || o.itemize) {
                 c.inform("created $made ${if made == 1 { "directory" } else { "directories" }} for ${shown(parent_of(bare))}")?
             }
         } catch {
@@ -287,7 +291,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         } catch {
             e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(dest)}", e),
         }
-        if o.verbose > 0 || o.itemize { c.inform("created directory ${shown(bare)}")? }
+        if o.info.name > 0 || o.itemize { c.inform("created directory ${shown(bare)}")? }
         r.fresh = true
     }
     if r.rename_to.is_some() && folder.is_empty() { folder = if dest.len() > 0 && dest[0] == '/' { b"/".to_vec() } else { b".".to_vec() } }
@@ -345,6 +349,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         let with_values: bool = o.xattrs && !o.dry_run && item.flags & ITEM_XATTR != 0
         if with_values { r.extras.xattrs.read_values(mut c, r.list[i].xattrs ?? 0)? }
         if item.flags & ITEM_TRANSFER == 0 {
+            if item.flags & ITEM_NEW != 0 { totals.created.add(r.list[i].mode) }
             log_item(mut c, o, r.list[i], item, '>')?
             // Only now have all the values arrived.
             if with_values { r.set_xattrs(mut c, mut tree, i)? }
@@ -353,6 +358,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         if !r.asked[i] { fail Fault.stream("contents for ${shown(r.list[i].name)}, which wasn't asked for") }
         r.asked[i] = false
         if !is_reg(r.list[i].mode) { fail Fault.stream("contents for ${shown(r.list[i].name)}, which isn't a file") }
+        if item.flags & ITEM_NEW != 0 { totals.created.add(r.list[i].mode) }
         log_item(mut c, o, r.list[i], item, '>')?
         totals.sent_files += 1
         totals.sent_size += r.list[i].size
@@ -488,13 +494,24 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     let path: Vec<u8> = r.path(i)
     let mode: u32 = r.list[i].mode
     if o.list_only { return list_entry(mut c, r.list[i])? }
+    for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
     let .Ok(there) = r.look(mut c, mut tree, path)? else { return }
-    if o.existing && there.is_none() { return }
-    if o.ignore_existing && there.is_some() && !is_dir(mode) {
+    if o.existing && there.is_none() {
+        if o.info.skip > 0 { c.inform("not creating new ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(path)}\"")? }
+        // Nothing below it is going to exist either.
+        if is_dir(mode) { r.blocked.push(path) }
+        return
+    }
+    if o.ignore_existing && there is .Some(m) && !is_dir(mode) {
+        if o.info.skip > 0 {
+            let same: bool = if is_reg(mode) { r.is_current(o, mut tree, i, path, m) } else { is_same_special(mut tree, path, r.list[i], m) }
+            let how: str = if (m.mode & S_IFMT) != (mode & S_IFMT) { "type change" } else if !same { "file change" }
+                else if r.differences(o, r.list[i], m) != 0 { "attr change" } else { "uptodate" }
+            c.inform("${shown(path)} exists${if o.info.skip > 1 { " ($how)" } else { "" }}")?
+        }
         if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
         return
     }
-    for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
     if mode == 0 { return r.delete_missing(mut c, o, mut tree, path, there)? }
     if is_dir(mode) {
         if there is .Some(m) && is_link(m.mode) {
@@ -523,10 +540,11 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     // A symlink, device, pipe or socket: everything about it came with the list.
     let e: Entry = r.list[i]
     if !(is_link(mode) && o.links) && !(is_device(mode) && o.devices) && !(is_special(mode) && o.specials) {
-        return c.inform("skipping non-regular file \"${shown(path)}\"")?
+        if o.info.nonreg > 0 { c.inform("skipping non-regular file \"${shown(path)}\"")? }
+        return
     }
     if is_link(mode) && o.safe_links && is_unsafe_link(path, e.target) {
-        if o.verbose > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
+        if o.info.name > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
         return
     }
     if there.is_none() && o.alt_use is .Skip {
@@ -575,8 +593,14 @@ priv fn Receiver.settle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
 {
     let flags: u32 = r.all_differences(o, mut tree, path, i, m)
     let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
-    if flags == 0 && wants.is_none() { return }
+    if flags == 0 && wants.is_none() {
+        if o.itemize { if o.itemize_all || o.info.name > 1 { r.announce(mut c, o, i, 0, Vec.new(), .None)? } }
+        else if o.info.name > 1 { c.inform("${shown(path)} is uptodate")? }
+        return
+    }
     r.announce(mut c, o, i, flags, Vec.new(), wants)?
+    // With itemized changes the item says it all.
+    if !o.itemize && o.info.name > 1 { c.inform(shown(path))? }
     if o.dry_run { return }
     try {
         r.set_attributes(o, tree.parent(path)?, leaf_of(path), i, flags)?
@@ -629,7 +653,7 @@ priv fn Receiver.announce(mut r: Receiver, mut c: Conn, o: Options, i: u64, flag
         } else {
             write_item(mut c, item)?
         }
-    } else if o.verbose > 0 && flags & (ITEM_LOCAL | ITEM_NEW) != 0 {
+    } else if o.info.name > 0 && flags & (ITEM_LOCAL | ITEM_NEW) != 0 {
         c.inform("${shown(r.list[i].name)}${if is_dir(r.list[i].mode) { "/" } else { "" }}")?
     }
 }
@@ -648,7 +672,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         let flags: u32 = r.all_differences(o, mut tree, path, i, m)
         let told: u32 = if r.fresh && e.is_root() { ITEM_LOCAL | ITEM_NEW } else { flags }
         let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
-        if told != 0 || wants.is_some() { r.announce(mut c, o, i, told, Vec.new(), wants)? }
+        if told != 0 || wants.is_some() || (o.itemize && (o.itemize_all || o.info.name > 1)) { r.announce(mut c, o, i, told, Vec.new(), wants)? }
         if !o.dry_run {
             // Work inside needs the owner's permissions, whatever the final ones are.
             let open_mode: u32 = wanted | (if r.root { 0 } else { 0o700 })
@@ -751,11 +775,18 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     needs { std.os.Libc, Posix, XattrSys } fails { Fault }
 {
     let size: i64 = r.list[i].size
-    if o.max_size is .Some(most) && size.to_u64() > most { return }
-    if o.min_size is .Some(least) && size.to_u64() < least { return }
+    if o.max_size is .Some(most) && size.to_u64() > most {
+        if o.info.skip > 0 { c.inform("${shown(path)} is over max-size")? }
+        return
+    }
+    if o.min_size is .Some(least) && size.to_u64() < least {
+        if o.info.skip > 0 { c.inform("${shown(path)} is under min-size")? }
+        return
+    }
     if there is .Some(m) {
         if is_reg(m.mode) {
             if o.update && m.mtime > r.list[i].mtime + o.modify_window {
+                if o.info.skip > 0 { c.inform("${shown(path)} is newer")? }
                 if r.list[i].hard is .Some(g) { let _ = r.ready.insert(g) }
                 return
             }
@@ -898,7 +929,7 @@ priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, si
 /// Gives a file of another tree a name in this one. `false` when it can't have one, for example
 /// on another file system.
 priv fn Receiver.link_from(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut alt: Tree, path: Vec<u8>) -> bool needs { std.os.Libc } fails { Fault } {
-    let _ = (o.verbose, c.protocol)
+    let _ = c.protocol
     try {
         let _ = make_dirs(mut tree, parent_of(path), r.mask)?
         alt.parent(path)?.link_at_bytes(leaf_of(path), tree.parent(path)?, leaf_of(path), 0)?
@@ -1298,22 +1329,26 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
         if r.backup_root.is_empty() {
             let dir = tree.parent(path)?
             dir.rename_at_bytes(leaf_of(path), dir, name)?
-            return true
+        } else {
+            try { std.os.mkdir_bytes(r.backup_root, 0o777)? } catch {
+                std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } },
+            }
+            let other = Tree.open(r.backup_root)?
+            defer Tree.close(move other)
+            let _ = make_dirs(mut other, parent_of(path), r.mask)?
+            tree.parent(path)?.rename_at_bytes(leaf_of(path), other.parent(path)?, name)?
         }
-        try { std.os.mkdir_bytes(r.backup_root, 0o777)? } catch {
-            std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } },
-        }
-        let other = Tree.open(r.backup_root)?
-        defer Tree.close(move other)
-        let _ = make_dirs(mut other, parent_of(path), r.mask)?
-        tree.parent(path)?.rename_at_bytes(leaf_of(path), other.parent(path)?, name)?
-        true
     } catch {
         std.os.Errno { code } => {
             c.complain("can't back up \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
-            false
+            return false
         },
     }
+    if o.info.backup > 0 {
+        let where: Vec<u8> = if r.backup_root.is_empty() { path.clone() } else { join_path(r.backup_root, path) }
+        c.inform("backed up ${shown(path)} to ${shown(where)}${shown(o.suffix)}")?
+    }
+    true
 }
 
 /// Deletes what was copied from a source that is gone, for `--delete-missing-args`.
@@ -1462,6 +1497,11 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
             }
         } catch {
             std.os.Errno { code } => {
+                // The backups of what was inside stay in it.
+                if code == std.os.ENOTEMPTY && is_dir(m.mode) {
+                    c.inform("cannot delete non-empty directory: ${shown(path)}")?
+                    return false
+                }
                 c.complain("can't delete \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
                 return false
             },
@@ -1469,7 +1509,8 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         }
     }
     r.removed += 1
-    if listed && (o.verbose > 0 || o.itemize) { c.report_deletion(path, is_dir(m.mode))? }
+    r.removed_kinds.add(m.mode)
+    if listed { c.report_deletion(path, m.mode)? }
     true
 }
 
@@ -1513,7 +1554,7 @@ priv fn list_entry(mut c: Conn, e: Entry) needs { std.os.Libc, std.sys.Clock } f
     line.push_str(shown(e.name))
     if is_link(e.mode) { line.push_str(" -> "); line.push_str(shown(e.target)) }
     line.push_byte('\n')
-    if !c.quiet { write_fully(1, line) }
+    if !c.quiet { c.log.say(line) }
 }
 
 /// 1234567 as `1,234,567`.

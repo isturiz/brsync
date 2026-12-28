@@ -305,7 +305,7 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
     if !follow && o.copy_unsafe_links {
         let target: Vec<u8> = read_link(tree.parent(path)?, leaf_of(path))?
         follow = is_unsafe_link(path, target)
-        if follow && o.verbose > 0 { c.inform("copying unsafe symlink \"${shown(path)}\" -> \"${shown(target)}\"")? }
+        if follow && o.info.symsafe > 0 { c.inform("copying unsafe symlink \"${shown(path)}\" -> \"${shown(target)}\"")? }
     }
     if !follow {
         let there: Option<Meta> = if o.copy_dirlinks { try { tree.stat_through(path)? } catch { std.os.Errno { .. } => .None } } else { .None }

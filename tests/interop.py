@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, hashlib, os, random, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import argparse, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -694,6 +694,152 @@ delete_missing_dry.sources = missing_args
 def partial_dir_left_behind(s, d): write(f"{s}/f"); write(f"{d}/gone/.part/half"); write(f"{d}/kept/x"); write(f"{s}/kept/x"); write(f"{d}/kept/.part/half")
 
 
+# ---- what is told: these compare everything that's printed
+
+def told(args, **kw): return scenario(args, told=True, **kw)
+
+def outdated(s, d):
+    basic(s); shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True)
+    write(f"{s}/a.txt", "newer\n", T0 + 50); write(f"{d}/big", text(300_000), mode=0o600); os.unlink(f"{d}/sub/b"); shutil.rmtree(f"{d}/sub-dash")
+    write(f"{d}/gone"); write(f"{d}/old/file"); os.unlink(f"{d}/link"); os.symlink("elsewhere", f"{d}/link"); os.chmod(f"{d}/sub.x", 0o700)
+
+@told("-av")
+def told_names(s, d): outdated(s, d)
+
+@told("-avv")
+def told_everything(s, d): outdated(s, d)
+
+@told("-a --info=name2")
+def told_unchanged(s, d): outdated(s, d)
+
+@told("-anvv")
+def told_dry(s, d): outdated(s, d)
+
+@told("-aii")
+def told_twice(s, d): outdated(s, d)
+
+@told("-avvi --delete")
+def told_changes_and_more(s, d): outdated(s, d)
+
+@told("-av --info=name0,stats0 --delete")
+def told_deletions(s, d): outdated(s, d)
+
+@told("-a --delete --info=del")
+def told_only_deletions(s, d): outdated(s, d)
+
+@told("-aq --delete --info=name2,del,stats2")
+def told_nothing(s, d): outdated(s, d)
+
+@told("-ai --out-format=%n --delete")
+def format_names(s, d): outdated(s, d)
+
+@told(["-a", "--delete", "--out-format=%o|%i|%n|%L|%f|%l|%B|%U|%G|%M|%%"])
+def format_everything(s, d): outdated(s, d)
+
+@told(["-aH", "--out-format=[%-12n] [%12l] [%'l]%L"])
+def format_widths(s, d): outdated(s, d); os.link(f"{s}/big", f"{s}/big2")
+
+@told("-a --existing --info=skip2")
+def skip_new(s, d): outdated(s, d)
+
+@told("-a --ignore-existing --info=skip")
+def skip_existing(s, d): outdated(s, d)
+
+@told("-a --ignore-existing --info=skip2")
+def skip_existing_why(s, d): outdated(s, d); os.unlink(f"{d}/script"); os.symlink("x", f"{d}/script")
+
+@told("-a --max-size=1000 --min-size=6 --info=skip")
+def skip_sizes(s, d): outdated(s, d)
+
+@told("-au --info=skip")
+def skip_newer(s, d): outdated(s, d); write(f"{d}/script", "mine", T0 + 100)
+
+@told("-ab --info=backup --delete")
+def told_backups(s, d): outdated(s, d)
+told_backups.no_dir_times = True
+
+@told("-ab --backup-dir={W}/bak --info=backup --delete")
+def told_backup_dir(s, d): outdated(s, d)
+
+@told("-a --remove-source-files --info=remove")
+def told_removals(s, d): outdated(s, d)
+
+@told("-a --copy-unsafe-links --info=symsafe")
+def told_unsafe(s, d): basic(s); os.unlink(f"{s}/dangling"); write(f"{s}/../out", "out"); os.symlink("../out", f"{s}/unsafe")
+
+@told("-a --safe-links --info=name")
+def told_ignored_links(s, d): basic(s); os.symlink("/etc/hosts", f"{s}/unsafe")
+
+@told("-rlt")
+def told_special(s, d): basic(s); os.mkfifo(f"{s}/pipe")
+
+@told("-rlt --info=nonreg0")
+def untold_special(s, d): basic(s); os.mkfifo(f"{s}/pipe")
+
+@told("-a --stats --delete", protocols=(30, 31))
+def stats(s, d): outdated(s, d); os.mkfifo(f"{s}/pipe")
+
+@told("-an --stats --delete")
+def stats_dry(s, d): outdated(s, d)
+
+@told("-a --info=stats")
+def stats_short(s, d): outdated(s, d)
+
+@told("-av --stats")
+def stats_and_names(s, d): outdated(s, d)
+
+@told("-a --progress")
+def progress_names(s, d): outdated(s, d)
+
+@told("-a --delete --log-file={W}/log")
+def log_file(s, d): outdated(s, d)
+
+@told("-av --delete --log-file={W}/log")
+def log_file_and_names(s, d): outdated(s, d)
+
+@told("-ai --delete --log-file={W}/log")
+def log_file_and_changes(s, d): outdated(s, d)
+
+@told("-aq --log-file={W}/log")
+def log_file_quiet(s, d): outdated(s, d)
+
+@told("-an --delete --log-file={W}/log")
+def log_file_dry(s, d): outdated(s, d)
+
+@told(["-a", "--delete", "--log-file={W}/log", "--log-file-format=%o %n%L"])
+def log_file_format(s, d): outdated(s, d)
+
+@told("-a --log-file={W}/log --log-file-format=")
+def log_file_without_items(s, d): outdated(s, d)
+
+@told("-a --log-file={W}/none/log")
+def log_file_nowhere(s, d): outdated(s, d)
+
+@told("-av8")
+def raw_names(s, d): write(f"{s}/new\nline"); write(f"{s}/back\\#101"); sys.platform == "darwin" or write(os.fsdecode(f"{s}/bad".encode() + b"\xe9"))
+
+@told("-a --stderr=all -v")
+def told_on_stderr(s, d): outdated(s, d)
+
+@told("-a --stop-after=5")
+def stops_later(s, d): basic(s)
+
+@told("-a --stop-after=0")
+def stops_never(s, d): basic(s)
+
+@told("-a --stop-at=1999-12-31T10:00")
+def stops_in_the_past(s, d): basic(s)
+
+@told("-a --stop-at=soon")
+def stops_whenever(s, d): basic(s)
+
+@told("-a --contimeout=5")
+def connect_timeout_without_daemon(s, d): basic(s)
+
+@told("-a --info=nosuch")
+def unknown_subject(s, d): basic(s)
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -715,6 +861,15 @@ def snapshot(root, opts):
     return out
 
 
+# What stock rsync tells that has no equal here, and numbers that depend on the implementation.
+UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
+COUNTS = re.compile(rb"(?<=sent )[\d,]+|(?<=received )[\d,]+|[\d,.]+(?= bytes/sec)|(?<=speedup is )[\d,.]+")
+
+
+def plain_lines(lines):
+    return [COUNTS.sub(b"N", l) for l in lines if not UNTOLD.match(l) or l in (b"building file list", b"receiving file list")]
+
+
 def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     work = os.path.join(ctx.tmp, "w"); subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL); shutil.rmtree(work, ignore_errors=True)
     s, d = f"{work}/src", f"{work}/dst"; os.makedirs(s); os.makedirs(d)
@@ -734,7 +889,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     else: remote = [f"--rsync-path={server}"] if server != client else []
     if "files_from" in sc:
         with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
-    argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
+    argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize and not sc.get("told") else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
         status, out, err = p.returncode, p.stdout, p.stderr
@@ -742,6 +897,11 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
         status, out, err = "HANG", e.stdout or b"", e.stderr or b""
     opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False), no_link_times=getattr(fn, "no_link_times", False))
     result = dict(status=status, files=snapshot(d, opts), out=sorted(l for l in out.split(b"\n") if l), err=err, argv=argv)
+    if sc.get("told"): result["out"] = plain_lines(result["out"])
+    if os.path.exists(f"{work}/log"):
+        with open(f"{work}/log", "rb") as f: lines = f.read().splitlines()
+        stamp = re.compile(rb"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\d+\] ")
+        result["log"] = plain_lines(sorted(l[m.end():] if (m := stamp.match(l)) else b"no time: " + l for l in lines))
     prev = f"{work}/prev"
     if os.path.isdir(prev):
         # Which files share their inode with the earlier copy.
@@ -856,6 +1016,8 @@ def daemon_checks(ours, ref, ctx):
                 code, out = go(client, f"{url}/"); check(f"module list {who}", code == 0 and b"locked" in out and b"open" in out, (code, out))
                 code, out = go(client, f"{url}/nothing/"); check(f"unknown module {who}", code == 5, (code, out))
                 code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
+                for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0)):
+                    code, out = go(client, "-a", option, f"{url}/open/f", f"{ctx.tmp}/got"); check(f"{option} {who}", code == expected, (code, out))
         # Ours never follows a symlink out of a module, in any part of a path.
         url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
         for path in ("escape/secret", "escape/", "../out/secret", "dir/../../out/secret", "/../out/"):
@@ -863,7 +1025,7 @@ def daemon_checks(ours, ref, ctx):
             check(f"reading {path}", not any("secret" in f for _, _, f in os.walk(leak)), "read a file outside the module")
         for path in ("escape/planted", "escape/", "../out/planted"):
             go(ref, "-a", f"{w}/f", f"{url}/{path}"); check(f"writing {path}", os.listdir(f"{ctx.tmp}/out") == ["secret"], os.listdir(f"{ctx.tmp}/out"))
-        for option in ("--exclude-from=/etc/passwd", "--backup-dir=/tmp"):
+        for option in ("--exclude-from=/etc/passwd", "--backup-dir=/tmp", f"--log-file={ctx.tmp}/planted"):
             code, out = go(ref, "-a", f"-M{option}", f"{url}/f", f"{ctx.tmp}/got2"); check(f"refuses {option}", code != 0 and b"root:" not in out, (code, out))
     finally:
         for d in daemons: d.terminate(); d.wait()
@@ -880,8 +1042,9 @@ def differences(want, got, itemize):
         if not isinstance(a, dict): out.append(f"{part}: {b}, not {a}"); continue
         for k in sorted(set(a) | set(b)):
             if a.get(k) != b.get(k): out.append(f"{part}: {k!r}\n      want {a.get(k)}\n      got  {b.get(k)}")
-    if itemize and want["out"] != got["out"]:
-        out += [f"list: missing {l!r}" for l in want["out"] if l not in got["out"]] + [f"list: extra   {l!r}" for l in got["out"] if l not in want["out"]]
+    for part in ("out", "log"):
+        a, b = want.get(part) or [], got.get(part) or []
+        if itemize and a != b: out += [f"{part}: missing {l!r}" for l in a if l not in b] + [f"{part}: extra   {l!r}" for l in b if l not in a] or [f"{part}: {a}, not {b}"]
     return out
 
 
@@ -908,6 +1071,7 @@ OPENRSYNC_DIFFERS.update({n: "gives up on symlinks that lead nowhere" for n in (
 OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", "dirlink_loop")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
+OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 

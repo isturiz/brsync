@@ -1,0 +1,353 @@
+/// What is told, in what form, and where: `--info`, `--out-format`, `--log-file` and the like.
+namespace brsync
+
+/// How much to say about each subject. Zero is nothing.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub backup: u8 = 0
+    pub del: u8 = 0
+    pub name: u8 = 0
+    pub nonreg: u8 = 1
+    pub progress: u8 = 0
+    pub remove: u8 = 0
+    pub skip: u8 = 0
+    pub stats: u8 = 0
+    pub symsafe: u8 = 0
+}
+
+/// What `-v` turns on, by how often it's given.
+pub fn Info.of(verbose: u32) -> Info {
+    let i = Info {}
+    if verbose >= 1 { i.del = 1; i.name = 1; i.stats = 1; i.symsafe = 1 }
+    if verbose >= 2 { i.backup = 1; i.name = 2; i.remove = 1; i.skip = 1 }
+    i
+}
+
+/// Applies `name2,del,stats0` over what there is.
+pub fn Info.change(mut i: Info, text: str) fails { Fault } {
+    for part in text.split(",") {
+        let word: str = part.clone()
+        let digits: u64 = word.len()
+        while digits > 0 && word.byte(digits - 1) >= '0' && word.byte(digits - 1) <= '9' { digits -= 1 }
+        let level: u8 = if digits == word.len() { 1 } else { std.num.min(std.num.parse_u64(word[digits..word.len()]) ?? 9, 9).to_u8() }
+        let subject: str = word[0..digits].clone()
+        let lower: str = std.text.ascii_lower_str(subject).clone()
+        match lower {
+            "backup" => i.backup = level,
+            "del" => i.del = level,
+            "name" => i.name = level,
+            "nonreg" => i.nonreg = level,
+            "progress" => i.progress = level,
+            "remove" => i.remove = level,
+            "skip" => i.skip = level,
+            "stats" => i.stats = level,
+            "symsafe" => i.symsafe = level,
+            // brsync has nothing to say about these, at any level.
+            "copy" | "flist" | "misc" | "mount" => {},
+            "all" => i = Info {
+                backup: level, del: level, name: level, nonreg: level, progress: level, remove: level,
+                skip: level, stats: level, symsafe: level,
+            },
+            "none" => i = Info { nonreg: 0 },
+            _ => fail Fault.new(EXIT_SYNTAX, "Unknown --info item: \"$word\""),
+        }
+    }
+}
+
+/// The subjects that aren't as in `other`, as `--info` takes them.
+pub fn Info.unlike(i: Info, other: Info) -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = []
+    for (name, mine, theirs) in [
+        ("BACKUP", i.backup, other.backup), ("DEL", i.del, other.del), ("NAME", i.name, other.name),
+        ("NONREG", i.nonreg, other.nonreg), ("PROGRESS", i.progress, other.progress), ("REMOVE", i.remove, other.remove),
+        ("SKIP", i.skip, other.skip), ("STATS", i.stats, other.stats), ("SYMSAFE", i.symsafe, other.symsafe),
+    ] {
+        if mine != theirs { out.push((name.clone(), mine)) }
+    }
+    out
+}
+
+pub const INFO_HELP: str = """
+Use OPT or OPT1 for level 1 output, OPT2 for level 2, etc.; OPT0 silences.
+
+BACKUP     files backed up
+DEL        deletions at the destination
+NAME       1) names of what changes, 2) and of what doesn't
+NONREG     skipped non-regular files (on unless it's 0)
+PROGRESS   1) progress of each file, 2) of everything
+REMOVE     files removed at the source
+SKIP       files left out by an option (2 says more)
+STATS      1) totals at the end, 2) with details
+SYMSAFE    symlinks copied because they're unsafe
+
+COPY, FLIST, MISC and MOUNT are accepted, but brsync has nothing to say there.
+ALL        all of them
+NONE       none of them
+
+-v means DEL,NAME,STATS,SYMSAFE and -vv adds BACKUP,NAME2,REMOVE,SKIP.
+"""
+
+pub struct Logger {
+    /// Standard output, or standard error for `--stderr=all`.
+    pub out_fd: i32
+    pub file_fd: i32
+    pub out_format: str
+    pub file_format: str
+    /// `-8`: only escape control characters.
+    pub raw_names: bool
+    /// Where each source starts, for `%f`.
+    pub roots: Vec<Vec<u8>>
+    /// The wall clock when the monotonic one was at zero, and how far local time is from UTC.
+    base: i64
+    zone: i64
+    pub pid: u32
+    /// A dry run deletes nothing worth a record.
+    pub keeps_deletions: bool
+}
+
+pub fn Logger.new() -> Logger {
+    Logger {
+        out_fd: 1, file_fd: -1, out_format: "%n%L", file_format: "%i %n%L", raw_names: false,
+        roots: Vec.new(), base: 0, zone: 0, pid: 0, keeps_deletions: true,
+    }
+}
+
+/// Applies the options, and opens the log file. A failure to open it is only worth a warning.
+pub fn Logger.setup(mut l: Logger, o: Options) needs { std.os.Libc, std.sys.Clock } {
+    l.set_clock()
+    l.pid = std.os.current_pid()
+    l.raw_names = o.raw_names
+    l.keeps_deletions = !o.dry_run
+    if o.all_to_stderr { l.out_fd = 2 }
+    if o.out_format is .Some(format) { l.out_format = format.clone() }
+    if o.log_file_format is .Some(format) { l.file_format = format.clone() }
+    if o.log_file.is_empty() { return }
+    try { l.file_fd = std.os.into_raw(std.os.open_bytes(o.log_file, O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | cloexec_flag(), 0o644)?) } catch {
+        e => {
+            std.os.write_stderr("brsync: can't open ${shown(o.log_file)}: ${e.message()}\n")
+            if !o.server && !o.quiet { write_fully(l.out_fd, "Ignoring \"log file\" setting.\n") }
+        },
+    }
+}
+
+pub fn Logger.set_clock(mut l: Logger) needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    l.base = now.ns - std.perf.now_ns().to_i64()
+    l.zone = std.sys.Clock.zone_offset(now) ?? 0
+}
+
+priv fn Logger.now(l: Logger) -> i64 { l.base + std.perf.now_ns().to_i64() }
+
+/// `2026/12/27 19:33:01`, with something else than the space if asked.
+priv fn Logger.moment(l: Logger, ns: i64, gap: str) -> str {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns }, l.zone), "%Y/%m/%d${gap}%H:%M:%S")
+}
+
+pub fn Logger.name(l: Logger, name: [u8]) -> Vec<u8> {
+    if !l.raw_names { return std.bytes.of_str(shown(name)) }
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    let from: u64 = 0
+    for i in 0..=name.len() {
+        if i < name.len() && name[i] < 0x80 { continue }
+        out.push_bytes(std.bytes.of_str(shown(name[from..i])))
+        if i < name.len() { out.push(name[i]) }
+        from = i + 1
+    }
+    out
+}
+
+/// Adds lines to the log file, each with the time and the process.
+pub fn Logger.keep(l: Logger, text: [u8]) needs { std.os.Libc } {
+    if l.file_fd < 0 { return }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(text, mut at)
+        if end == start { continue }
+        out.push_str("${l.moment(l.now(), " ")} [${l.pid}] ")
+        out.push_bytes(text[start..end])
+        out.push_byte('\n')
+    }
+    write_fully(l.file_fd, out)
+}
+
+/// Prints for the user, and keeps it.
+pub fn Logger.say(l: Logger, text: [u8]) needs { std.os.Libc } {
+    write_fully(l.out_fd, text)
+    l.keep(text)
+}
+
+pub fn Logger.protest(l: Logger, text: [u8]) needs { std.os.Libc } {
+    std.os.write_stderr(text)
+    l.keep(text)
+}
+
+/// Whether a format uses `letter`.
+pub fn format_has(format: str, letter: u8) -> bool {
+    let b: [u8] = format
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '%' { at += 1; continue }
+        at += 1
+        while at < b.len() && is_modifier(b[at]) { at += 1 }
+        if at < b.len() && b[at] == letter { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn is_modifier(b: u8) -> bool { b == '-' || b == '\'' || (b >= '0' && b <= '9') }
+
+/// Refuses a format with something brsync can't fill in.
+pub fn check_format(format: str) fails { Fault } {
+    let b: [u8] = format
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '%' { at += 1; continue }
+        at += 1
+        while at < b.len() && is_modifier(b[at]) { at += 1 }
+        if at == b.len() || std.bytes.find_byte("inLflotMBUGp%", 0, 13, b[at]) == 13 {
+            fail Fault.new(EXIT_SYNTAX, "this isn't supported in a format: %${if at < b.len() { as_text(b[at..at + 1]) } else { "" }}")
+        }
+        at += 1
+    }
+}
+
+/// Fills in a format for one entry. `code` is what `%i` stands for and `op` what `%o` does.
+pub fn Logger.fill(l: Logger, format: str, e: Entry, code: str, op: str, other_name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = format
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '%' { out.push_byte(b[at]); at += 1; continue }
+        at += 1
+        let left: bool = false
+        let groups: bool = false
+        let width: u64 = 0
+        while at < b.len() && is_modifier(b[at]) {
+            if b[at] == '-' { left = true } else if b[at] == '\'' { groups = true } else { width = std.num.min(width * 10 + (b[at] - '0').to_u64(), 1000) }
+            at += 1
+        }
+        if at == b.len() { return out }
+        let slash: str = if is_dir(e.mode) { "/" } else { "" }
+        let piece: Vec<u8> = match b[at] {
+            'i' => std.bytes.of_str(code),
+            'n' => join_bytes(l.name(e.name), slash),
+            'L' => if is_link(e.mode) && !e.target.is_empty() { join_bytes(b" -> ", l.name(e.target)) }
+                else if !other_name.is_empty() { join_bytes(b" => ", l.name(other_name)) } else { Vec.new() },
+            'f' => l.name(l.full_name(e)),
+            'l' => std.bytes.of_str(if groups { grouped(e.size.to_u64()) } else { "${e.size}" }),
+            'o' => std.bytes.of_str(op),
+            't' => std.bytes.of_str(l.moment(l.now(), " ")),
+            'M' => std.bytes.of_str(l.moment(e.mtime.saturating_mul(1_000_000_000), "-")),
+            'B' => std.bytes.of_str(mode_text(e.mode)),
+            'U' => std.bytes.of_str("${e.uid}"),
+            'G' => std.bytes.of_str("${e.gid}"),
+            'p' => std.bytes.of_str("${l.pid}"),
+            _ => b"%".to_vec(),
+        }
+        at += 1
+        if !left { for _ in piece.len()..width { out.push_byte(' ') } }
+        out.push_bytes(piece)
+        if left { for _ in piece.len()..width { out.push_byte(' ') } }
+    }
+    out
+}
+
+/// The path on this machine, without the leading slash.
+priv fn Logger.full_name(l: Logger, e: Entry) -> Vec<u8> {
+    let whole: Vec<u8> = if e.root < l.roots.len() { join_path(l.roots[e.root], e.name) } else { e.name.clone() }
+    if e.is_root() && e.root < l.roots.len() { whole = l.roots[e.root].clone() }
+    let start: u64 = 0
+    while start + 1 < whole.len() && whole[start] == '/' { start += 1 }
+    while whole.len() > start + 1 && whole[whole.len() - 1] == '/' { whole.truncate(whole.len() - 1) }
+    whole[start..whole.len()].to_vec()
+}
+
+/// `rwxr-xr-x`.
+pub fn mode_text(mode: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(9)
+    let parts: Vec<(u32, u32, u8)> = [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')]
+    for (shift, extra, letter) in parts {
+        let bits: u32 = (mode >> shift) & 7
+        out.push_byte(if bits & 4 != 0 { 'r' } else { '-' })
+        out.push_byte(if bits & 2 != 0 { 'w' } else { '-' })
+        let run: bool = bits & 1 != 0
+        out.push_byte(if mode & extra != 0 { if run { letter } else { letter - 32 } } else if run { 'x' } else { '-' })
+    }
+    out.to_str() ?? ""
+}
+
+/// A deletion as the output format has it, when it says what happens to each file.
+pub fn Logger.deletion(l: Logger, format: str, name: [u8], mode: u32) -> std.bytes.Bytes {
+    let e = Entry.new(name.to_vec(), Meta { mode, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 })
+    // It has no source.
+    e.root = std.u64.MAX
+    let line: std.bytes.Bytes = if format_has(format, 'i') || format_has(format, 'o') { l.fill(format, e, "*deleting  ", "del.", b"") } else {
+        let plain = std.bytes.Bytes.new()
+        plain.push_str("deleting ")
+        plain.push_bytes(l.name(name))
+        if is_dir(mode) { plain.push_byte('/') }
+        plain
+    }
+    line.push_byte('\n')
+    line
+}
+
+/// When to stop, as `--stop-at` takes it: a date, a time or both. A time alone, or a date
+/// without a year, means the next one. Answers seconds since 1970.
+pub fn parse_stop_at(text: str, now: i64, zone: i64) -> i64 fails { Fault } {
+    let bad = Fault.new(EXIT_SYNTAX, "invalid --stop-at format: $text")
+    let t: u64 = text.find("T") ?? text.find("t") ?? text.len()
+    let has_date: bool = t < text.len() || !text.contains(":")
+    let day: str = if has_date { text[0..t].clone() } else { "" }
+    let time: str = if !has_date { text.clone() } else if t < text.len() { text[t + 1..text.len()].clone() } else { "00:00" }
+    let today: std.time.DateTime = std.time.at_offset(std.time.Timestamp { ns: now * 1_000_000_000 }, zone)
+    let today_n: i64 = std.time.days_from_civil(today.date)
+    let clock: Vec<str> = time.split(":")
+    if clock.len() != 2 { fail bad }
+    let minute: i64 = std.num.parse_i64(clock[1]) ?? fail bad
+    let hourly: bool = clock[0] == "" && !has_date
+    let hour: i64 = if hourly { ((now + zone) % 86400) / 3600 } else { std.num.parse_i64(clock[0]) ?? fail bad }
+    if minute < 0 || minute > 59 || hour < 0 || hour > 23 { fail bad }
+    let within: i64 = hour * 3600 + minute * 60
+    if !has_date {
+        let at: i64 = today_n * 86400 + within - zone
+        while at <= now { at += if hourly { 3600 } else { 86400 } }
+        return at
+    }
+    let parts: Vec<i64> = [std.num.parse_i64(p) ?? fail bad for p in day.replace("/", "-").split("-")]
+    if parts.len() != 2 && parts.len() != 3 { fail bad }
+    let k: u64 = parts.len() - 2
+    let year: i64 = if k == 1 { if parts[0] < 100 { 2000 + parts[0] } else { parts[0] } } else { today.date.year.to_i64() }
+    let at: i64 = days_of(year, parts[k], parts[k + 1], bad)? * 86400 + within - zone
+    if at <= now && k == 0 { at = days_of(year + 1, parts[k], parts[k + 1], bad)? * 86400 + within - zone }
+    if at <= now { fail Fault.new(EXIT_SYNTAX, "--stop-at time is not in the future: $text") }
+    at
+}
+
+priv fn days_of(year: i64, month: i64, day: i64, bad: Fault) -> i64 fails { Fault } {
+    let text: str = "$year-${two_places(month)}-${two_places(day)}"
+    std.time.days_from_civil(std.time.parse_date(text) ?? fail bad.clone())
+}
+
+priv fn two_places(x: i64) -> str { if x < 10 && x >= 0 { "0$x" } else { "$x" } }
+
+/// Entries by type, as `--stats` breaks them down.
+@derive(Copy)
+pub struct Kinds { pub reg: u64 = 0, pub dir: u64 = 0, pub link: u64 = 0, pub dev: u64 = 0, pub special: u64 = 0 }
+
+pub fn Kinds.add(mut k: Kinds, mode: u32) {
+    if is_dir(mode) { k.dir += 1 } else if is_link(mode) { k.link += 1 } else if is_device(mode) { k.dev += 1 }
+    else if is_special(mode) { k.special += 1 } else { k.reg += 1 }
+}
+
+pub fn Kinds.text(k: Kinds) -> str {
+    let total: u64 = k.reg + k.dir + k.link + k.dev + k.special
+    let parts: Vec<str> = []
+    for (n, name) in [(k.reg, "reg"), (k.dir, "dir"), (k.link, "link"), (k.dev, "dev"), (k.special, "special")] {
+        if n > 0 { parts.push("$name: ${grouped(n)}") }
+    }
+    if parts.is_empty() { grouped(total) } else { "${grouped(total)} (${std.text.join(parts, ", ")})" }
+}

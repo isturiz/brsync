@@ -157,6 +157,7 @@ pub fn run_client(mut o: Options) -> u8
     fails { Fault }
 {
     if o.paths.is_empty() { fail Fault.new(EXIT_SYNTAX, "nothing to copy: see brsync --help") }
+    let deadline: u64 = deadline_of(o)?
     let places: Vec<Place> = []
     for p in o.paths { places.push(Place.parse(p, o.port)?) }
     // Without a destination, the source is listed.
@@ -186,8 +187,9 @@ pub fn run_client(mut o: Options) -> u8
     let far: Place = if sending { dest.clone() } else { places[0].clone() }
     if far is .Daemon { host, port, .. } {
         let far_paths: Vec<Vec<u8>> = if sending { if dest is .Daemon { path, .. } { [path.clone()] } else { Vec.new() } } else { paths.clone() }
-        return run_with_daemon(mut o, host, port, sending, far_paths, paths, if dest is .Local { path } { path.clone() } else { Vec.new() })?
+        return run_with_daemon(mut o, host, port, sending, far_paths, paths, if dest is .Local { path } { path.clone() } else { Vec.new() }, deadline)?
     }
+    if o.connect_timeout > 0 { fail Fault.new(EXIT_SYNTAX, "--contimeout is only for connections to a daemon") }
 
     let argv: Vec<Vec<u8>> = []
     let far_paths: Vec<Vec<u8>> = []
@@ -197,6 +199,8 @@ pub fn run_client(mut o: Options) -> u8
         let command: Vec<u8> = if !o.shell.is_empty() { o.shell.clone() } else if std.os.env_bytes("RSYNC_RSH") is .Some(e) { e.into_vec() } else { b"ssh".to_vec() }
         argv = split_command(command)
         if argv.is_empty() { fail Fault.new(EXIT_SYNTAX, "the remote shell command is empty") }
+        // Other shells may not have these options.
+        if o.family is .Some(f) && std.bytes.eq(leaf_of(argv[0]), b"ssh") { argv.push(if f is .V4 { b"-4".to_vec() } else { b"-6".to_vec() }) }
         let at: u64 = host.len()
         for i in 0..host.len() { if host.byte(i) == '@' { at = i } }
         if at < host.len() {
@@ -224,6 +228,8 @@ pub fn run_client(mut o: Options) -> u8
 
     let peer: Peer = start_peer(argv)?
     let c: Conn = Conn.new(peer.in_fd, peer.out_fd)
+    c.deadline = deadline
+    c.log.setup(o)
     // Only now: a child would inherit that these signals don't end it.
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
@@ -242,6 +248,16 @@ pub fn run_client(mut o: Options) -> u8
             fail e
         },
     }
+}
+
+/// When `--stop-at` or `--stop-after` end the run, on the monotonic clock, or zero.
+priv fn deadline_of(o: Options) -> u64 needs { std.sys.Clock } fails { Fault } {
+    if o.stop_after > 0 { return std.perf.now_ns() + o.stop_after * 60_000_000_000 }
+    if o.stop_at == "" { return 0 }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let at: i64 = parse_stop_at(o.stop_at, now.ns / 1_000_000_000, std.sys.Clock.zone_offset(now) ?? 0)?
+    let left: i64 = std.num.min(at - now.ns / 1_000_000_000, 3_600_000_000)
+    std.perf.now_ns() + (left * 1_000_000_000 - now.ns % 1_000_000_000).to_u64()
 }
 
 /// Notes what a pull is to bring, so that anything else can be refused.
@@ -270,16 +286,27 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     set_nonblocking(c.out_fd)
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
     c.quiet = o.quiet
-    c.itemize = o.itemize
+    c.info = o.info
     c.bwlimit = o.bwlimit
-    c.progress.on = o.progress && !o.quiet
+    c.progress.on = o.info.progress > 0
+    c.progress.whole = o.info.progress > 1
     c.progress.human = o.human
     let start: u64 = std.sys.Clock.now()
     o.sender = sending
-    let seeding: Seeding = handshake(mut c, o, greeted)?
-    if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
-    c.hang_up()?
-    summarize(c, o, sending, totals, std.sys.Clock.now() - start)
+    try {
+        let seeding: Seeding = handshake(mut c, o, greeted)?
+        c.log.keep(if sending { "building file list" } else { "receiving file list" })
+        if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
+        c.hang_up()?
+    } catch {
+        Fault { code, message } => {
+            c.log.keep("brsync: $message")
+            fail Fault { code, message }
+        },
+    }
+    // The other side did the deleting, and may have said how much.
+    if sending { totals.deleted = c.peer_deleted ?? c.heard_deleted }
+    summarize(c, o, totals, std.sys.Clock.now() - start)
     exit_code(c)
 }
 
@@ -294,13 +321,13 @@ pub fn bytes_text(x: u64, human: bool) -> str {
     "${x / scale}.${pad2(hundredths)}${units[at]}"
 }
 
-priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) needs { std.os.Libc } {
-    if o.quiet { return }
-    let out: str = ""
-    if o.stats {
-        out.push("\nNumber of files: ${grouped(t.files)}\n")
-        out.push("Number of created files: ${grouped(t.created)}\n")
-        out.push("Number of deleted files: ${grouped(t.deleted)}\n")
+priv fn summarize(c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.os.Libc } {
+    let out: str = c.progress.ending()
+    if o.info.stats > 1 {
+        out.push("\nNumber of files: ${t.kinds.text()}\n")
+        out.push("Number of created files: ${t.created.text()}\n")
+        // An older server doesn't say how many it deleted.
+        if c.protocol >= 31 { out.push("Number of deleted files: ${t.deleted.text()}\n") }
         out.push("Number of regular files transferred: ${grouped(t.sent_files)}\n")
         out.push("Total file size: ${bytes_text(t.size.to_u64(), o.human)} bytes\n")
         out.push("Total transferred file size: ${bytes_text(t.sent_size.to_u64(), o.human)} bytes\n")
@@ -309,16 +336,17 @@ priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) n
         out.push("Total bytes sent: ${bytes_text(c.bytes_out, o.human)}\n")
         out.push("Total bytes received: ${bytes_text(c.bytes_in, o.human)}\n")
     }
-    if o.stats || o.verbose > 0 {
-        let _ = sending
+    if o.info.stats > 0 {
         let moved: u64 = c.bytes_in + c.bytes_out
         let rate: u64 = if elapsed == 0 { 0 } else { (moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u64() }
         let hundredths: u64 = if moved == 0 { 0 } else { t.size.to_u64() * 100 / moved }
         let dry: str = if o.dry_run { " (DRY RUN)" } else { "" }
         out.push("\nsent ${bytes_text(c.bytes_out, o.human)} bytes  received ${bytes_text(c.bytes_in, o.human)} bytes  ${bytes_text(rate, o.human)} bytes/sec\n")
         out.push("total size is ${bytes_text(t.size.to_u64(), o.human)}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
+    } else {
+        c.log.keep("sent ${c.bytes_out} bytes  received ${c.bytes_in} bytes  total size ${t.size}")
     }
-    write_fully(1, out)
+    if out != "" { c.log.say(out) }
 }
 
 priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
@@ -351,6 +379,8 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
         if paths.len() > 1 && std.bytes.eq(paths[0], b".") { paths = paths.slice(1, paths.len()) }
         if paths.is_empty() { paths.push(b".".to_vec()) }
         c.bwlimit = o.bwlimit
+        c.info = o.info
+        c.log.setup(o)
         let seeding: Seeding = handshake(mut c, o, greeted)?
         if refusal != "" { fail Fault.new(EXIT_SYNTAX, refusal) }
         if sending {

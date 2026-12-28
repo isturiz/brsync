@@ -29,6 +29,10 @@ priv fn run() -> u8
             write_fully(1, HELP)
             return if o.help { 0 } else { EXIT_SYNTAX }
         }
+        if o.info_help {
+            write_fully(1, INFO_HELP)
+            return 0
+        }
         if o.version {
             write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
             return 0

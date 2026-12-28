@@ -48,14 +48,52 @@ priv fn answer_to(challenge: str, password: [u8], protocol: i32) -> str {
 
 // ---- client
 
-priv fn connect(host: str, port: u16) -> i32 needs { std.os.Libc, std.sys.Dns } fails { Fault } {
+@derive(Copy, Eq, Show)
+pub struct SocketOption { pub level: i32, pub name: i32, pub value: i32 }
+
+/// `SO_KEEPALIVE,SO_SNDBUF=65536`: names and values as `--sockopts` takes them.
+pub fn parse_socket_options(text: str) -> Vec<SocketOption> fails { Fault } {
+    let out: Vec<SocketOption> = []
+    let mac: bool = !std.os.linux()
+    for part in text.replace(" ", ",").split(",") {
+        if part == "" { continue }
+        let eq: u64 = part.find("=") ?? part.len()
+        let value: i32 = if eq == part.len() { 1 } else {
+            std.num.parse_i32(part[eq + 1..part.len()]) ?? fail Fault.new(EXIT_SYNTAX, "--sockopts: not a number in $part")
+        }
+        let name: str = part[0..eq].clone()
+        let sized: bool = name == "SO_SNDBUF" || name == "SO_RCVBUF"
+        if sized && eq == part.len() { fail Fault.new(EXIT_SYNTAX, "--sockopts: $name needs a value") }
+        out.push(match name {
+            "SO_KEEPALIVE" => SocketOption { level: std.os.SOL_SOCKET, name: if mac { 8 } else { 9 }, value },
+            "SO_REUSEADDR" => SocketOption { level: std.os.SOL_SOCKET, name: std.os.SO_REUSEADDR, value },
+            "SO_SNDBUF" => SocketOption { level: std.os.SOL_SOCKET, name: std.os.SO_SNDBUF, value },
+            "SO_RCVBUF" => SocketOption { level: std.os.SOL_SOCKET, name: std.os.SO_RCVBUF, value },
+            "TCP_NODELAY" => SocketOption { level: std.os.IPPROTO_TCP, name: std.os.TCP_NODELAY, value },
+            // The type of service, as an option of IP.
+            "IPTOS_LOWDELAY" => SocketOption { level: 0, name: if mac { 3 } else { 1 }, value: 0x10 },
+            "IPTOS_THROUGHPUT" => SocketOption { level: 0, name: if mac { 3 } else { 1 }, value: 0x08 },
+            _ => fail Fault.new(EXIT_SYNTAX, "--sockopts: unknown option $name"),
+        })
+    }
+    out
+}
+
+priv fn connect(host: str, port: u16, o: Options) -> i32 needs { std.os.Libc, std.sys.Dns } fails { Fault } {
     let name: str = if host.len() > 2 && host.byte(0) == '[' { host[1..host.len() - 1].clone() } else { host.clone() }
     let found: Vec<str> = try { std.sys.Dns.resolve(name)? } catch { e => fail Fault.new(EXIT_SOCKET, "can't find $name: $e") }
     let last: i32 = std.os.ECONNREFUSED
+    let patience: Option<std.os.Timespec> = if o.connect_timeout > 0 { .Some(std.os.Timespec { sec: o.connect_timeout.to_i64(), nsec: 0 }) } else { .None }
     for text in found {
         let addr: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(text, port)? } catch { std.Malformed { .. } => continue }
-        try { return std.os.into_raw(std.os.tcp_connect_addr(addr, .None)?) } catch { std.os.Errno { code } => { last = code } }
+        if o.family is .Some(f) && f != addr.family() { continue }
+        try {
+            let fd: std.os.Fd = std.os.tcp_connect_addr(addr, patience)?
+            for s in o.socket_options { std.os.set_option(fd, s.level, s.name, s.value) ?? () }
+            return std.os.into_raw(fd)
+        } catch { std.os.Errno { code } => { last = code } }
     }
+    if o.connect_timeout > 0 && last == std.os.ETIMEDOUT { fail Fault.new(EXIT_CONNECT_TIMEOUT, "$name port $port didn't answer in time") }
     fail Fault.os(EXIT_SOCKET, "can't connect to $name port $port", std.os.Errno { code: last })
 }
 
@@ -81,7 +119,7 @@ priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, std.sys.Env, s
 }
 
 pub fn run_with_daemon(
-    mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
+    mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>, deadline: u64,
 ) -> u8
     needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
@@ -90,8 +128,10 @@ pub fn run_with_daemon(
     let user: str = std.os.env("USER") ?? std.os.env("LOGNAME") ?? "nobody"
     for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
     if at > 1 { user = address[0..at - 1].clone() }
-    let fd: i32 = connect(address[at..address.len()], port)?
+    let fd: i32 = connect(address[at..address.len()], port, o)?
     let c = Conn.new(fd, fd)
+    c.deadline = deadline
+    c.log.setup(o)
     set_nonblocking(fd)
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
@@ -115,7 +155,7 @@ pub fn run_with_daemon(
         } else if line.starts_with("@ERROR") {
             fail Fault.new(EXIT_START, line)
         } else if !o.quiet {
-            write_fully(1, "$line\n")
+            c.log.say("$line\n")
         }
     }
     let args: Vec<Vec<u8>> = o.server_args(sending)

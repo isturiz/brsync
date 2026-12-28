@@ -126,9 +126,32 @@ pub struct Options {
     pub min_size: Option<u64>
     pub block_size: u64
     pub bwlimit: u64
+    /// Lists say what changed in each file.
     pub itemize: bool
+    /// `-ii`: and list the files where nothing did.
+    pub itemize_all: bool
     pub stats: bool
     pub progress: bool
+    /// How much to say about each subject, once everything is read.
+    pub info: Info
+    /// What `--info` asked for, in order, and the part of it the other side has to know.
+    priv info_words: Vec<str>
+    priv info_asked: Vec<(str, u8)>
+    pub info_help: bool
+    pub out_format: Option<str>
+    pub log_file: Vec<u8>
+    pub log_file_format: Option<str>
+    /// `-8`: list names without escaping what isn't UTF-8.
+    pub raw_names: bool
+    /// `--stderr=all`: lists go to standard error too.
+    pub all_to_stderr: bool
+    pub family: Option<std.sys.IpFamily>
+    /// Seconds to wait for a daemon to answer, or zero.
+    pub connect_timeout: u64
+    pub socket_options: Vec<SocketOption>
+    /// `--stop-after`, in minutes, or zero.
+    pub stop_after: u64
+    pub stop_at: str
     pub human: bool
     pub list_only: bool
     pub remove_source: bool
@@ -177,7 +200,9 @@ pub fn Options.new() -> Options {
         old_args: false, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
-        min_size: .None, block_size: 0, bwlimit: 0, itemize: false, stats: false, progress: false,
+        min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
+        info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), info_help: false, out_format: .None, log_file: Vec.new(), log_file_format: .None,
+        raw_names: false, all_to_stderr: false, family: .None, connect_timeout: 0, socket_options: Vec.new(), stop_after: 0, stop_at: "",
         human: false, list_only: false, remove_source: false, server: false, sender: false,
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
         password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
@@ -286,16 +311,29 @@ How to transfer
   -B, --block-size=SIZE    fix the block size
       --bwlimit=RATE       KiB per second
       --timeout=SECONDS    give up when nothing arrives
+      --contimeout=SECONDS give up when a daemon doesn't answer
+      --stop-after=MINUTES stop after that long
+      --stop-at=TIME       stop then: 2027-01-31T23:30, 01-31, 23:30 or :30
   -e, --rsh=COMMAND        remote shell
       --rsync-path=PROGRAM rsync to run on the other side
       --protocol=N         speak an older protocol (27 to 31)
       --port=PORT          daemon port
+      --sockopts=OPTIONS   set options such as SO_SNDBUF=65536 on a daemon connection
+  -4, --ipv4               only connect over IPv4
+  -6, --ipv6               only connect over IPv6
       --password-file=FILE read the daemon password from FILE
 
 Output
   -v, --verbose            list files
   -q, --quiet              only errors
-  -i, --itemize-changes    say what changed in each file
+  -i, --itemize-changes    say what changed in each file; -ii lists the others too
+      --out-format=FORMAT  what to say of each file, with %i %n %L %f %l %o and others
+      --info=SUBJECTS      choose what to tell; see --info=help
+      --log-file=FILE      keep a record of what's done
+      --log-file-format=FORMAT  what it says of each file
+      --stderr=MODE        errors, client or all: what goes to standard error
+      --outbuf=MODE        N or L: lines are never held back
+  -8, --8-bit-output       don't escape names that aren't UTF-8
   -h, --human-readable     sizes with units
   -P                       same as --partial --progress
       --progress           show progress
@@ -358,7 +396,8 @@ priv fn takes_value(name: str) -> bool {
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
-            | "partial-dir" | "temp-dir" | "chmod" | "chown" | "usermap" | "groupmap" => true,
+            | "partial-dir" | "temp-dir" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
+            | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
 }
@@ -439,7 +478,10 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "ignore-errors" => o.ignore_errors = on,
         "force" => o.force = on,
         "backup" => o.backup = on,
-        "itemize-changes" => o.itemize = on,
+        "itemize-changes" => { o.itemize_all = on && o.itemize; o.itemize = on },
+        "8-bit-output" => o.raw_names = on,
+        "ipv4" => o.family = if on { .Some(.V4) } else { .None },
+        "ipv6" => o.family = if on { .Some(.V6) } else { .None },
         "stats" => o.stats = on,
         "progress" => o.progress = on,
         "human-readable" => o.human = on,
@@ -451,9 +493,12 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "detach" => o.no_detach = !on,
         "help" => o.help = on,
         "version" => o.version = on,
+        // A server's messages always go through the connection, so that nothing is lost where
+        // the shell drops standard error. The client puts them where its user wants.
+        "msgs2stderr" => if !o.server { o.all_to_stderr = on },
         // Defaults of ours, or hints that change nothing on the wire.
         "inc-recursive" | "i-r" => return !on,
-        "blocking-io" | "msgs2stderr" => {},
+        "blocking-io" => {},
         _ => return false,
     }
     true
@@ -465,7 +510,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         match name {
             // "-" is the connection. Anything else would be a file of the daemon's machine.
             "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" =>
+            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" | "log-file" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -529,8 +574,31 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             "md4" => .Some(.Md4),
             _ => fail Fault.new(EXIT_UNSUPPORTED, "unknown checksum: $text (there are xxh64, md5 and md4)"),
         },
-        // They tune what a client prints. A server has nothing to print.
-        "info" | "debug" => if !o.server { fail Fault.new(EXIT_SYNTAX, "--$name isn't supported") },
+        "info" => if text == "help" { o.info_help = true } else { o.info_words.push(text) },
+        // It tunes what a client prints. A server has nothing to print.
+        "debug" => if !o.server { fail Fault.new(EXIT_SYNTAX, "--debug isn't supported") },
+        "log-file" => o.log_file = value.to_vec(),
+        "log-file-format" => { check_format(text)?; o.log_file_format = .Some(text) },
+        "outbuf" => match std.text.ascii_lower_str(text) {
+            "n" | "none" | "l" | "line" => {},
+            "b" | "block" | "f" | "full" => fail Fault.new(EXIT_UNSUPPORTED, "--outbuf=$text isn't supported: lines are never held back"),
+            _ => fail Fault.new(EXIT_SYNTAX, "--outbuf takes N or L, not \"$text\""),
+        },
+        "stderr" => match text {
+            "errors" | "e" | "client" | "c" => o.all_to_stderr = false,
+            "all" | "a" => o.all_to_stderr = true,
+            _ => fail Fault.new(EXIT_SYNTAX, "--stderr takes errors, client or all, not \"$text\""),
+        },
+        "contimeout" => o.connect_timeout = number(name, text)?,
+        "sockopts" => o.socket_options = parse_socket_options(text)?,
+        "stop-after" | "time-limit" => {
+            let minutes: u64 = std.num.parse_u64(text) ?? 0
+            // More than a century is as good as forever.
+            if minutes == 0 || minutes > 60_000_000 { fail Fault.new(EXIT_SYNTAX, "invalid --$name value: $text") }
+            o.stop_after = minutes
+            o.stop_at = ""
+        },
+        "stop-at" => { o.stop_at = text; o.stop_after = 0 },
         "rsh" => o.shell = value.to_vec(),
         "rsync-path" => o.remote_path = value.to_vec(),
         "remote-option" => o.remote_args.push(value.to_vec()),
@@ -546,9 +614,13 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         "config" => o.config = value.to_vec(),
         "address" => o.address = text,
         "checksum-seed" => o.checksum_seed = number(name, text)?.to_i32(),
-        // A server learns from the format whether its client wants itemized changes.
-        "log-format" | "out-format" => {
-            if std.bytes.find(value, 0, value.len(), b"%i") < value.len() { o.itemize = true }
+        // A server learns from it whether its client wants itemized changes, and prints nothing.
+        "log-format" | "out-format" => if o.server {
+            o.itemize = format_has(text, 'i')
+            o.itemize_all = text.contains("%i%I")
+        } else {
+            check_format(text)?
+            o.out_format = .Some(text)
         },
         _ => {},
     }
@@ -569,7 +641,7 @@ priv fn long_of(c: u8) -> str {
         'L' => "copy-links", 'H' => "hard-links", 'p' => "perms", 't' => "times",
         'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'k' => "copy-dirlinks", 'K' => "keep-dirlinks", 'm' => "prune-empty-dirs", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
-        'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
+        '4' => "ipv4", '6' => "ipv6", '8' => "8-bit-output", 'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
         'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'X' => "xattrs", 'A' => "acls", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
         _ => "",
     }
@@ -680,10 +752,33 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
         o.dirs = true
     }
     if o.quiet && !o.server { o.verbose = 0 }
+    o.settle_info()?
     if !(o.delete is .Never) && !o.recursive && !o.dirs {
         fail Fault.new(EXIT_SYNTAX, "--delete needs --recursive (-r) or --dirs (-d)")
     }
     o
+}
+
+/// Works out how much to say, from everything that has a word in it.
+priv fn Options.settle_info(mut o: Options) fails { Fault } {
+    if !o.server {
+        // The format decides, whatever -i says.
+        if o.out_format is .Some(format) {
+            o.itemize = format_has(format, 'i')
+            if !o.itemize { o.itemize_all = false }
+        } else if o.itemize {
+            o.out_format = .Some("%i %n%L")
+        }
+    }
+    let implied: Info = Info.of(o.verbose)
+    if !o.server && o.progress { implied.name = std.num.max(implied.name, 1) }
+    if o.out_format.is_some() { implied.del = std.num.max(implied.del, 1) }
+    if o.progress { implied.progress = 1 }
+    if o.stats { implied.stats = 2 }
+    o.info = implied
+    for words in o.info_words { o.info.change(words)? }
+    o.info_asked = o.info.unlike(implied)
+    if o.quiet { o.info = Info { nonreg: 0 } }
 }
 
 /// Whether files may be reached through symlinks on the sending side.
@@ -740,7 +835,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"), (o.copy_unsafe_links, "--copy-unsafe-links"),
         (o.missing is .Delete, "--delete-missing-args"), (o.missing is .Ignore && !sending, "--ignore-missing-args"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
-        (sending && o.itemize, "--log-format=%i"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
+        (sending && o.itemize && !o.itemize_all, "--log-format=%i"), (sending && o.itemize_all, "--log-format=%i%I"),
+        // It keeps the server from listing files itself: that's done here.
+        (sending && !o.itemize && o.verbose == 0 && (o.info.name > 0 || o.out_format.is_some()), "--log-format=X"),
+        (sending && o.stats, "--stats"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
         (!o.implied_dirs, "--no-implied-dirs"),
     ] {
         if on { out.push(std.bytes.of_str(text)) }
@@ -792,6 +890,16 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if sending && o.modify_window > 0 { out.push(std.bytes.of_str("--modify-window=${o.modify_window}")) }
     if o.compress && o.compress_level != 6 { out.push(std.bytes.of_str("--compress-level=${o.compress_level}")) }
     if o.checksum_seed != 0 { out.push(std.bytes.of_str("--checksum-seed=${o.checksum_seed}")) }
+    let words: Vec<str> = []
+    for (subject, level) in o.info_asked {
+        let there: bool = match subject {
+            "BACKUP" | "DEL" | "NAME" | "NONREG" | "SKIP" | "STATS" => sending,
+            "REMOVE" | "SYMSAFE" => !sending,
+            _ => false,
+        }
+        if there { words.push(if level == 1 { subject.clone() } else { "$subject$level" }) }
+    }
+    if !words.is_empty() { out.push(std.bytes.of_str("--info=${std.text.join(words, ",")}")) }
     for extra in o.remote_args { out.push(extra.clone()) }
     out
 }

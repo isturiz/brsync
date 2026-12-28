@@ -1,0 +1,83 @@
+namespace brsync
+
+test "info words apply in order" {
+    let i: Info = Info.of(1)
+    i.change("name2,del0,STATS")?
+    i.change("skip")?
+    assert i.name == 2 && i.del == 0 && i.stats == 1 && i.skip == 1 && i.nonreg == 1
+    i.change("none")?
+    assert i == Info { nonreg: 0 }
+    assert (try i.change("name2,nosuch")).is_err()
+}
+
+test "info differences are what the other side is told" {
+    let i: Info = Info.of(1)
+    i.change("name0,backup,skip2")?
+    let words: Vec<str> = ["$name$level" for (name, level) in i.unlike(Info.of(1))]
+    assert std.text.join(words, ",") == "BACKUP1,NAME0,SKIP2"
+}
+
+test "formats are checked before they're used" {
+    for good in ["", "%i %n%L", "%-12n|%'l", "%%", "100%% %o"] { assert (try check_format(good)).is_ok() }
+    for bad in ["%C", "%", "%12", "%n %z"] { assert (try check_format(bad)).is_err() }
+    assert format_has("%-20i", 'i')
+    assert !format_has("%%i", 'i')
+}
+
+test "a format is filled in" {
+    let l: Logger = Logger.new()
+    let e = Entry.new(b"dir/f".to_vec(), Meta { mode: 0o100640, size: 1234567, mtime: 0, nsec: 0, uid: 7, gid: 8, rdev: 0, dev: 0, ino: 0, nlink: 1 })
+    let text: std.bytes.Bytes = l.fill("%o %n|%8n|%-8n|%l|%'l|%B|%U:%G|%%", e, "", "send", b"")
+    assert text.to_str()? == "send dir/f|   dir/f|dir/f   |1234567|1,234,567|rw-r-----|7:8|%"
+    assert l.fill("%n%L", e, "", "send", b"other").to_str()? == "dir/f => other"
+}
+
+test "modes in letters" {
+    for (mode, want) in [
+        (0o755u32, "rwxr-xr-x"), (0o4755u32, "rwsr-xr-x"), (0o2644u32, "rw-r-Sr--"), (0o1777u32, "rwxrwxrwt"), (0o1666u32, "rw-rw-rwT"), (0u32, "---------"),
+    ] { assert mode_text(mode) == want }
+}
+
+test "raw names still escape control characters" {
+    let l: Logger = Logger.new()
+    l.raw_names = true
+    assert std.bytes.eq(l.name([97u8, 0xe9, 10, 98]), [97u8, 0xe9, 92, 35, 48, 49, 50, 98])
+    l.raw_names = false
+    assert std.bytes.eq(l.name([97u8, 0xe9]), b"a\\#351")
+}
+
+/// 2026-12-27 21:30:00 UTC.
+priv const NOW: i64 = 1798407000
+
+priv fn stop(text: str, zone: i64) -> i64 { parse_stop_at(text, NOW, zone) ?? -1 }
+
+test "times to stop at" {
+    assert stop("22:15", 0) == NOW + 45 * 60
+    // Already past today, so tomorrow.
+    assert stop("21:30", 0) == NOW + 86400
+    assert stop(":45", 0) == NOW + 15 * 60
+    assert stop(":10", 0) == NOW + 40 * 60
+    assert stop("2026-12-28", 0) == NOW + 9000
+    assert stop("2026/12/28T01:00", 0) == NOW + 9000 + 3600
+    assert stop("26-12-28T00:00", 0) == NOW + 9000
+    // Without a year it's the next one.
+    assert stop("12-28", 0) == NOW + 9000
+    assert stop("01-01T00:00", 0) == NOW + 9000 + 4 * 86400
+    // In Bogotá it's still 16:30.
+    assert stop("17:00", -5 * 3600) == NOW + 30 * 60
+    assert stop("2026-12-28", -5 * 3600) == NOW + 9000 + 5 * 3600
+    for bad in ["", "soon", "2020-01-01", "2026-13-01", "25:00", "10:75", "1:2:3", "2026-12-27T21:30", "-"] { assert stop(bad, 0) == -1 }
+}
+
+test "totals by type" {
+    let k = Kinds {}
+    assert k.text() == "0"
+    for mode in [0o100644u32, 0o100600, 0o040755, 0o120777, 0o010644] { k.add(mode) }
+    assert k.text() == "5 (reg: 2, dir: 1, link: 1, special: 1)"
+}
+
+test "socket options" {
+    let got: Vec<SocketOption> = parse_socket_options("SO_KEEPALIVE,SO_SNDBUF=65536 TCP_NODELAY=0")?
+    assert got.len() == 3 && got[0].value == 1 && got[1].value == 65536 && got[2].value == 0
+    for bad in ["NOPE", "SO_SNDBUF", "SO_SNDBUF=big"] { assert (try parse_socket_options(bad)).is_err() }
+}
