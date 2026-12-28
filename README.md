@@ -63,7 +63,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 93 of them |
+| Long options, without the `--no-` forms | 143 | 100 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |
