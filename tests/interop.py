@@ -422,6 +422,48 @@ def devices(s, d):
     for n in ("null", "zero", "block", "pipe"): os.utime(f"{s}/{n}", (T0, T0))
 
 
+# ---- permissions and owners on the way
+
+@scenario("-a --chmod=Dg+s,ug+w,Fo-w,+X", protocols=True)
+def chmod(s, d): modes_to_change(s); write(f"{d}/640", "x", mode=0o640)
+
+@scenario("-a --chmod=D755 --chmod=F600")
+def chmod_twice(s, d): modes_to_change(s)
+
+@scenario("-rlt --chmod=ugo=rwX")
+def chmod_without_perms(s, d): modes_to_change(s); write(f"{d}/640", "old", T0 - 1, 0o600)
+
+def modes_to_change(s):
+    for m in (0o400, 0o640, 0o755, 0o711): write(f"{s}/{m:o}", "x", mode=m)
+    write(f"{s}/dir/f", "x"); os.chmod(f"{s}/dir", 0o700); os.symlink("640", f"{s}/link")
+
+@scenario("-rltE")
+def executability(s, d):
+    for a in (0o644, 0o755, 0o744, 0o711):
+        for b in (0o600, 0o755, 0o640, 0o444, 0o611):
+            write(f"{s}/{a:o}.{b:o}", "x", mode=a); write(f"{d}/{a:o}.{b:o}", "x" if b != 0o640 else "old", T0 if b != 0o640 else T0 - 1, b)
+    write(f"{s}/new", "x", mode=0o755)
+
+@scenario("-a --chown=bin:sys", root=True, protocols=True)
+def chown(s, d): owners(s, d)
+
+@scenario("-rt --chown=:sys", root=True)
+def chown_group_alone(s, d): owners(s, d)
+
+@scenario(["-a", "--usermap=0-5:77,www*:4,:88,*:99", "--groupmap=root:9,bin:nogroup"], root=True, protocols=True)
+def id_maps(s, d): owners(s, d)
+
+@scenario(["-a", "--numeric-ids", "--usermap=33:8,bin:9", "--groupmap=*:7"], root=True)
+def id_maps_by_number(s, d): owners(s, d)
+
+@scenario("-a --usermap=1:nosuchuser", root=True, itemize=False)
+def id_map_to_nobody(s, d): owners(s, d)
+
+@scenario("-aJ")
+def omit_link_times(s, d): basic(s); os.symlink("a.txt", f"{d}/link")
+omit_link_times.no_link_times = True
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -430,7 +472,7 @@ def snapshot(root, opts):
         for n in [b"."] * (base == os.fsencode(root)) + dirs + files:
             p = os.path.join(base, n); st = os.lstat(p); kind = stat.S_IFMT(st.st_mode)
             rec = [oct(st.st_mode), st.st_uid, st.st_gid]
-            times = opts.get("check_times", True) and not (stat.S_ISDIR(st.st_mode) and opts.get("no_dir_times"))
+            times = opts.get("check_times", True) and not (stat.S_ISDIR(st.st_mode) and opts.get("no_dir_times")) and not (stat.S_ISLNK(st.st_mode) and opts.get("no_link_times"))
             if times and not (sys.platform == "darwin" and stat.S_ISFIFO(st.st_mode)): rec.append(int(st.st_mtime) if st.st_mtime < T0 + 10_000_000 else "now")
             if stat.S_ISREG(st.st_mode):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
@@ -467,7 +509,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
         status, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
         status, out, err = "HANG", e.stdout or b"", e.stderr or b""
-    opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False))
+    opts = dict(sc, no_dir_times=getattr(fn, "no_dir_times", False), no_link_times=getattr(fn, "no_link_times", False))
     result = dict(status=status, files=snapshot(d, opts), out=sorted(l for l in out.split(b"\n") if l), err=err, argv=argv)
     prev = f"{work}/prev"
     if os.path.isdir(prev):

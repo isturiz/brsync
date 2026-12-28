@@ -50,6 +50,12 @@ pub struct Options {
     pub perms: bool
     pub times: bool
     pub omit_dir_times: bool
+    pub omit_link_times: bool
+    pub executability: bool
+    pub chmod: Vec<ModeRule>
+    /// `FROM:TO,...`, resolved where the files end up.
+    pub usermap: str
+    pub groupmap: str
     pub owner: bool
     pub group: bool
     pub devices: bool
@@ -145,7 +151,7 @@ pub fn Options.new() -> Options {
     Options {
         verbose: 0, quiet: false, recursive: false, dirs: false, relative: false, links: false,
         copy_links: false, safe_links: false, hard_links: false, perms: false, times: false,
-        omit_dir_times: false, owner: false, group: false, devices: false, specials: false,
+        omit_dir_times: false, omit_link_times: false, executability: false, chmod: Vec.new(), usermap: "", groupmap: "", owner: false, group: false, devices: false, specials: false,
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
@@ -184,10 +190,16 @@ What to copy
       --safe-links         skip symlinks that point outside the tree
   -H, --hard-links         keep hard links
   -p, --perms              keep permissions
+  -E, --executability      keep only whether files can be executed
+      --chmod=CHANGES      change permissions on the way, as in Dg+s,F644,go-w
   -t, --times              keep modification times
   -O, --omit-dir-times     but not those of directories
+  -J, --omit-link-times    nor those of symlinks
   -o, --owner              keep the owner (needs root)
   -g, --group              keep the group
+      --chown=USER:GROUP   give everything to USER and GROUP
+      --usermap=FROM:TO,...  change owners by name, number, range or pattern
+      --groupmap=FROM:TO,... the same for groups
   -D                       same as --devices --specials
       --numeric-ids        don't match users and groups by name
   -x, --one-file-system    stay on one file system
@@ -318,7 +330,7 @@ priv fn takes_value(name: str) -> bool {
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
-            | "partial-dir" | "temp-dir" => true,
+            | "partial-dir" | "temp-dir" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
 }
@@ -346,6 +358,8 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "perms" => o.perms = on,
         "times" => o.times = on,
         "omit-dir-times" => o.omit_dir_times = on,
+        "omit-link-times" => o.omit_link_times = on,
+        "executability" => o.executability = on,
         "owner" => o.owner = on,
         "group" => o.group = on,
         "D" => { o.devices = on; o.specials = on },
@@ -430,6 +444,14 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         "max-delete" => o.max_delete = .Some(number(name, text)?),
         "backup-dir" => { o.backup_dir = value.to_vec(); o.backup = true },
         "suffix" => o.suffix = value.to_vec(),
+        "chmod" => o.chmod.append_move(parse_chmod(text)?),
+        "chown" => {
+            let colon: u64 = text.find(":") ?? text.len()
+            if colon > 0 { o.map_ids(.User, "*:${text[0..colon]}")? }
+            if colon + 1 < text.len() { o.map_ids(.Group, "*:${text[colon + 1..text.len()]}")? }
+        },
+        "usermap" => o.map_ids(.User, text)?,
+        "groupmap" => o.map_ids(.Group, text)?,
         "compress-level" | "zl" => {
             o.compress_level = std.num.min(number(name, text)?, 9).to_u8()
             o.compress = o.compress_level > 0
@@ -494,12 +516,20 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
     }
 }
 
+/// A map only makes sense when owners are kept, so it turns that on.
+priv fn Options.map_ids(mut o: Options, kind: IdKind, map: str) fails { Fault } {
+    if (if kind is .User { o.usermap } else { o.groupmap }) != "" {
+        fail Fault.new(EXIT_SYNTAX, "--chown, --usermap and --groupmap set the same thing twice")
+    }
+    if kind is .User { o.usermap = map.clone(); o.owner = true } else { o.groupmap = map.clone(); o.group = true }
+}
+
 priv fn long_of(c: u8) -> str {
     match c {
         'v' => "verbose", 'q' => "quiet", 'c' => "checksum", 'a' => "archive", 'r' => "recursive",
         'd' => "dirs", 'R' => "relative", 'b' => "backup", 'u' => "update", 'l' => "links",
         'L' => "copy-links", 'H' => "hard-links", 'p' => "perms", 't' => "times",
-        'O' => "omit-dir-times", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
+        'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
         'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
@@ -627,7 +657,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.devices && o.specials { short.push_byte('D') }
     if o.times { short.push_byte('t') }
     if o.omit_dir_times { short.push_byte('O') }
-    if o.perms { short.push_byte('p') }
+    if o.omit_link_times && sending { short.push_byte('J') }
+    if o.perms { short.push_byte('p') } else if o.executability && sending { short.push_byte('E') }
     if o.recursive { short.push_byte('r') }
     if o.dirs && !o.recursive { short.push_byte('d') }
     if o.checksum { short.push_byte('c') }
@@ -664,6 +695,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
             .After => out.push(b"--delete-after".to_vec()),
             .Never => {},
         }
+        if o.usermap != "" { out.push(std.bytes.of_str("--usermap=${o.usermap}")) }
+        if o.groupmap != "" { out.push(std.bytes.of_str("--groupmap=${o.groupmap}")) }
         if o.max_delete is .Some(n) { out.push(std.bytes.of_str("--max-delete=$n")) }
         if !o.backup_dir.is_empty() {
             out.push(b"--backup-dir".to_vec())

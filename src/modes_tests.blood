@@ -1,0 +1,47 @@
+namespace brsync
+
+test "chmod matches what stock rsync left" {
+    // For a file of mode 640, one of 755 and a directory of 700, with the umask at 027.
+    let cases: Vec<(str, u32, u32, u32)> = [
+        ("u+x", 0o740, 0o755, 0o700),
+        ("Dg+s,ug+w,Fo-w,+X", 0o660, 0o775, 0o2730),
+        ("D755,F600", 0o600, 0o600, 0o755),
+        ("g=u", 0o660, 0o775, 0o770),
+        ("a+rwx,o-w", 0o775, 0o775, 0o775),
+        ("+w", 0o640, 0o755, 0o700),
+        ("go=", 0o600, 0o700, 0o700),
+        ("u=rw,go=r", 0o644, 0o644, 0o644),
+        ("o+t", 0o1640, 0o1755, 0o1700),
+        ("F+x", 0o750, 0o755, 0o700),
+        ("ug=rwX", 0o660, 0o775, 0o770),
+        ("-r", 0o200, 0o315, 0o300),
+    ]
+    for (text, file, script, dir) in cases {
+        let rules = parse_chmod(text)?
+        assert change_mode(rules, S_IFREG | 0o640, 0o027) & 0o7777 == file
+        assert change_mode(rules, S_IFREG | 0o755, 0o027) & 0o7777 == script
+        assert change_mode(rules, S_IFDIR | 0o700, 0o027) & 0o7777 == dir
+    }
+    for bad in ["zz", "888", "u+q", "", "u", "g=ur", "12345"] { assert (try parse_chmod(bad)).is_err() }
+    assert change_mode(parse_chmod("a-rwx")?, S_IFLNK | 0o777, 0) == S_IFLNK | 0o777
+}
+
+test "executability follows reading" {
+    assert executable_like(0o755, 0o640) == 0o750 && executable_like(0o711, 0o444) == 0o555
+    assert executable_like(0o755, 0o611) == 0o611 && executable_like(0o644, 0o755) == 0o644
+}
+
+test "owners map by number, range, name and pattern" {
+    provide { Posix, std.Unsafe } { provide { Accounts.Live } {
+        let (rules, unknown) = parse_id_map(.User, "0-5:77,daemo*:4,www:6,:88,*:99,1:no such user here")?
+        assert unknown.len() == 1
+        assert mapped_id(rules, 3, b"bin") is .Some(a) && a == 77
+        assert mapped_id(rules, 40, b"daemon") is .Some(b) && b == 4
+        assert mapped_id(rules, 41, b"www") is .Some(c) && c == 6
+        assert mapped_id(rules, 42, b"") is .Some(d) && d == 88
+        assert mapped_id(rules, 43, b"else") is .Some(e) && e == 99
+        let (none, _) = parse_id_map(.User, "root:0")?
+        assert mapped_id(none, 9, b"rooty").is_none()
+        assert (try parse_id_map(.User, "1")).is_err()
+    } }
+}

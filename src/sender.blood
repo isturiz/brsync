@@ -7,6 +7,10 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         else if c.is_server { receive_from_names(mut c)? }
         else { read_from_names(o, false)? }
     let w: Walked = walk_sources(mut c, o, o.paths, names, seeding.kind)?
+    if !o.server && !o.chmod.is_empty() {
+        let mask: u32 = current_umask()
+        for i in 0..w.list.len() { w.list[i].mode = change_mode(o.chmod, w.list[i].mode, mask) }
+    }
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
     send_list(mut c, w.list, f, w.io_error)?

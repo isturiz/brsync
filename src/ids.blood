@@ -66,21 +66,85 @@ pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind) needs { std.os.Li
     c.write_number(0)?
 }
 
-/// Reads the names and gives every entry the number its owner has here.
-pub fn receive_names(mut c: Conn, mut list: Vec<Entry>, kind: IdKind) needs { std.os.Libc, Accounts } fails { Fault } {
-    let here: Map<u32, u32> = Map.new()
+/// Reads the names that go with the ids in the list.
+pub fn receive_names(mut c: Conn) -> Map<u32, Vec<u8>> needs { std.os.Libc } fails { Fault } {
+    let names: Map<u32, Vec<u8>> = Map.new()
     loop {
         let id: u32 = c.read_number()?.to_u32()
-        if id == 0 { break }
+        if id == 0 { return names }
         let len: u64 = c.read_u8()?.to_u64()
-        let name: Vec<u8> = c.take(len)?.to_vec()
-        if Accounts.number_of(kind, name) is .Some(local) { here.insert(id, local) }
+        names.insert(id, c.take(len)?.to_vec())
     }
-    for i in 0..list.len() {
-        if kind is .User {
-            if here.lookup(list[i].uid) is .Some(local) { list[i].uid = local }
-        } else if here.lookup(list[i].gid) is .Some(local) {
-            list[i].gid = local
+}
+
+@derive(Eq, Show)
+pub enum IdFrom {
+    Range { low: u32, high: u32 },
+    /// A name, maybe with wildcards. Ids without a name have an empty one.
+    Named { pattern: Vec<u8> },
+}
+
+/// One `FROM:TO` of `--usermap` or `--groupmap`.
+pub struct IdRule { pub from: IdFrom, pub to: u32 }
+
+/// Reads a map. `TO` is a name or number here; the names nobody has come back in the second list.
+pub fn parse_id_map(kind: IdKind, text: str) -> (Vec<IdRule>, Vec<str>) needs { Accounts } fails { Fault } {
+    let rules: Vec<IdRule> = []
+    let unknown: Vec<str> = []
+    if text == "" { return (rules, unknown) }
+    for part in text.split(",") {
+        let option: str = if kind is .User { "--usermap" } else { "--groupmap" }
+        let colon: u64 = part.find(":") ?? fail Fault.new(EXIT_SYNTAX, "No colon found in $option: $part")
+        let from: str = part[0..colon].clone()
+        let to: str = part[colon + 1..part.len()].clone()
+        let dash: u64 = from.find("-") ?? from.len()
+        let low: Option<u32> = plain_number(from[0..dash])
+        let high: Option<u32> = if dash < from.len() { plain_number(from[dash + 1..from.len()]) } else { low }
+        let source: IdFrom = .Named { pattern: std.bytes.of_str(from) }
+        if low is .Some(a) && high is .Some(b) { source = .Range { low: a, high: b } }
+        let target: Option<u32> = plain_number(to)
+        if target.is_none() { target = Accounts.number_of(kind, to) }
+        if target is .Some(id) { rules.push(IdRule { from: move source, to: id }) } else { unknown.push(to) }
+    }
+    (rules, unknown)
+}
+
+priv fn plain_number(text: str) -> Option<u32> {
+    if text == "" { return .None }
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return .None } }
+    try { .Some(std.num.parse_u64(text)?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// What the first rule that fits makes of `id`.
+pub fn mapped_id(rules: Vec<IdRule>, id: u32, name: [u8]) -> Option<u32> {
+    for r in rules {
+        let fits: bool = match r.from {
+            .Range { low, high } => id >= low && id <= high,
+            .Named { pattern } => wild_match(pattern, name),
         }
+        if fits { return .Some(r.to) }
+    }
+    .None
+}
+
+/// Gives every entry the number its owner or group has here: by the user's map first, then by
+/// name, and by number when neither knows it.
+pub fn settle_ids(mut c: Conn, mut list: Vec<Entry>, kind: IdKind, names: Map<u32, Vec<u8>>, map: str) needs { std.os.Libc, Accounts } fails { Fault } {
+    let (rules, unknown) = parse_id_map(kind, map)?
+    for u in unknown { warn(mut c, "Unknown ${if kind is .User { "--usermap" } else { "--groupmap" }} name on receiver: $u")? }
+    if rules.is_empty() && names.is_empty() { return }
+    let known: Map<u32, u32> = Map.new()
+    for i in 0..list.len() {
+        let id: u32 = if kind is .User { list[i].uid } else { list[i].gid }
+        let here: u32 = known.lookup(id) ?? id
+        if !known.contains(id) {
+            let name: Vec<u8> = names.lookup(id) ?? Vec.new<u8>()
+            // Nobody sends the name of number zero, because it's root everywhere.
+            if id == 0 { name = Accounts.name_of(kind, 0) ?? b"root".to_vec() }
+            if mapped_id(rules, id, name) is .Some(to) { here = to }
+            else if id != 0 && !name.is_empty() { here = Accounts.number_of(kind, name) ?? id }
+            known.insert(id, here)
+        }
+        if kind is .User { list[i].uid = here } else { list[i].gid = here }
     }
 }

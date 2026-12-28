@@ -78,9 +78,13 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
     let list: Vec<Entry> = std.mem.take(mut got.list)
-    if f.ids_by_name {
-        if f.uid { receive_names(mut c, mut list, .User)? }
-        if f.gid { receive_names(mut c, mut list, .Group)? }
+    let users: Map<u32, Vec<u8>> = if f.uid && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
+    let groups: Map<u32, Vec<u8>> = if f.gid && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
+    if f.uid { settle_ids(mut c, mut list, .User, users, o.usermap)? }
+    if f.gid { settle_ids(mut c, mut list, .Group, groups, o.groupmap)? }
+    if !o.server && !o.chmod.is_empty() {
+        let mask: u32 = current_umask()
+        for i in 0..list.len() { list[i].mode = change_mode(o.chmod, list[i].mode, mask) }
     }
     if c.protocol < 30 {
         let theirs: i32 = c.read_i32()?
@@ -326,7 +330,9 @@ priv fn Receiver.may_give(r: Receiver, gid: u32) -> bool { r.root || r.groups.co
 
 priv fn same_time(o: Options, a: i64, b: i64) -> bool { a <= b + o.modify_window && b <= a + o.modify_window }
 
-priv fn keeps_time(o: Options, mode: u32) -> bool { o.times && !(is_dir(mode) && o.omit_dir_times) }
+priv fn keeps_time(o: Options, mode: u32) -> bool {
+    o.times && !(is_dir(mode) && o.omit_dir_times) && !(is_link(mode) && o.omit_link_times)
+}
 
 /// What differs between an entry and the file that is there.
 priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 {
@@ -334,6 +340,7 @@ priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 
     if is_reg(e.mode) && e.size != m.size { flags = flags | ITEM_SIZE }
     if keeps_time(o, e.mode) && !same_time(o, e.mtime, m.mtime) { flags = flags | ITEM_TIME }
     if o.perms && !is_link(e.mode) && (e.mode ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
+    if !o.perms && o.executability && is_reg(e.mode) && (e.mode & 0o111 == 0) != (m.mode & 0o111 == 0) { flags = flags | ITEM_PERMS }
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
     if o.group && e.gid != m.gid && r.may_give(e.gid) { flags = flags | ITEM_GROUP }
     flags
@@ -342,7 +349,10 @@ priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 
 /// The permissions entry `e` ends up with, given what's there now.
 priv fn Receiver.final_mode(r: Receiver, o: Options, e: Entry, there: Option<Meta>) -> u32 {
     if o.perms { return e.mode & 0o7777 }
-    if there is .Some(m) && (m.mode & S_IFMT) == (e.mode & S_IFMT) { return m.mode & 0o7777 }
+    if there is .Some(m) && (m.mode & S_IFMT) == (e.mode & S_IFMT) {
+        let now: u32 = m.mode & 0o7777
+        return if o.executability && is_reg(e.mode) { executable_like(e.mode, now) } else { now }
+    }
     e.mode & 0o777 & ~r.mask
 }
 
@@ -462,7 +472,14 @@ priv fn Receiver.set_attributes(r: Receiver, o: Options, dir: std.os.BorrowedDir
         change_owner(dir, leaf, e, flags)?
         if o.perms && !is_link(e.mode) { perms = true }
     }
-    if perms { set_mode(dir, leaf, e.mode)? }
+    if perms {
+        let mode: u32 = e.mode
+        if !o.perms {
+            // Only --executability gets here: what it gives depends on what there is.
+            mode = r.final_mode(o, e, .Some(Meta.from_stat(dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)))
+        }
+        set_mode(dir, leaf, mode)?
+    }
     if flags & ITEM_TIME != 0 { set_mtime(dir, leaf, e.mtime, e.nsec)? }
 }
 

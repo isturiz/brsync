@@ -1,0 +1,118 @@
+/// `--chmod`: changes to permissions, written as `chmod` takes them.
+namespace brsync
+
+@derive(Copy, Eq, Show)
+priv enum ModeOp { Add, Remove, Set }
+
+/// One comma-separated part of `--chmod`.
+@derive(Copy, Eq, Show)
+pub struct ModeRule {
+    priv files: bool
+    priv dirs: bool
+    /// All the bits, when they were given in octal.
+    priv exact: Option<u32>
+    priv op: ModeOp
+    /// One bit for each of user, group and others: 0o111 is everybody.
+    priv who: u32
+    /// Nobody was named, which means everybody, as far as the umask lets them.
+    priv masked: bool
+    priv bits: u32
+    /// `X`: execute, but only for directories and what somebody can execute already.
+    priv search: bool
+    /// Set-id and sticky bits.
+    priv special: u32
+    /// `g=u`: the bits come from there, this many places up.
+    priv copy: Option<u32>
+}
+
+pub fn parse_chmod(text: str) -> Vec<ModeRule> fails { Fault } {
+    let out: Vec<ModeRule> = []
+    for part in text.split(",") { out.push(parse_mode_rule(part, text)?) }
+    out
+}
+
+priv fn parse_mode_rule(part: str, whole: str) -> ModeRule fails { Fault } {
+    let b: [u8] = part
+    let r = ModeRule {
+        files: true, dirs: true, exact: .None, op: .Add, who: 0, masked: false, bits: 0,
+        search: false, special: 0, copy: .None,
+    }
+    let bad = Fault.new(EXIT_SYNTAX, "Invalid argument passed to --chmod ($whole)")
+    let at: u64 = 0
+    if at < b.len() && b[at] == 'D' { r.files = false; at += 1 }
+    else if at < b.len() && b[at] == 'F' { r.dirs = false; at += 1 }
+    if at < b.len() && b[at] >= '0' && b[at] <= '7' {
+        let x: u32 = 0
+        for i in at..b.len() {
+            if b[i] < '0' || b[i] > '7' || x > 0o777 { fail bad }
+            x = x * 8 + (b[i] - '0').to_u32()
+        }
+        r.exact = .Some(x)
+        return r
+    }
+    while at < b.len() && b[at] != '+' && b[at] != '-' && b[at] != '=' {
+        match b[at] {
+            'u' => r.who = r.who | 0o100,
+            'g' => r.who = r.who | 0o010,
+            'o' => r.who = r.who | 0o001,
+            'a' => r.who = r.who | 0o111,
+            _ => fail bad,
+        }
+        at += 1
+    }
+    if at == b.len() { fail bad }
+    r.op = if b[at] == '+' { .Add } else if b[at] == '-' { .Remove } else { .Set }
+    at += 1
+    if r.who == 0 { r.who = 0o111; r.masked = true }
+    let plain: bool = false
+    while at < b.len() {
+        match b[at] {
+            'r' => { r.bits = r.bits | 4; plain = true },
+            'w' => { r.bits = r.bits | 2; plain = true },
+            'x' => { r.bits = r.bits | 1; plain = true },
+            'X' => { r.search = true; plain = true },
+            's' => {
+                if r.who & 0o100 != 0 { r.special = r.special | 0o4000 }
+                if r.who & 0o010 != 0 { r.special = r.special | 0o2000 }
+                plain = true
+            },
+            't' => { r.special = r.special | 0o1000; plain = true },
+            'u' => { if plain || r.copy.is_some() { fail bad }; r.copy = .Some(6) },
+            'g' => { if plain || r.copy.is_some() { fail bad }; r.copy = .Some(3) },
+            'o' => { if plain || r.copy.is_some() { fail bad }; r.copy = .Some(0) },
+            _ => fail bad,
+        }
+        at += 1
+    }
+    if plain && r.copy.is_some() { fail bad }
+    r
+}
+
+/// The mode after all the rules. Symlinks have none worth changing.
+pub fn change_mode(rules: Vec<ModeRule>, mode: u32, umask: u32) -> u32 {
+    if is_link(mode) { return mode }
+    let now: u32 = mode
+    for r in rules {
+        if if is_dir(mode) { !r.dirs } else { !r.files } { continue }
+        if r.exact is .Some(x) { now = (now & ~0o7777u32) | x; continue }
+        let bits: u32 = r.bits
+        if r.copy is .Some(shift) { bits = (now >> shift) & 7 }
+        if r.search && (is_dir(mode) || now & 0o111 != 0) { bits = bits | 1 }
+        let change: u32 = bits * r.who
+        if r.masked { change = change & ~umask }
+        change = change | r.special
+        now = match r.op {
+            .Add => now | change,
+            .Remove => now & ~change,
+            .Set => (now & ~(7 * r.who)) | change,
+        }
+    }
+    now
+}
+
+/// `--executability`: only who can read may execute, and only whether anybody can is copied.
+pub fn executable_like(source: u32, here: u32) -> u32 {
+    if source & 0o111 == 0 { return here & ~0o111u32 }
+    if here & 0o111 != 0 { return here }
+    here | ((here & 0o444) >> 2)
+}
