@@ -205,6 +205,8 @@ pub struct Walker {
     kind: HashKind
     /// Which group a (device, inode) pair is.
     groups: Map<(u64, u64), u64>
+    /// When the files with several names were read last, before any of them was sent.
+    read_at: Map<(u64, u64), i64>
     /// The directories that `Entry.root` numbers.
     pub bases: Vec<Base>
     /// With incremental recursion: what to look into once the turn of a directory comes.
@@ -261,7 +263,7 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 
 /// Builds the unsorted list for `paths`. With incremental recursion, only its first piece.
 pub fn Walker.start(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walker needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
-    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), bases: Vec.new(), later: Map.new(), way: (0, Vec.new()) }
+    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), read_at: Map.new(), bases: Vec.new(), later: Map.new(), way: (0, Vec.new()) }
     for s in list_sources(o, paths, names) {
         let index: u64 = w.bases.find_index({ b => b.path == s.base && b.given == s.given }) ?? w.bases.len()
         if index == w.bases.len() { w.bases.push(Base { path: s.base.clone(), given: s.given, through: Vec.new() }) }
@@ -537,6 +539,11 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         }
     } else if is_device(m.mode) || is_special(m.mode) {
         e.size = 0
+    }
+    if o.atimes && is_reg(m.mode) && m.nlink > 1 {
+        // By the turn of its next name it may have been read, and by this program.
+        e.atime = w.read_at.lookup((m.dev, m.ino)) ?? m.atime
+        w.read_at.insert((m.dev, m.ino), e.atime)
     }
     if o.hard_links && !is_dir(m.mode) && m.nlink > 1 {
         let key: (u64, u64) = (m.dev, m.ino)

@@ -1660,6 +1660,30 @@ def counts_empty(s, d): write(f"{s}/c/f"); os.makedirs(f"{s}/a/b")
 for name in ("md4", "md5", "sha1", "xxh64", "xxh3", "xxh128", "md5,md4", "md4,md5", "auto"):
     setup = lambda s, d: delta(s, d); setup.__name__ = "matches_with_" + name.replace(",", "_"); told(f"-a --stats --no-whole-file --checksum-choice={name}", protocols=(29, 30, 31), no_local=True)(setup)
 
+# Reading a file for one of its names is no access for the others.
+@scenario("-aU", atimes=True)
+def atimes_of_other_names(s, d):
+    for k in range(40): write(f"{s}/d{k:02}/f", noise(3000 + k)); os.utime(f"{s}/d{k:02}/f", (T0 - k, T0 + k)); os.makedirs(f"{s}/e{k:02}"); os.link(f"{s}/d{k:02}/f", f"{s}/e{k:02}/g")
+
+# The other names of a file say little in a list, and what comes next is compared with what they have.
+def after_other_names(s, d):
+    for n, seen in (("a", 7), ("b", 9), ("d", 7), ("e", 9), ("g", 9), ("i", 7)): write(f"{s}/{n}", n, T0 + seen)
+    os.link(f"{s}/a", f"{s}/c"); os.link(f"{s}/b", f"{s}/f"); os.link(f"{s}/a", f"{s}/h")
+    for n, seen in (("a", 7), ("b", 9), ("d", 7), ("e", 9), ("g", 9), ("i", 7)): os.utime(f"{s}/{n}", (T0 - seen, T0 + seen))
+for name, options in (("", "-aHU"), ("_at_once", "-aHU --no-i-r")):
+    setup = lambda s, d: after_other_names(s, d); setup.__name__ = "after_other_names" + name; scenario(options, protocols=(30, 31), atimes=True)(setup)
+
+def nodes_after_other_names(s, d):
+    os.makedirs(s, exist_ok=True)
+    for n, major, minor in (("a", 1, 3), ("b", 5, 0), ("d", 1, 5), ("e", 5, 1), ("g", 5, 2), ("i", 1, 7)): os.mknod(f"{s}/{n}", stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    os.link(f"{s}/a", f"{s}/c"); os.link(f"{s}/b", f"{s}/f"); os.link(f"{s}/a", f"{s}/h")
+    # And back to the one before, with pipes in between.
+    os.mkfifo(f"{s}/n"); os.link(f"{s}/n", f"{s}/p")
+    for n, major, minor in (("j", 5, 3), ("l", 5, 4), ("o", 5, 5), ("q", 5, 6), ("s", 1, 8)): os.mknod(f"{s}/{n}", stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    os.link(f"{s}/a", f"{s}/k"); os.link(f"{s}/a", f"{s}/r")
+for name, options in (("", "-aH"), ("_at_once", "-aH --no-i-r")):
+    setup = lambda s, d: nodes_after_other_names(s, d); setup.__name__ = "nodes_after_other_names" + name; scenario(options, protocols=True, root=True, itemize=False)(setup)
+
 for name, options in (("list", "-av"), ("list_at_once", "-av --no-i-r"), ("deltas", "-avv --no-whole-file"), ("whole", "-avv -W"), ("stats", "-a --stats --no-i-r"), ("silenced", "-av --info=flist0"), ("quiet", "-avq")):
     setup = lambda s, d: delta(s, d); setup.__name__ = "announces_" + name; told(options)(setup)
 
@@ -2547,7 +2571,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENAR
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
-OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "atimes_of_other_names", "after_other_names", "after_other_names_at_once", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"copy_links_by_checksum": "takes the checksum of the symlink"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has no --fake-super, and leaves the permissions of symlinks" for s in SCENARIOS if s["name"].startswith("links_")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})

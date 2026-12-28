@@ -171,6 +171,8 @@ priv struct Last {
     uid: u32 = 0
     gid: u32 = 0
     major: u32 = 0
+    /// Only protocol 27 looks back at this one.
+    minor: u32 = 0
     dev: i64 = 0
 }
 
@@ -323,6 +325,7 @@ priv fn ListWriter.send_entry(mut w: ListWriter, mut c: Conn, e: Entry, index: i
     if atime { w.last.atime = e.atime }
     if f.uid { w.last.uid = e.uid }
     if f.gid { w.last.gid = e.gid }
+    if rdev && is_device(e.mode) { w.last.major = e.major }
     if first is .Some(at) {
         c.write_varlong(at.to_i64(), 1)?
         // The rest is known, unless it went with an earlier piece.
@@ -344,7 +347,7 @@ priv fn ListWriter.send_entry(mut w: ListWriter, mut c: Conn, e: Entry, index: i
         if c.protocol < 28 {
             c.write_i32(((e.minor & 0xff) | ((e.major & 0xfff) << 8) | ((e.minor & 0xf_ff00) << 12)).to_i32())?
         } else {
-            if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())?; w.last.major = e.major }
+            if flags & X_SAME_MAJOR == 0 { c.write_number(e.major.to_i32())? }
             if !modern && flags & X_MINOR_8_OLD != 0 { c.write_u8(e.minor.to_u8())? }
             else { c.write_number(e.minor.to_i32())? }
         }
@@ -476,6 +479,8 @@ priv fn ListReader.next_entry(mut r: ListReader, mut c: Conn, flags: u32, f: Fie
         e.digest = first.digest
         r.last.mode = e.mode
         r.last.mtime = e.mtime
+        if f.atimes { r.last.atime = e.atime }
+        if is_device(e.mode) { r.last.major = e.major }
         r.last.uid = e.uid
         r.last.gid = e.gid
         return e
@@ -515,9 +520,11 @@ priv fn ListReader.next_entry(mut r: ListReader, mut c: Conn, flags: u32, f: Fie
         if c.protocol < 28 {
             if flags & X_SAME_RDEV_OLD == 0 {
                 let rdev: u32 = c.read_i32()?.to_u32()
-                e.major = (rdev >> 8) & 0xfff
-                e.minor = (rdev & 0xff) | ((rdev >> 12) & 0xf_ff00)
+                r.last.major = (rdev >> 8) & 0xfff
+                r.last.minor = (rdev & 0xff) | ((rdev >> 12) & 0xf_ff00)
             }
+            e.major = r.last.major
+            e.minor = r.last.minor
         } else {
             if flags & X_SAME_MAJOR == 0 { r.last.major = c.read_number()?.to_u32() }
             e.major = r.last.major
