@@ -231,6 +231,8 @@ class Trial:
             path = f"{t.w}/{t.c[key]}"; lines = open(path, errors="replace").read().splitlines() if os.path.exists(path) else ["no file"]
             clean = [re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[\d+\] ", "", l).replace(str(t.port), "PORT").replace(t.w, "{W}") for l in lines]
             clean = [re.sub(r"(sent|received) [\d,]+ bytes", r"\1 N bytes", l) for l in clean if not re.match(r"rsyncd version|brsync|connect from|name lookup|sent 0 bytes", l)]
+            # The connection that only found out whether it listens can end in a complaint.
+            clean = [l for l in clean if not re.match(r"rsync: .*(safe_read failed|connection unexpectedly closed \(0 bytes)|rsync error: error in rsync protocol data stream \(code 12\)", l)]
             # One visit's last program may run while the next one begins.
             if key == "tells": clean = re.findall(r"(?:.*=.*\n)*.*(?:\n|$)", "\n".join(clean))
             seen[key] = sorted(clean)
@@ -253,7 +255,11 @@ def main():
         if ctx.stock: print(f"== {c['name']}"); [print("   ", k, "=", v) for k, v in seen[0].items()]; continue
         want, got = seen
         if c.get("stops"): want = {k: v for k, v in got.items() if not k.startswith("note")} | {"note 0": "the daemon doesn't answer"}
-        bad = [f"{k}: {got.get(k)!r}, not {want.get(k)!r}" for k in dict.fromkeys([*want, *got]) if want.get(k) != got.get(k)]
+        def apart(k):
+            a, b = got.get(k), want.get(k)
+            if not (isinstance(a, list) and isinstance(b, list)): return f"{k}: {a!r}, not {b!r}"
+            return f"{k}: {[x for x in a if a.count(x) > b.count(x)]} too much, {[x for x in b if b.count(x) > a.count(x)]} missing"
+        bad = [apart(k) for k in dict.fromkeys([*want, *got]) if want.get(k) != got.get(k)]
         if not bad: passed += 1; continue
         failed += 1; print(f"FAIL {c['name']}"); [print("   ", b[:400]) for b in bad[:6]]
     subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)
