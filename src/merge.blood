@@ -270,10 +270,19 @@ pub fn Filter.xattr_rules(f: Filter, path: [u8]) -> Vec<Rule> {
 pub fn Filter.start(mut f: Filter, move root: Vec<u8>, listed: bool, confined: bool) {
     if f.scopes.root == root && f.scopes.listed == listed && !f.scopes.sets.is_empty() { return }
     f.scopes = Scopes { root, listed, confined, by_dir: Map.new(), sets: Vec.new() }
+    f.real_dirs = Map.new()
+}
+
+/// Finds out where a directory of the transfer is, for the rules about what a module hides.
+pub fn Filter.locate(mut f: Filter, dir: [u8]) needs { std.os.Libc, Posix } {
+    if f.hidden.is_empty() || !f.scopes.confined { return }
+    let named: Vec<u8> = join_path(f.scopes.root, dir)
+    if real_place(b".", named, f.own_root) is .Some(real) { f.real_dirs.insert(dir.to_vec(), real) }
 }
 
 /// Reads the filter files of `dir` and of everything above it that wasn't read yet.
 pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Libc, Posix } fails { Fault } {
+    f.locate(dir)
     if f.merges.is_empty() || f.scopes.by_dir.contains(dir.to_vec()) { return }
     let is_root: bool = std.bytes.eq(dir, b".")
     let above: Vec<Vec<Rule>> = []

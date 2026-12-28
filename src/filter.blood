@@ -62,10 +62,15 @@ pub struct Filter {
     /// What a daemon's module doesn't show to its clients, nor lets them touch. The paths start at
     /// the module's root, wherever the transfer's is.
     pub hidden: Vec<Rule>
+    /// Where the directories that a symlink leads to are after all, from the module's root. The
+    /// names are the ones in the transfer.
+    pub real_dirs: Map<Vec<u8>, Vec<u8>>
+    /// Absolute symlinks start at the module's root.
+    pub own_root: bool
 }
 
 pub fn Filter.new() -> Filter {
-    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new(), hidden: Vec.new() }
+    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new(), hidden: Vec.new(), real_dirs: Map.new(), own_root: false }
 }
 
 priv fn ends_with(text: [u8], tail: [u8]) -> bool {
@@ -249,8 +254,10 @@ pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {
 /// Whether the daemon keeps `path`, which starts at the transfer's root, to itself.
 pub fn Filter.hides(f: Filter, path: [u8], dir: bool) -> bool {
     if f.hidden.is_empty() { return false }
-    if std.bytes.eq(path, b".") { return f.hides_in_module(f.scopes.root, true) }
-    f.hides_in_module(join_path(f.scopes.root, path), dir)
+    let itself: bool = std.bytes.eq(path, b".")
+    let above: [u8] = if itself || parent_of(path).is_empty() { b"." } else { parent_of(path) }
+    if f.real_dirs.lookup(above.to_vec()) is .Some(real) && f.hides_in_module(if itself { real.clone() } else { join_path(real, leaf_of(path)) }, dir) { return true }
+    if itself { f.hides_in_module(f.scopes.root, true) } else { f.hides_in_module(join_path(f.scopes.root, path), dir) }
 }
 
 /// The same for a path from the module's root. What is in a hidden directory is hidden too.

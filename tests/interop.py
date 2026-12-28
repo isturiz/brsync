@@ -1800,6 +1800,18 @@ use chroot = no
 read only = no
 include = /m/pub/open.key
 exclude = /m/secret *.key
+[kept]
+path = {work}
+use chroot = no
+read only = no
+munge symlinks = no
+exclude = /k/one/f /k/up/f~ /k/up/.parts/f /k/shut/
+[kept-jailed]
+path = {work}
+use chroot = yes
+read only = no
+munge symlinks = no
+exclude = /k/one/f /k/up/f~ /k/up/.parts/f /k/shut/
 [jailed]
 path = {work}
 use chroot = yes
@@ -2361,6 +2373,33 @@ def daemon_checks(ours, ref, ctx):
             check(f"reading {path}", not any("secret" in f for _, _, f in os.walk(leak)), "read a file outside the module")
         for path in ("escape/planted", "escape/", "../out/planted"):
             go(ref, "-a", f"{w}/f", f"{url}/{path}"); check(f"writing {path}", os.listdir(f"{ctx.tmp}/out") == ["secret"], os.listdir(f"{ctx.tmp}/out"))
+        # Nor does an option that names another place, or a symlink, reach a single file that a module excludes.
+        kept = ("one/f", "up/f~", "up/.parts/f", "shut/f")
+        def fill_kept():
+            for x in ("k", "x"): shutil.rmtree(f"{w}/{x}", ignore_errors=True)
+            for n in kept: write(f"{w}/k/{n}", b"hidden" + text(5000))
+            write(f"{w}/k/up/f", "old"); os.symlink("one", f"{w}/k/way"); os.symlink("shut", f"{w}/k/open"); os.symlink("/k/one", f"{w}/k/far"); os.symlink("/k/shut", f"{w}/k/wide")
+            write(f"{w}/x/f", b"client" + text(5000)); write(f"{w}/x/open/f", b"client" + text(5000)); write(f"{w}/x/open/new"); write(f"{w}/rules", "- g*\n"); shutil.rmtree(f"{w}/bare", ignore_errors=True); os.makedirs(f"{w}/bare/way"); os.makedirs(f"{w}/bare/far"); write(f"{w}/bare/way/g")
+        for program, module in [(p, m) for p in (ref, ours) for m in ("kept", "kept-jailed") if m == "kept" or os.geteuid() == 0]:
+            url = f"rsync://127.0.0.1:{ports[ours]}/{module}/k"
+            for options, place in [([f"--{kind}-dest={at}", "--size-only"], "up/") for kind in ("link", "copy", "compare") for at in ("/k/one", "../one", "/k/way", "/k/far")] + [
+                    (["-yy", "--copy-dest=/k/one", "-I"], "up/"), (["--partial-dir=/k/one"], "up/"), (["--partial-dir=../one"], "up/"), (["--partial-dir=.parts"], "up/"), (["--delay-updates", "--partial-dir=/k/one"], "up/"),
+                    (["-b"], "up/"), (["-b", "--inplace"], "up/"), (["-b", "--backup-dir=/k/one"], "up/"), (["-b", "--backup-dir=../way"], "up/"), (["-b", "--backup-dir=/k/far"], "up/"), (["--partial-dir=/k/far"], "up/"), (["-K"], ""), (["-K", "--delete"], ""), (["-K", "--inplace"], ""), (["-Kb"], ""), (["-K", "--ignore-existing"], ""),
+                    ([], "way/"), (["--delete"], "way/"), (["--inplace"], "way/"), (["-b"], "way/"), ([], "way/."), (["-R"], "way/"), (["--delete"], "open/"), ([], "far/"), (["-b"], "far/"), ([], "wide/")]:
+                fill_kept(); go(program, "-r", "--no-whole-file", *options, f"{w}/x/", f"{url}/{place}")
+                seen = {n: open(f"{w}/k/{n}", errors="replace").read(6) if os.path.exists(f"{w}/k/{n}") else None for n in (*kept, "up/f", "shut/new")}
+                check(f"what the module {module} keeps, with {options} in {place}", all(seen[n] == "hidden" for n in kept) and seen["up/f"] in ("old", "client", None) and seen["shut/new"] is None, seen)
+            for options in (["--delete"], ["--delete-delay"], ["--delete", "-b", "--backup-dir=/old"], ["--delete", "--force"], ["--delete", "-y"]):
+                fill_kept(); go(program, "-rK", *options, f"{w}/bare/", f"{url}/"); seen = [os.path.exists(f"{w}/k/{n}") for n in kept[:1]]
+                check(f"what the module {module} keeps in a linked directory, with {options}", seen == [True], seen)
+            # A file of rules counts as read if what it leaves out isn't there.
+            for path, options, name in [("way/", o, "g") for o in ([], ["-L"], ["-k"])] + [("", ["-L"], "way/g"), ("", ["-k"], "way/g")] + [("far/", [], "g")] * (module == "kept-jailed"):
+                fill_kept(); shutil.copy(f"{w}/rules", f"{w}/k/one/f"); write(f"{w}/k/one/g"); write(f"{w}/k/up/f", "- z\n"); shutil.rmtree(leak, ignore_errors=True)
+                got = go(program, "-r", *options, "-f", ": f", f"{url}/{path}", f"{leak}/"); check(f"rules that the module {module} keeps, from {path} with {options}", os.path.exists(f"{leak}/{name}"), got)
+            for options in ([], ["-L"], ["-k"], ["-R"], ["-RL"], ["--copy-unsafe-links"]):
+                for path in ("", "open/", "open/f", "open/.", "way/f", "way/", "way/.", "up/../way/", "one/f", "far/", "far/f", "wide/", "wide/f"):
+                    fill_kept(); shutil.rmtree(leak, ignore_errors=True); go(program, "-r", *options, f"{url}/{path}", f"{leak}/")
+                    check(f"reading {module} {path} with {options}", not any(open(f"{b}/{n}", errors="replace").read(6) == "hidden" for b, _, fs in os.walk(leak) for n in fs if not os.path.islink(f"{b}/{n}")), "read what the module keeps")
         for option in ("--exclude-from=/etc/passwd", "--insecure-links", "--copy-devices", "--copy-as=root", f"--log-file={ctx.tmp}/planted"):
             code, out = go(ref, "-a", f"-M{option}", f"{url}/f", f"{ctx.tmp}/got2"); check(f"refuses {option}", code != 0 and b"root:" not in out, (code, out))
     finally:

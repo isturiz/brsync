@@ -71,6 +71,8 @@ pub struct Receiver {
     /// Other trees are kept in one list: first the ones of `--link-dest` and its relatives, then
     /// those of an absolute `--partial-dir` and of `--temp-dir`.
     alternatives: u64
+    /// Where those of `--link-dest` and its relatives are.
+    alternative_roots: Vec<Vec<u8>>
     partial_tree: Option<u64>
     temp_tree: Option<u64>
     /// Files that `--delay-updates` holds back.
@@ -167,7 +169,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         rename_to: .None, fresh: false, nowhere: false, whole_file: seeding.kind is .Off || (o.whole_file ?? local), asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), linkable: false, dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
-        alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
+        alternatives: 0, alternative_roots: Vec.new(), partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
         seen_dir: .None, seen: Vec.new(), removed: 0, removed_kinds: Kinds {}, made: Kinds {}, delete_refused: false, delete_unsafe: false, salt: random_number()?,
     }
     if c.debug.flist > 0 { c.inform(if r.whole_file { "delta-transmission disabled for local transfer or --whole-file" } else { "delta-transmission enabled" })? }
@@ -183,7 +185,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     let single: bool = r.rename_to.is_some()
     for dir in o.alt_dirs {
         match open_other(o, dest, single, dir) {
-            .Ok(t) => { t.follow_inside = true; others.push_linear(move t) },
+            .Ok(t) => { t.follow_inside = true; others.push_linear(move t); r.alternative_roots.push(alternative_path(o, dest, single, dir)) },
             .Err(_) => warn(mut c, "${match o.alt_use { .Link => "--link-dest", .Copy => "--copy-dest", .Skip => "--compare-dest" }} arg does not exist: ${shown(dir)}")?,
         }
     }
@@ -344,15 +346,41 @@ priv fn prune_empty_dirs(o: Options, mut list: Vec<Entry>) {
 priv fn Receiver.hides_option(r: Receiver, dest: [u8], path: [u8], relative: bool) -> bool needs { std.os.Libc, Posix } {
     if r.filter.hidden.is_empty() { return false }
     let whole: Vec<u8> = if relative && path[0] != '/' { join_path(dest, path) } else { path.to_vec() }
-    let inside: Vec<u8> = path_in_module(whole, "", false)
-    if r.filter.hides_in_module(inside, false) || r.filter.hides_in_module(inside, true) { return true }
-    // The same through a symlink.
-    let real: Vec<u8> = try {
-        let t: Tree = Tree.open_module(b".", false)?
+    r.hides_inside(path_in_module(whole, "", false))
+}
+
+/// The same for a path from the module's root, whatever is or isn't there.
+priv fn Receiver.hides_inside(r: Receiver, inside: [u8]) -> bool needs { std.os.Libc, Posix } {
+    if r.filter.hidden.is_empty() { return false }
+    let names: Vec<Vec<u8>> = [inside.to_vec()]
+    // It may have another name, through a symlink on the way or at the end.
+    try {
+        let t: Tree = Tree.open_module(b".", r.filter.own_root)?
         defer Tree.close(move t)
-        t.resolve(inside)?
-    } catch { std.os.Errno { .. } => return false }
-    r.filter.hides_in_module(real, false) || r.filter.hides_in_module(real, true)
+        try { names.push(t.resolve(inside)?) } catch { std.os.Errno { .. } => {} }
+        try { names.push(join_path(t.resolve(parent_of(inside))?, leaf_of(inside))) } catch { std.os.Errno { .. } => {} }
+    } catch { std.os.Errno { .. } => return true }
+    names.any({ n => r.filter.hides_in_module(n, false) || r.filter.hides_in_module(n, true) })
+}
+
+/// Whether the daemon keeps to itself what would be at `path` in the directory of `--partial-dir`.
+priv fn Receiver.hides_partial(r: Receiver, o: Options, path: [u8]) -> bool needs { std.os.Libc, Posix } {
+    if r.filter.hidden.is_empty() || o.partial_dir.is_empty() { return false }
+    let (_, place) = r.partial_place(o, path)
+    r.hides_inside(join_path(if is_absolute(o.partial_dir) { path_in_module(o.partial_dir, "", false) } else { r.filter.scopes.root.clone() }, place))
+}
+
+/// The same for the backup of `path`.
+priv fn Receiver.hides_backup(r: Receiver, o: Options, path: [u8]) -> bool needs { std.os.Libc, Posix } {
+    if r.filter.hidden.is_empty() { return false }
+    r.hides_inside(join_bytes(join_path(if r.backup_root.is_empty() { r.filter.scopes.root.clone() } else { r.backup_root.clone() }, path), o.suffix))
+}
+
+/// What directory `k` of `--link-dest` and its relatives has at `path`. What the daemon keeps to
+/// itself isn't there.
+priv fn Receiver.look_elsewhere(r: Receiver, mut others: Vec<Tree>, k: u64, path: Vec<u8>) -> Option<Meta> needs { std.os.Libc, Posix, XattrSys } {
+    let there: Option<Meta> = try { others[k].stat_as(path, r.fake)? } catch { std.os.Errno { .. } => .None }
+    if there.is_some() && r.hides_inside(join_path(r.alternative_roots[k], path)) { .None } else { there }
 }
 
 /// Decides whether `dest` is a directory to fill or the name for a single file.
@@ -435,6 +463,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         let listed: bool = false
         for e in r.list { if e.is_root() { listed = true } }
         r.filter.start(root, listed, o.confined)
+        r.filter.locate(b".")
     }
     try { if o.confined { Tree.open_confined(folder, o.own_root)? } else { Tree.open_trusted(o.trust_dest(), folder)? } } catch {
         e => fail Fault.os(EXIT_FILE_SELECT, "can't enter ${shown(folder)}", e),
@@ -845,7 +874,8 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         }
     }
     for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
-    if r.filter.hides(path, is_dir(mode)) {
+    // With --keep-dirlinks the way may be through a symlink.
+    if r.filter.hides(path, is_dir(mode)) || o.keep_dirlinks && r.hides_inside(join_path(r.filter.scopes.root, path)) {
         c.complain("this daemon refuses to receive ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(r.list[i].name)}\"")?
         if is_dir(mode) { r.blocked.push(path) }
         return
@@ -1281,6 +1311,11 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     }
     if there is .Some(m) && !(o.append is .Off) && m.size >= size { return }
     let flags: u32 = ITEM_TRANSFER
+    if r.hides_partial(o, path) || o.backup && there.is_some() && r.hides_backup(o, path) {
+        // Both would be places to overwrite it from.
+        c.complain("this daemon refuses what the ${if r.hides_partial(o, path) { "partial" } else { "old" }} version of \"${shown(path)}\" would be called")?
+        return
+    }
     if r.find_partial(o, mut tree, mut others, path) is .Some(m) {
         r.basis_of.insert(i, .Partial)
         flags = flags | r.differences(o, r.list[i], m)
@@ -1336,8 +1371,7 @@ priv fn Receiver.best_elsewhere(mut r: Receiver, o: Options, mut others: Vec<Tre
     let best: Option<Found> = .None
     let mode: u32 = r.list[i].mode
     for k in 0..r.alternatives {
-        let there: Option<Meta> = try { others[k].stat_as(path, r.fake)? } catch { std.os.Errno { .. } => .None }
-        let .Some(m) = there else { continue }
+        let .Some(m) = r.look_elsewhere(mut others, k, path) else { continue }
         if (m.mode & S_IFMT) != (mode & S_IFMT) { continue }
         let differs: u32 = r.differences(o, r.list[i], m) | (if r.xattr_change(o, mut others[k], path, i, true).is_some() { ITEM_XATTR } else { 0 }) | r.acl_change(o, mut others[k], path, i)
         let current: bool = if is_dir(mode) { true } else if is_reg(mode) { r.is_current(o, mut others[k], i, path, m) } else { is_same_special(mut others[k], path, r.list[i], m, r.fake) }
@@ -1541,6 +1575,7 @@ priv fn Receiver.find_partial(r: Receiver, o: Options, mut tree: Tree, mut other
 priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, size: i64, mtime: i64) -> Option<Vec<u8>> needs { std.os.Libc, Posix } {
     let dir: Vec<u8> = parent_of(path).to_vec()
     if !(r.seen_dir is .Some(d) && d == dir) {
+        r.filter.locate(if dir.is_empty() { b".".to_vec() } else { dir.clone() })
         let found: Vec<Sibling> = []
         let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => Vec.new<DirItem>() }
         for item in names {
@@ -2048,6 +2083,10 @@ priv fn Receiver.open_backups(r: Receiver, o: Options) -> Tree needs { std.os.Li
 priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, path: Vec<u8>, replaced: bool) -> bool needs { std.os.Libc, Posix } fails { Fault } {
     let name: Vec<u8> = join_bytes(leaf_of(path), o.suffix)
     let temp: Vec<u8> = r.temp_name(name)
+    if r.hides_backup(o, path) {
+        c.complain("this daemon refuses what the old version of \"${shown(path)}\" would be called")?
+        return false
+    }
     let linked: bool = try {
         if r.backup_root.is_empty() {
             let dir = tree.parent(path)?
@@ -2157,7 +2196,7 @@ priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree
 
 /// Which name of a group gets the contents, and the others a link to it. The first that's here
 /// already is the one to update, or not even that. Entry `i` is the first of the group to come.
-priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64, i: u64) -> u64 needs { std.os.Libc, Posix } {
+priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64, i: u64) -> u64 needs { std.os.Libc, Posix, XattrSys } {
     let last: u64 = i
     for k in r.groups_of.lookup(group) ?? Vec.new() {
         if k < i { continue }
@@ -2167,7 +2206,7 @@ priv fn Receiver.choose_leader(r: Receiver, o: Options, mut tree: Tree, mut othe
         if here && !o.ignore_existing && !(there is .Some(m) && (r.is_newer(o, k, m) || r.is_complete(o, k, m) && !r.is_current(o, mut tree, k, r.path(k), m))) { return k }
         if here || o.existing { continue }
         // It can come from --link-dest and its relatives.
-        for n in 0..r.alternatives { if is_reg(r.list[k].mode) && (try { others[n].stat(r.path(k))? } catch { std.os.Errno { .. } => .None }) is .Some(m) && is_reg(m.mode) { return k } }
+        for n in 0..r.alternatives { if is_reg(r.list[k].mode) && r.look_elsewhere(mut others, n, r.path(k)) is .Some(m) && is_reg(m.mode) { return k } }
         // Anything but a file is made at once, without waiting to see if another name is here.
         if k == i || is_reg(r.list[k].mode) { last = k }
     }

@@ -308,7 +308,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     if !o.filter.hidden.is_empty() {
         o.filter.start(absolute_path(s.base, o.confined)?, std.bytes.eq(s.name, b"."), o.confined)
         // As if it weren't there, by its own name or through a symlink.
-        if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) || hides_behind(o, s.base, s.name) { fail std.os.Errno { code: std.os.ENOENT } }
+        if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) || hides_behind(o, s.base, s.name, s.contents) { fail std.os.Errno { code: std.os.ENOENT } }
     }
     if s.dotted && !std.bytes.eq(s.name, b".") {
         if !o.recursive && !o.dirs { c.inform("skipping directory .")? }
@@ -445,17 +445,22 @@ priv fn Walker.walk_dir(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tr
     into
 }
 
-/// Whether a path in a module leads to something that the module keeps to itself. A symlink at the
-/// end counts for itself unless they're followed.
-pub fn hides_behind(o: Options, base: [u8], name: [u8]) -> bool needs { std.os.Libc, Posix } {
-    let real: Vec<u8> = try {
-        let t: Tree = Tree.open_module(base, o.own_root)?
+/// Where `path`, from the directory `base` of a module, is after all the symlinks. Starts at the
+/// module's root.
+pub fn real_place(base: [u8], path: [u8], own_root: bool) -> Option<Vec<u8>> needs { std.os.Libc, Posix } {
+    try {
+        let t: Tree = Tree.open_module(base, own_root)?
         defer Tree.close(move t)
-        if o.follows_links() || std.bytes.eq(name, b".") { t.resolve(name)? } else {
-            let above: Vec<u8> = t.resolve(parent_of(name))?
-            if above.is_empty() { leaf_of(name).to_vec() } else { join_path(above, leaf_of(name)) }
-        }
-    } catch { std.os.Errno { .. } => return false }
+        .Some(t.resolve(path)?)
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Whether a path in a module leads to something that the module keeps to itself. A symlink at the
+/// end counts for itself unless they're followed, or a slash asks for what it leads to.
+pub fn hides_behind(o: Options, base: [u8], name: [u8], slash: bool) -> bool needs { std.os.Libc, Posix } {
+    let whole: bool = o.follows_links() || slash || std.bytes.eq(name, b".")
+    let real: Vec<u8> = real_place(base, if whole { name } else { parent_of(name) }, o.own_root) ?? return false
+    if !whole { real = if real.is_empty() { leaf_of(name).to_vec() } else { join_path(real, leaf_of(name)) } }
     o.filter.hides_in_module(real, false) || o.filter.hides_in_module(real, true)
 }
 

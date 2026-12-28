@@ -159,6 +159,8 @@ Like every rsync daemon, it sends data unencrypted.
 - A pull takes only the names that were asked for, minus the excluded ones,
   and only contents that were requested.
 - Names from the other side are escaped before they reach the terminal.
+- What a module excludes is out of its clients' reach: they can't list, read,
+  replace or delete it, not even with an option or a symlink that leads there.
 - A daemon started by root serves as `nobody` unless its module says otherwise.
 
 `tests/hostile.py` tries these with forged servers, with clients that ask a

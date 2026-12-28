@@ -714,6 +714,7 @@ priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<
     for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], v.module.name, o.relative) }
     o.filter.hidden = move hidden
     o.own_root = jailed && split == path.len()
+    o.filter.own_root = o.own_root
     o.expand_paths(true)
     o.munge_links = munge
     o.tame_links = !munge && !o.own_root
