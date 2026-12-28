@@ -36,7 +36,14 @@ test "arguments survive a remote shell" {
 }
 
 test "sizes for people" {
-    assert bytes_text(999, true) == "999" && bytes_text(1500, true) == "1.50K"
-    assert bytes_text(1_234_567, true) == "1.23M" && bytes_text(2_000_000_000, true) == "2.00G"
-    assert bytes_text(1_234_567, false) == "1,234,567"
+    assert count_text(1_234_567, 0) == "1234567" && count_text(1_234_567, 1) == "1,234,567"
+    // What rsync 3.5.2 says.
+    for (x, thousands, kibis) in [
+        (999u64, "999", "999"), (1005, "1.00K", "1,005"), (1535, "1.53K", "1.50Ki"), (9995, "9.99K", "9.76Ki"), (9996, "10.00K", "9.76Ki"),
+        (12345, "12.3K", "12.1Ki"), (99950, "100.0K", "97.6Ki"), (100500, "100K", "98.1Ki"), (101500, "102K", "99.1Ki"), (999500, "1000K", "976Ki"),
+        (1048575, "1.05M", "1024Ki"), (1048576, "1.05M", "1.00Mi"), (12345678901, "12.3G", "11.5Gi"), (1125899906842624, "1.13P", "1.00Pi"),
+    ] {
+        assert count_text(x, 2) == thousands && count_text(x, 3) == kibis
+    }
+    assert decimal(0.125, 2, false) == "0.12" && decimal(0.375, 2, false) == "0.38" && decimal(1234.5, 2, true) == "1,234.50"
 }

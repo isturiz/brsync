@@ -730,7 +730,13 @@ priv fn Receiver.set_xattrs(r: Receiver, mut c: Conn, mut tree: Tree, i: u64) ne
 /// Whether this process can hand files to group `gid`.
 priv fn Receiver.may_give(r: Receiver, gid: u32) -> bool { r.root || r.groups.contains(gid) }
 
-priv fn same_time(o: Options, a: i64, b: i64) -> bool { a <= b + o.modify_window && b <= a + o.modify_window }
+priv fn same_time(o: Options, a: i64, b: i64) -> bool {
+    let window: i64 = std.num.max(o.modify_window, 0)
+    a <= b + window && b <= a + window
+}
+
+/// `--modify-window=-1` looks at the nanoseconds as well.
+priv fn same_mtime(o: Options, e: Entry, m: Meta) -> bool { if o.modify_window < 0 { e.mtime == m.mtime && e.nsec == m.nsec } else { same_time(o, e.mtime, m.mtime) } }
 
 priv fn keeps_time(o: Options, mode: u32) -> bool {
     o.times && !(is_dir(mode) && o.omit_dir_times) && !(is_link(mode) && o.omit_link_times)
@@ -740,7 +746,7 @@ priv fn keeps_time(o: Options, mode: u32) -> bool {
 priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 {
     let flags: u32 = 0
     if is_reg(e.mode) && e.size != m.size { flags = flags | ITEM_SIZE }
-    if keeps_time(o, e.mode) && !same_time(o, e.mtime, m.mtime) { flags = flags | ITEM_TIME }
+    if keeps_time(o, e.mode) && !same_mtime(o, e, m) { flags = flags | ITEM_TIME }
     if o.perms && !is_link(e.mode) && (e.mode ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
     if !o.perms && o.executability && is_reg(e.mode) && (e.mode & 0o111 == 0) != (m.mode & 0o111 == 0) { flags = flags | ITEM_PERMS }
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
@@ -778,7 +784,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     if r.list[i].implied && !o.implied_dirs { return }
     let path: Vec<u8> = r.path(i)
     let mode: u32 = r.list[i].mode
-    if o.list_only { return list_entry(mut c, r.list[i])? }
+    if o.list_only { return list_entry(mut c, o, r.list[i])? }
     for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
     if r.filter.hides(path, is_dir(mode)) {
         c.complain("this daemon refuses to receive ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(r.list[i].name)}\"")?
@@ -1123,7 +1129,9 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     if there is .Some(m) && o.write_devices && is_device(m.mode) { there = .Some(as_file(mut tree, path, m)) }
     if there is .Some(m) {
         if is_reg(m.mode) {
-            if o.update && m.mtime > r.list[i].mtime + o.modify_window {
+            // A window makes more files count as newer, and a negative one fewer.
+            let newer: bool = r.list[i].mtime - m.mtime < o.modify_window
+            if o.update && newer {
                 if o.info.skip > 0 { c.inform("${shown(path)} is newer")? }
                 r.mark_ready(i)
                 return
@@ -1362,7 +1370,7 @@ priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, pat
         }
     }
     if o.size_only { return true }
-    !o.ignore_times && same_time(o, m.mtime, e.mtime)
+    !o.ignore_times && same_mtime(o, e, m)
 }
 
 /// Asks for the contents of entry `i`, describing the version that's here.
@@ -2021,27 +2029,19 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
 
 // ---- --list-only
 
-priv fn list_entry(mut c: Conn, e: Entry) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
-    let line = std.bytes.Bytes.new()
-    line.push_byte(
-        if is_dir(e.mode) { 'd' } else if is_link(e.mode) { 'l' } else if is_special(e.mode) { 'p' }
-        else if is_device(e.mode) { 'b' } else { '-' })
-    for shift in [6u32, 3, 0] {
-        let bits: u32 = (e.mode >> shift) & 7
-        line.push_byte(if bits & 4 != 0 { 'r' } else { '-' })
-        line.push_byte(if bits & 2 != 0 { 'w' } else { '-' })
-        line.push_byte(if bits & 1 != 0 { 'x' } else { '-' })
-    }
-    let size: str = grouped(e.size.to_u64())
-    for _ in size.len()..15 { line.push_byte(' ') }
-    line.push_str(size)
-    line.push_byte(' ')
-    line.push_str(local_time(e.mtime))
-    line.push_byte(' ')
-    line.push_str(shown(e.name))
-    if is_link(e.mode) { line.push_str(" -> "); line.push_str(shown(e.target)) }
-    line.push_byte('\n')
-    if !c.quiet { c.log.say(line) }
+priv fn list_entry(mut c: Conn, o: Options, e: Entry) needs { std.os.Libc, std.sys.Clock } fails { Fault } {
+    if c.quiet { return }
+    let kind: str = match e.mode & S_IFMT { S_IFDIR => "d", S_IFLNK => "l", S_IFIFO => "p", S_IFSOCK => "s", S_IFCHR => "c", S_IFBLK => "b", _ => "-" }
+    let line: str = "$kind${mode_text(e.mode)} "
+    let size: str = count_text(e.size.to_u64(), o.human)
+    for _ in size.len()..(if o.human == 0 { 11 } else { 14 }) { line.push(" ") }
+    line.push("$size ${local_time(e.mtime)} ")
+    if o.atimes { line.push(if is_dir(e.mode) { "                    " } else { "${local_time(e.atime)} " }) }
+    if o.crtimes { line.push("${local_time(e.birth)} ") }
+    let out: Vec<u8> = join_bytes(line, c.log.name(e.name))
+    if is_link(e.mode) && !e.target.is_empty() { out = join_bytes(join_bytes(out, b" -> "), c.log.name(e.target)) }
+    out.push('\n')
+    c.log.say(out)
 }
 
 /// 1234567 as `1,234,567`.

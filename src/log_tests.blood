@@ -71,9 +71,9 @@ test "times to stop at" {
 
 test "totals by type" {
     let k = Kinds {}
-    assert k.text() == "0"
+    assert k.text(1) == "0"
     for mode in [0o100644u32, 0o100600, 0o040755, 0o120777, 0o010644] { k.add(mode) }
-    assert k.text() == "5 (reg: 2, dir: 1, link: 1, special: 1)"
+    assert k.text(1) == "5 (reg: 2, dir: 1, link: 1, special: 1)"
 }
 
 test "socket options" {

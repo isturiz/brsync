@@ -18,12 +18,42 @@ priv fn cvs_words() -> Vec<Vec<u8>> needs { std.os.Libc, Posix, std.sys.Env } {
     out
 }
 
+priv fn json_list(names: str) -> str { "[\"${names.replace(" ", "\", \"")}\"]" }
+
+/// What stock rsync says with `-VV`, under the same names.
+priv fn version_json() -> str {
+    let linux: bool = std.os.linux()
+    """
+    {
+      "program": "brsync",
+      "version": "$VERSION",
+      "protocol": "$PROTOCOL_MAX.0",
+      "url": "https://github.com/isturiz/brsync",
+      "capabilities": {
+        "file_bits": 64, "inum_bits": 64, "timestamp_bits": 64, "long_int_bits": 64,
+        "socketpairs": true, "symlinks": true, "symtimes": true, "hardlinks": true,
+        "hardlink_specials": true, "hardlink_symlinks": true, "IPv6": true, "atimes": true,
+        "batchfiles": true, "inplace": true, "append": true, "ACLs": $linux, "xattrs": true,
+        "secluded_args": "optional", "iconv": true, "prealloc": $linux, "stop_at": true,
+        "crtimes": ${has_birth()}
+      },
+      "checksum_list": ${json_list("$CHECKSUMS none")},
+      "compress_list": ${json_list("$COMPRESSIONS none")},
+      "daemon_auth_list": ${json_list(PASSWORD_SUMS)},
+      "license": "MIT"
+    }
+
+    """
+}
+
 priv fn run() -> u8
     needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     std.sys.Process.ignore_sigpipe()
     try {
         let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
+        // It's only help on its own.
+        if args.len() == 1 && std.bytes.eq(args[0], b"-h") { write_fully(1, HELP); return 0 }
         let o: Options = Options.parse(args)?
         if o.help || args.is_empty() {
             write_fully(1, HELP)
@@ -33,8 +63,12 @@ priv fn run() -> u8
             write_fully(1, o.help_on)
             return 0
         }
-        if o.version {
-            write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
+        if o.version > 1 {
+            write_fully(1, version_json())
+            return 0
+        }
+        if o.version > 0 {
+            write_fully(1, "brsync  version $VERSION  protocol version $PROTOCOL_MAX\n")
             return 0
         }
         o.sums_offered = offered(std.os.env("RSYNC_CHECKSUM_LIST") ?? "", o.server, { n => if HashKind.named(n) is .Some(k) { .Some(k.name()) } else { .None } })

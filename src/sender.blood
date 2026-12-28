@@ -48,7 +48,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
 
     c.log.roots = [b.path.clone() for b in w.bases]
-    let out = TokenWriter.new(seeding.zip, o.compress_level, std.num.min(o.compress_threads, std.os.cpu_count()))
+    let out = TokenWriter.new(seeding.zip, seeding.zip.level(o.compress_level), std.num.min(o.compress_threads, std.os.cpu_count()))
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
     // Whatever is asked for again arrived damaged.

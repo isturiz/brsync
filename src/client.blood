@@ -255,17 +255,21 @@ pub fn run_client(mut o: Options) -> u8
     // Without a destination, the source is listed.
     let dest: Place = .Local { path: b".".to_vec() }
     if places.len() == 1 {
+        if !o.files_from.is_empty() { fail Fault.new(EXIT_SYNTAX, "--files-from needs a destination") }
         o.list_only = true
     } else {
         dest = places.pop() ?? .Local { path: Vec.new() }
     }
     if o.list_only && !o.recursive { o.dirs = true }
-    let sending: bool = places[0] is .Local
+    // A list of what's here needs nobody else, so what would send it does the listing's part.
+    let listing: bool = o.list_only && places[0] is .Local
+    if listing { dest = .Local { path: b".".to_vec() } }
+    let sending: bool = places[0] is .Local && !listing
     if !sending && !(dest is .Local) { fail Fault.new(EXIT_SYNTAX, "the source and the destination can't both be remote") }
     let paths: Vec<Vec<u8>> = []
     for p in places {
         match p {
-            .Local { path } => { if !sending { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same side") }; paths.push(path.clone()) },
+            .Local { path } => { if !sending && !listing { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same side") }; paths.push(path.clone()) },
             .Shell { host, path } => {
                 if !(places[0] is .Shell { host: first, .. } && (host == first || host == "")) { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same host") }
                 paths.push(path.clone())
@@ -291,6 +295,7 @@ pub fn run_client(mut o: Options) -> u8
         return run_with_daemon(mut o, host, port, sending, far_paths, paths, if dest is .Local { path } { path.clone() } else { Vec.new() }, deadline)?
     }
     if o.connect_timeout > 0 { fail Fault.new(EXIT_SYNTAX, "--contimeout is only for connections to a daemon") }
+    if !o.password_file.is_empty() { fail Fault.new(EXIT_SYNTAX, "--password-file is only for connections to a daemon") }
 
     let argv: Vec<Vec<u8>> = []
     let far_paths: Vec<Vec<u8>> = []
@@ -307,9 +312,9 @@ pub fn run_client(mut o: Options) -> u8
         // Both ends are here: the other one is another copy of this program.
         o.local = true
         let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
-        argv.push(if o.remote_path.is_empty() { std.bytes.of_str(me) } else { o.remote_path.clone() })
+        argv.push(std.bytes.of_str(me))
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
-        if dest is .Local { path } { far_paths.push(path.clone()) }
+        if listing { far_paths = paths.clone() } else if dest is .Local { path } { far_paths.push(path.clone()) }
     }
     o.sender = sending
     o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in paths]))
@@ -498,40 +503,66 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     exit_code(c)
 }
 
-/// A count of bytes, in units of 1000 with `-h`.
-pub fn bytes_text(x: u64, human: bool) -> str {
-    if !human || x < 1000 { return grouped(x) }
-    let units: [str; 5] = ["K", "M", "G", "T", "P"]
+/// A count for people. `level` is 0 for plain digits, 1 for groups of three, and with `-h` 2 for
+/// units of 1000 and 3 for units of 1024.
+pub fn count_text(x: u64, level: u32) -> str {
+    if level == 0 { "$x" } else if level == 1 || x < unit_of(level) { grouped(x) } else { in_units(x.to_f64(), level) }
+}
+
+priv fn unit_of(level: u32) -> u64 { if level > 2 { 1024 } else { 1000 } }
+
+/// As `12.3M`, or `11.8Mi` with units of 1024: at least three digits.
+pub fn in_units(x: f64, level: u32) -> str {
+    let units: [str; 6] = ["", "K", "M", "G", "T", "P"]
+    let unit: f64 = unit_of(level).to_f64()
     let at: u64 = 0
-    let scale: u64 = 1000
-    while at < 4 && x / scale >= 1000 { scale *= 1000; at += 1 }
-    let hundredths: u64 = (x / (scale / 100)) % 100
-    "${x / scale}.${pad2(hundredths)}${units[at]}"
+    let left: f64 = x
+    while at < 5 && left >= unit { left = left / unit; at += 1 }
+    if at == 0 { return "${left.to_u64()}" }
+    "${decimal(left, if left < 10.0 { 2 } else if left < 100.0 { 1 } else { 0 }, false)}${units[at]}${if level > 2 { "i" } else { "" }}"
+}
+
+/// With up to two decimals, rounded as C does: by what the number really holds, which for 1.535 is
+/// a bit less, and to even when it's exactly halfway.
+pub fn decimal(x: f64, places: u64, groups: bool) -> str {
+    let scale: u64 = match places { 0 => 1, 1 => 10, _ => 100 }
+    let whole: u64 = x.to_u64()
+    let part: u64 = ((x - whole.to_f64()) * 72057594037927936.0).to_u64() * scale
+    let half: u64 = 1 << 55
+    let rest: u64 = part & ((1 << 56) - 1)
+    let all: u64 = whole * scale + (part >> 56)
+    if rest > half || (rest == half && all % 2 == 1) { all += 1 }
+    let left: str = if groups { grouped(all / scale) } else { "${all / scale}" }
+    match places { 0 => left, 1 => "$left.${all % 10}", _ => "$left.${pad2(all % 100)}" }
+}
+
+priv fn rate_of(x: f64, level: u32) -> str {
+    if level > 1 && x >= unit_of(level).to_f64() { in_units(x, level) } else { decimal(x, 2, level > 0) }
 }
 
 priv fn summarize(mut c: Conn, o: Options, t: Totals, elapsed: u64) needs { std.os.Libc } {
     let out: str = c.progress.ending()
     if o.info.stats > 1 {
-        out.push("\nNumber of files: ${t.kinds.text()}\n")
-        out.push("Number of created files: ${t.created.text()}\n")
+        out.push("\nNumber of files: ${t.kinds.text(o.human)}\n")
+        out.push("Number of created files: ${t.created.text(o.human)}\n")
         // An older server doesn't say how many it deleted.
-        if c.protocol >= 31 { out.push("Number of deleted files: ${t.deleted.text()}\n") }
-        out.push("Number of regular files transferred: ${grouped(t.sent_files)}\n")
-        out.push("Total file size: ${bytes_text(t.size.to_u64(), o.human)} bytes\n")
-        out.push("Total transferred file size: ${bytes_text(t.sent_size.to_u64(), o.human)} bytes\n")
-        out.push("Literal data: ${bytes_text(t.literal, o.human)} bytes\n")
-        if c.protocol >= 33 { out.push("Number of 4 KiB logical blocks touched: ${grouped(t.touched)}\n") }
-        out.push("Matched data: ${bytes_text(t.matched, o.human)} bytes\n")
-        out.push("Total bytes sent: ${bytes_text(c.bytes_out, o.human)}\n")
-        out.push("Total bytes received: ${bytes_text(c.bytes_in, o.human)}\n")
+        if c.protocol >= 31 { out.push("Number of deleted files: ${t.deleted.text(o.human)}\n") }
+        out.push("Number of regular files transferred: ${count_text(t.sent_files, std.num.min(o.human, 1))}\n")
+        out.push("Total file size: ${count_text(t.size.to_u64(), o.human)} bytes\n")
+        out.push("Total transferred file size: ${count_text(t.sent_size.to_u64(), o.human)} bytes\n")
+        out.push("Literal data: ${count_text(t.literal, o.human)} bytes\n")
+        if c.protocol >= 33 { out.push("Number of 4 KiB logical blocks touched: ${count_text(t.touched, std.num.min(o.human, 1))}\n") }
+        out.push("Matched data: ${count_text(t.matched, o.human)} bytes\n")
+        out.push("Total bytes sent: ${count_text(c.bytes_out, o.human)}\n")
+        out.push("Total bytes received: ${count_text(c.bytes_in, o.human)}\n")
     }
     if o.info.stats > 0 {
         let moved: u64 = c.bytes_in + c.bytes_out
-        let rate: u64 = if elapsed == 0 { 0 } else { (moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u64() }
-        let hundredths: u64 = if moved == 0 { 0 } else { t.size.to_u64() * 100 / moved }
+        let rate: f64 = if elapsed == 0 { 0.0 } else { moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64() }
+        let speedup: f64 = if moved == 0 { 0.0 } else { t.size.to_f64() / moved.to_f64() }
         let dry: str = if o.only_batch { " (BATCH ONLY)" } else if o.dry_run { " (DRY RUN)" } else { "" }
-        out.push("\nsent ${bytes_text(c.bytes_out, o.human)} bytes  received ${bytes_text(c.bytes_in, o.human)} bytes  ${bytes_text(rate, o.human)} bytes/sec\n")
-        out.push("total size is ${bytes_text(t.size.to_u64(), o.human)}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
+        out.push("\nsent ${count_text(c.bytes_out, o.human)} bytes  received ${count_text(c.bytes_in, o.human)} bytes  ${rate_of(rate, o.human)} bytes/sec\n")
+        out.push("total size is ${count_text(t.size.to_u64(), o.human)}  speedup is ${decimal(speedup, 2, o.human > 0)}$dry\n")
     } else {
         c.log.keep("sent ${c.bytes_out} bytes  received ${c.bytes_in} bytes  total size ${t.size}")
     }

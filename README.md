@@ -26,6 +26,9 @@ that brsync doesn't have is an error, never ignored.
 - Compression (`-z`) with zstd, LZ4 or zlib. `--compress-threads` works for zlib
   too. `--skip-compress` really leaves out files that are compressed already,
   except with zstd; stock rsync 3.5 accepts it without doing it
+- `--compress-level` reaches the other side as it is. When brsync itself
+  compresses with zstd, it always works as hard, and from level 10 on it looks
+  8 MB back instead of 1 MB
 - Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
 - Access times (`-U`), if you keep them, and reading without changing them
 - Changing permissions and owners on the way (`--chmod`, `--chown`,

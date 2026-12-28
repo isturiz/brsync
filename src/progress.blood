@@ -4,7 +4,8 @@ namespace brsync
 @derive(Copy)
 pub struct Progress {
     pub on: bool = false
-    pub human: bool = false
+    /// As for `count_text`.
+    pub human: u32 = 1
     /// Entries of the list still to look at.
     pub left: u64 = 0
     started: u64 = 0
@@ -34,7 +35,7 @@ pub fn Conn.show_progress(mut c: Conn, file_done: u64, file_size: u64, last: boo
     let rate: f64 = done.to_f64() * 1_000_000_000.0 / elapsed.to_f64()
     let percent: u64 = if size == 0 { 100 } else { std.num.min(done * 100 / size, 100) }
     let seconds: u64 = if last && !whole { elapsed / 1_000_000_000 } else if rate < 1.0 { 0 } else { ((size - std.num.min(done, size)).to_f64() / rate).to_u64() }
-    let line: str = "\r${right(bytes_text(done, c.progress.human), 15)} ${right("$percent", 3)}% ${right(rate_text(rate), 11)}  ${right("${seconds / 3600}", 3)}:${two_digits(seconds / 60 % 60)}:${two_digits(seconds % 60)}"
+    let line: str = "\r${right("${count_text(done, c.progress.human)}B", 16)} ${right("$percent", 3)}% ${right(rate_text(rate, c.progress.human), 10)}  ${right("${seconds / 3600}", 3)}:${two_digits(seconds / 60 % 60)}:${two_digits(seconds % 60)}"
     if last {
         c.progress.files += 1
         c.progress.before += file_done
@@ -56,12 +57,5 @@ priv fn right(text: str, width: u64) -> str {
 
 priv fn two_digits(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
 
-priv fn rate_text(rate: f64) -> str {
-    let units: [str; 3] = ["kB/s", "MB/s", "GB/s"]
-    let at: u64 = 0
-    let x: f64 = rate / 1024.0
-    while at < 2 && x >= 1024.0 { x = x / 1024.0; at += 1 }
-    let hundredths: u64 = (x * 100.0).to_u64()
-    "${hundredths / 100}.${two_digits(hundredths % 100)}${units[at]}"
-}
-
+/// A plain number only if that's how all numbers are to be.
+priv fn rate_text(rate: f64, level: u32) -> str { "${if level == 0 { "${rate.to_u64()}" } else { in_units(rate, level) }}B/s" }

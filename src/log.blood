@@ -36,6 +36,7 @@ pub fn Info.of(verbose: u32) -> Info {
 pub fn Info.change(mut i: Info, text: str) fails { Fault } {
     for part in text.split(",") {
         let word: str = part.clone()
+        if word == "" { continue }
         let (lower, level) = subject_of(word)
         match lower {
             "backup" => i.backup = level,
@@ -117,6 +118,7 @@ pub fn Debug.of(verbose: u32) -> Debug {
 pub fn Debug.change(mut d: Debug, text: str) fails { Fault } {
     for part in text.split(",") {
         let word: str = part.clone()
+        if word == "" { continue }
         let (lower, level) = subject_of(word)
         match lower {
             "backup" => d.backup = level,
@@ -311,10 +313,10 @@ pub fn Logger.fill(l: Logger, format: str, e: Entry, code: str, op: str, other_n
         if b[at] != '%' { out.push_byte(b[at]); at += 1; continue }
         at += 1
         let left: bool = false
-        let groups: bool = false
+        let level: u32 = 0
         let width: u64 = 0
         while at < b.len() && is_modifier(b[at]) {
-            if b[at] == '-' { left = true } else if b[at] == '\'' { groups = true } else { width = std.num.min(width * 10 + (b[at] - '0').to_u64(), 1000) }
+            if b[at] == '-' { left = true } else if b[at] == '\'' { level += 1 } else { width = std.num.min(width * 10 + (b[at] - '0').to_u64(), 1000) }
             at += 1
         }
         if at == b.len() { return out }
@@ -326,7 +328,7 @@ pub fn Logger.fill(l: Logger, format: str, e: Entry, code: str, op: str, other_n
             'L' => if !other_name.is_empty() { join_bytes(b" => ", l.name(other_name)) }
                 else if is_link(e.mode) && !e.target.is_empty() { join_bytes(b" -> ", l.name(e.target)) } else { Vec.new() },
             'f' => l.name(l.full_name(e)),
-            'l' => std.bytes.of_str(if groups { grouped(e.size.to_u64()) } else { "${e.size}" }),
+            'l' => std.bytes.of_str(count_text(e.size.to_u64(), level)),
             'o' => std.bytes.of_str(op),
             't' => std.bytes.of_str(l.moment(l.now(), " ")),
             'M' => std.bytes.of_str(l.moment(e.mtime.saturating_mul(1_000_000_000), "-")),
@@ -436,11 +438,12 @@ pub fn Kinds.join(mut k: Kinds, other: Kinds) {
     k.reg += other.reg; k.dir += other.dir; k.link += other.link; k.dev += other.dev; k.special += other.special
 }
 
-pub fn Kinds.text(k: Kinds) -> str {
+pub fn Kinds.text(k: Kinds, level: u32) -> str {
+    let few: u32 = std.num.min(level, 1)
     let total: u64 = k.reg + k.dir + k.link + k.dev + k.special
     let parts: Vec<str> = []
     for (n, name) in [(k.reg, "reg"), (k.dir, "dir"), (k.link, "link"), (k.dev, "dev"), (k.special, "special")] {
-        if n > 0 { parts.push("$name: ${grouped(n)}") }
+        if n > 0 { parts.push("$name: ${count_text(n, few)}") }
     }
-    if parts.is_empty() { grouped(total) } else { "${grouped(total)} (${std.text.join(parts, ", ")})" }
+    if parts.is_empty() { count_text(total, few) } else { "${count_text(total, few)} (${std.text.join(parts, ", ")})" }
 }

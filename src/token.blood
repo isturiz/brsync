@@ -44,6 +44,16 @@ pub fn Zip.named(name: str) -> Option<Zip> {
     match name { "none" => .Some(.Off), "zlib" => .Some(.Zlib), "zlibx" => .Some(.Zlibx), "zstd" => .Some(.Zstd), "lz4" => .Some(.Lz4), _ => .None }
 }
 
+/// The level this compression works at when `asked` was asked for. Zlib's 0 is no compression.
+pub fn Zip.level(z: Zip, asked: Option<i64>) -> i64 {
+    match z {
+        .Off => asked ?? 0,
+        .Lz4 => 0,
+        .Zlib | .Zlibx => match asked ?? -1 { -1 => 6, 0 => 0, n => std.num.clamp(n, 1, 9) },
+        .Zstd => match asked ?? 0 { 0 => 3, n => std.num.clamp(n, -131072, 22) },
+    }
+}
+
 pub struct TokenWriter {
     priv zip: Zip
     /// The compressor in use. `Vec`s of at most one: their state is big.
@@ -61,7 +71,7 @@ pub struct TokenWriter {
     /// The last block of the run before.
     priv run_end: u64
     priv unflushed: bool
-    priv level: u8
+    priv level: i64
     priv threads: u64
     /// Data that waits until there's a share for every thread.
     priv waiting: std.bytes.Bytes
@@ -69,16 +79,17 @@ pub struct TokenWriter {
     priv in_frame: bool
 }
 
-pub fn TokenWriter.new(zip: Zip, level: u8, threads: u64) -> TokenWriter {
+/// `level` is what `Zip.level` says.
+pub fn TokenWriter.new(zip: Zip, level: i64, threads: u64) -> TokenWriter {
     let t = TokenWriter {
         zip, zlib: Vec.new(), zstd: Vec.new(), table: Vec.new(), stores: false, packed: std.bytes.Bytes.new(), run_start: 0, run_len: 0, run_end: 0,
         unflushed: false, level, threads, waiting: std.bytes.Bytes.new(), in_frame: false,
     }
     match zip {
         .Off | .Lz4 => {},
-        .Zlib | .Zlibx => t.zlib.push(Deflater.new(level)),
+        .Zlib | .Zlibx => t.zlib.push(Deflater.new(level.to_u8())),
         // The stream never ends, so nobody would see its checksum.
-        .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(zstd_options())),
+        .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(zstd_options(level))),
     }
     t
 }
@@ -157,13 +168,13 @@ priv fn TokenWriter.pack_together(mut t: TokenWriter) needs { std.tasks.Tasks } 
     let share: u64 = std.num.clamp((data.len() + t.threads - 1) / t.threads, least, most)
     let shares: u64 = (data.len() + share - 1) / share
     if shares < 2 { return t.pack(data) }
-    let level: u8 = t.level
+    let level: i64 = t.level
     let threads: u64 = t.threads
     let before: Vec<u8> = if zstd { Vec.new() } else { t.zlib[0].recent().to_vec() }
     let done: Vec<Vec<u8>> = std.tasks.for_n_bounded(shares, threads) { k =>
         let from: u64 = k * share
         let piece: [u8] = data[from..std.num.min(from + share, data.len())]
-        if zstd { pack_frame(piece) } else { pack_piece(if k == 0 { before.clone() } else { data[from - HISTORY..from].to_vec() }, piece, level) }
+        if zstd { pack_frame(piece, level) } else { pack_piece(if k == 0 { before.clone() } else { data[from - HISTORY..from].to_vec() }, piece, level.to_u8()) }
     }
     if zstd {
         if t.in_frame { t.end_frame() }
@@ -186,13 +197,15 @@ priv fn TokenWriter.end_frame(mut t: TokenWriter) {
     t.in_frame = false
 }
 
-priv fn zstd_options() -> std.compress.zstd.EncodeOptions {
-    std.compress.zstd.EncodeOptions { window_log: 20, checksum: false }
+/// The encoder always works as hard, but it can look further back, which finds more in big files
+/// that repeat themselves. That costs memory, so only high levels do it.
+priv fn zstd_options(level: i64) -> std.compress.zstd.EncodeOptions {
+    std.compress.zstd.EncodeOptions { window_log: if level >= 10 { 23 } else { 20 }, checksum: false }
 }
 
-priv fn pack_frame(data: [u8]) -> Vec<u8> {
+priv fn pack_frame(data: [u8], level: i64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(data.len() / 2)
-    let e = std.compress.zstd.Encoder.with_options(zstd_options())
+    let e = std.compress.zstd.Encoder.with_options(zstd_options(level))
     e.push(data, mut out)
     e.finish(mut out) ?? ()
     out

@@ -1370,6 +1370,67 @@ def output_in_blocks(s, d): outdated(s, d)
 def output_somehow(s, d): basic(s)
 
 
+# ---- numbers and lists
+
+def sized(s, d):
+    for n in (0, 1, 2, 998, 999, 1000, 1001, 1002, 1022, 1023, 1024, 1025, 1026, 1499, 1500, 1501, 1535, 1536, 1537, 2047, 2048, 2049): write(f"{s}/{n}", b"x" * n)
+
+def with_size(value):
+    def setup(s, d): sized(s, d)
+    setup.__name__ = "size_" + re.sub("[^A-Za-z0-9]", lambda m: {"-": "minus", "+": "plus", ".": "_"}.get(m[0], "x"), value); scenario(["-r", f"--max-size={value}"], push_only=True)(setup)
+
+for value in ("1K", "1kb", "1KiB", "1kib", "1K-1", "1K+1", "1KB-1", "1KB+1", "1KiB+1", "1.5K", "1.5kb", "1.5KiB-1", "1500b", "0", "1P", "1Kx", "K", "", "1K-2", "1 K", "1e3", "-1", "2k+1"): with_size(value)
+
+def huge(s, d): sized(s, d); write(f"{s}/million", b"y" * 1234567); write(f"{s}/sub/half", b"z" * 999996)
+
+def with_level(level):
+    new = dict(since=(3, 5, 2)) if "-h" in level.replace("--no-h", "") else {}
+    def stats(s, d): huge(s, d)
+    def lines(s, d): huge(s, d)
+    stats.__name__ = "numbers" + re.sub("[^a-z]+", "_", level); lines.__name__ = stats.__name__ + "_formatted"
+    told(f"-r --stats {level} --no-inc-recursive".split(), **new)(stats); told(["-r", *level.split(), "--out-format=%l %'l %12'l %n"], **new)(lines)
+
+for level in ("", "-h", "-hh", "-hhh", "--no-h", "--no-h -h"): with_level(level)
+
+@told(["-r", "--out-format=%l %''l %'''l %12''l %n"], since=(3, 5, 2))
+def numbers_formatted_in_units(s, d): huge(s, d)
+
+@scenario("-a --modify-window=-1", protocols=(30, 31))
+def nanoseconds(s, d):
+    for n, a, b in (("same", 5, 5), ("other", 5, 6), ("newer", 7, 6), ("later", 5, 10**9 + 5)):
+        write(f"{s}/{n}", n); write(f"{d}/{n}", n); os.utime(f"{s}/{n}", ns=(T0 * 10**9 + a,) * 2); os.utime(f"{d}/{n}", ns=(T0 * 10**9 + b,) * 2)
+
+@scenario("-au --modify-window=-1")
+def nanoseconds_newer(s, d): nanoseconds(s, d)
+
+def with_compression(options, **kw):
+    def setup(s, d): compressed_delta(s, d); write(f"{s}/words", b" ".join(b"%d" % (i * i % 7919) for i in range(90000)))
+    setup.__name__ = "zipped" + re.sub("[^a-z0-9]+", "_", options.replace("=-", "_minus")); told(f"-a --no-whole-file --debug=nstr {options}", **kw)(setup)
+
+for level in ("", "0", "-1", "-7", "-200000", "1", "6", "9", "10", "19", "30"):
+    with_compression(f"-z --compress-level={level}")
+    for name in ("zlib", "zlibx", "zstd", "lz4"): with_compression(f"--zc={name} --zl={level}")
+for options in ("-zz", "-zzz", "-z --no-z", "-z --no-z -z", "--zc=zstd --no-z", "--no-z --zc=zstd", "--zc=zlib --no-z -z", "--zc=none -z", "-z --zc=none", "--zc=none --zl=5", "--zl=5 --zc=none", "--zc=none --no-z --zl=5",
+                "--zl=5 --no-z", "--zl=5 --zc=auto", "-z --zc=auto", "--zc=auto", "--old-compress --no-z", "--old-compress --zc=auto", "--new-compress", "--zl=x", "--zl=-", "--no-old-compress", "--no-new-compress", "--no-zl"): with_compression(options)
+for level in ("0", "12", "-1", "3"): with_compression(f"-z --zl={level} --protocol=29")
+
+def with_window(size):
+    def setup(s, d):
+        for k in range(-7, 8): write(f"{s}/{k}", "ours", T0 + k, 0o600); write(f"{d}/{k}", "them", T0)
+    setup.__name__ = f"window_{size}".replace("-", "minus"); told(f"-au --modify-window={size} --info=skip")(setup)
+
+for size in (-3, -1, 0, 1, 5): with_window(size)
+
+@scenario("-a --timeout=30 --no-timeout --bwlimit=9 --no-bwlimit --contimeout=4 --no-contimeout --delete --max-delete=-1 --info=name,,del --debug=")
+def taken_back(s, d): basic(s); write(f"{d}/gone")
+
+def with_mistake(option):
+    def setup(s, d): basic(s)
+    setup.__name__ = "refused" + re.sub("[^a-zA-Z0-9]+", "_", option); scenario(["-ab", option], push_only=True, any_failure=True)(setup)
+
+for option in ("--block-size=200000", "--usermap=", "--suffix=a/b", "--suffix=", "--files-from=", "--password-file=NAMES", "--block-size=1M"): with_mistake(option)
+
+
 # ---- running
 
 def snapshot(root, opts):
@@ -1395,7 +1456,7 @@ def snapshot(root, opts):
 
 # What stock rsync tells that has no equal here, and numbers that depend on the implementation.
 UNTOLD = re.compile(rb"done$|(sending|receiving) (incremental )?file list|building file list \.\.\.|delta-transmission |total: matches=|File list |Total bytes |opening connection using|\(new\) backup_dir is |.*\r")
-COUNTS = re.compile(rb"(?<=sent )[\d,]+|(?<=received )[\d,]+|[\d,.]+(?= bytes/sec)|(?<=speedup is )[\d,.]+")
+COUNTS = re.compile(rb"(?<=sent )[\d,.]+|(?<=received )[\d,.]+|[\d,.]+(?:[KMG]i?)?(?= bytes/sec)|(?<=speedup is )[\d,.]+")
 
 
 # Since some version after 3.5.0.
@@ -1510,6 +1571,33 @@ read only = no
 uid = nobody
 gid = nogroup
 """
+
+
+def list_checks(ours, ref, ctx):
+    """Lists instead of copies, which nothing else here looks at."""
+    results = []; w = f"{ctx.tmp}/w"; subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True)
+    huge(f"{w}/s", None); basic(f"{w}/s"); os.mkfifo(f"{w}/s/pipe"); write(f"{w}/s/new\nline"); write(f"{w}/s/sticky", mode=0o4755); os.makedirs(f"{w}/x"); os.chmod(f"{w}/s/void", 0o1777)
+    if os.geteuid() == 0 and sys.platform == "linux": os.mknod(f"{w}/s/char", 0o20644, os.makedev(1, 3)); os.mknod(f"{w}/s/block", 0o60644, os.makedev(1, 3))
+    for b, _, fs in os.walk(f"{w}/s", topdown=False):
+        for f in fs: os.utime(f"{b}/{f}", (T0 + 5, T0), follow_symlinks=False)
+        os.utime(b, (T0 + 5, T0))
+    def go(program, args):
+        p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30, cwd=w); return p.returncode, plain_lines(p.stdout.split(b"\n"))
+    cases = ["s/", "s", "s/a.txt", "s/a.txt s/sub/ --list-only x", "-r s/", "-a s/", "-aU s/", "-r --list-only s/ x/", "-r --no-h s/", "-rq s/", "-rv s/", "-r8 s/", "-ai s/", "-an s/", "-a --out-format=%n s/",
+             "-d s", "-r --exclude=*.x --exclude=sub s/", "-r --include=sub/ --include=b --exclude=* s/", "nothing", "-r --max-size=10 s/", "-rL s/", "-r --delete --list-only s/ x/", "-aR s/./sub", "-r --files-from=names s/"]
+    if sys.platform == "darwin": cases += ["-aN s/", "-aUN s/"]
+    if ctx.version >= (3, 5, 2): cases += ["-rh s/", "-rhh s/"]
+    write(f"{w}/names", "a.txt\nsub\n")
+    for args in cases:
+        for far in ("", "h:"):
+            line = [f"{far}{w}/{a}" if far and a.startswith(("s", "nothing")) else a for a in args.split()]; shell = [f"--rsync-path={ref}", "-e", ctx.rsh] if far else []
+            want, got = go(ref, [*shell, *line]), go(ours, [*shell, *line]); results.append(want == got)
+            if want != got: print(f"FAIL list {far}{args}\n    status {got[0]}, not {want[0]}\n    missing {[l for l in want[1] if l not in got[1]][:4]}\n    extra   {[l for l in got[1] if l not in want[1]][:4]}")
+    # A list never touches the destination, not even a remote one.
+    for program in (ref, ours):
+        want = go(program, ["-r", "--list-only", f"--rsync-path={ref}", "-e", ctx.rsh, "s/", f"h:{w}/x/"]); results.append(want[0] == 0 and b"a.txt" in b"".join(want[1]) and not os.listdir(f"{w}/x"))
+        results[-1] or print(f"FAIL list to another place with {program}: {want}")
+    return results
 
 
 def other_checks(ours, ctx):
@@ -1821,6 +1909,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
@@ -1844,13 +1933,16 @@ def main():
     os.chmod(ctx.rsh, 0o755); os.umask(0o022)
     about = subprocess.run([ref, "--version"], stdout=subprocess.PIPE).stdout; stock = b"openrsync" not in about
     # From some version after 3.5.0 on, stock rsync leaves deletions out of the log file.
-    ctx.logs_deletions = b"version 3.5.0 " in about
+    ctx.version = tuple(int(n) for n in m[1].split(b".")) if stock and (m := re.search(rb"version v?(\d+\.\d+\.\d+)", about)) else (0,)
+    ctx.logs_deletions = ctx.version == (3, 5, 0)
     global counts_blocks
     newest = int((re.search(rb"protocol version (\d+)", about) or [0, b"29"])[1]); counts_blocks = newest >= 33
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
         if sc.get("trusted") and not may_trust(ctx.tmp): continue
+        # What looks different in older versions.
+        if ctx.version < sc.get("since", (0,)): continue
         if sc.get("linux") and sys.platform != "linux" or sc.get("macos") and sys.platform != "darwin": continue
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         asked = [int(p) for p in ctx.protocols.split(",") if int(p) <= newest and int(p) not in (32,) * (newest > 32)]
@@ -1874,6 +1966,8 @@ def main():
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))
     if ctx.k in "other": results = other_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "lists":
+        results = list_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "batch":
         results = batch_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "daemon":

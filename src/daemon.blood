@@ -3,7 +3,7 @@ namespace brsync
 
 priv const GREETING: str = "@RSYNCD: "
 /// The digests of passwords, best first.
-priv const PASSWORD_SUMS: str = "sha512 sha256 sha1 md5 md4"
+pub const PASSWORD_SUMS: str = "sha512 sha256 sha1 md5 md4"
 priv const EARLY_INPUT: str = "#early_input="
 priv const EARLY_MAX: u64 = 5120
 
@@ -267,7 +267,7 @@ priv fn talk_to_daemon(
             c.flush()?
         } else if line.starts_with("@ERROR") {
             fail Fault.new(EXIT_START, line)
-        } else if !o.quiet {
+        } else if !o.quiet && !o.no_motd {
             c.log.say("$line\n")
         }
     }

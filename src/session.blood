@@ -13,8 +13,8 @@ priv const CF_SEED_FIRST: i32 = 32
 priv const CF_VARINT: i32 = 128
 
 /// Best first. The client's order decides.
-priv const CHECKSUMS: str = "xxh128 xxh3 xxh64 md5 md4 sha1"
-priv const COMPRESSIONS: str = "zstd lz4 zlibx zlib"
+pub const CHECKSUMS: str = "xxh128 xxh3 xxh64 md5 md4 sha1"
+pub const COMPRESSIONS: str = "zstd lz4 zlibx zlib"
 
 /// What a request or answer says about its file. The first is about the access time.
 pub const ITEM_ATIME: u32 = 1 << 0
@@ -106,11 +106,13 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
     if c.debug.nstr > 0 && !o.server {
         let how: str = if c.varint_flags { " negotiated" } else { "" }
         c.inform("Client${if o.sum_choice.is_none() { how } else { "" }} checksum: ${kind.name()}")?
-        if !(zip is .Off) {
-            let name: str = match zip { .Zlib | .Zlibx => "${zip.name()} (level ${o.compress_level})", .Lz4 => "lz4 (level 0)", _ => zip.name() }
-            c.inform("Client${if o.zip_choice.is_none() { how } else { "" }} compress: $name")?
+        if !(zip is .Off) || o.compress_level.is_some() {
+            let agreed: str = if o.zip_choice.is_none() { how } else { "" }
+            let level: i64 = zip.level(o.compress_level)
+            c.inform("Client$agreed compress: ${if agreed == "" && level == 0 && !(zip is .Lz4) { "none" } else { zip.name() }} (level $level)")?
         }
     }
+    if (zip is .Zlib || zip is .Zlibx) && zip.level(o.compress_level) == 0 { zip = .Off }
     let seed: i32 = o.checksum_seed
     if o.server {
         while seed == 0 { seed = random_number()?.to_i32() }
