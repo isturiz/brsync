@@ -1,0 +1,123 @@
+namespace brsync
+
+test "the rolling checksum rolls" (seed: u64) {
+    let data = sample_data(3000, seed)
+    let len: u64 = 700 + seed
+    let r = Rolling.of(data[0..len])
+    for i in 0u64..1000 {
+        assert r.sum() == Rolling.of(data[i..i + len]).sum()
+        r.drop(data[i], len.to_u32())
+        r.add(data[i + len])
+    }
+}
+
+test "block sizes are sane at every size" {
+    for bits in 0u64..45 {
+        for size in [1u64 << bits, (1u64 << bits) + 1, (1u64 << bits) * 3 / 2] {
+            for protocol in [29i32, 31] {
+                let s = Sums.plan(size, 0, false, protocol)
+                assert s.block >= 700 && s.block <= 131072 && s.strong_len >= 2 && s.strong_len <= 16
+                assert (s.count - 1) * s.block + s.block_len(s.count - 1) == size
+            }
+        }
+    }
+    assert Sums.plan(100_000_000, 0, false, 31).block == 10000
+}
+
+/// Writes `old` and `new` to files, runs the whole exchange and answers what the receiver
+/// rebuilt and how much of it was sent as data.
+priv fn rebuild(old: [u8], new: [u8], protocol: i32, level: Option<u8>, forward: bool) -> (Vec<u8>, DeltaStats)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env }
+    fails { Fault, std.sys.IoError, std.os.Errno }
+{
+    let tmp = std.r#test.TempDir.with_prefix("brsync")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let old_path: str = tmp.join("old")?
+    let new_path: str = tmp.join("new")?
+    let wire: str = tmp.join("wire")?
+    std.sys.Fs.write(old_path, old.to_vec())?
+    std.sys.Fs.write(new_path, new.to_vec())?
+    let old_fd: std.os.Fd = std.os.open_bytes(old_path, O_RDONLY, 0)?
+    defer std.os.close(move old_fd)?
+    let new_fd: std.os.Fd = std.os.open_bytes(new_path, O_RDONLY, 0)?
+    defer std.os.close(move new_fd)?
+    let wire_fd: std.os.Fd = std.os.open_bytes(wire, O_WRONLY | create_new_flags(), 0o600)?
+    defer std.os.close(move wire_fd)?
+    let seeding = Seeding { kind: digest_kind(protocol), seed: 1234567, seed_first: protocol >= 30 }
+
+    let ask = Conn.new(-1, wire_fd.borrow().raw_fd())
+    let basis = FileWindow.new(old_fd.borrow().raw_fd(), old.len())
+    send_sums(mut ask, mut basis, Sums.plan(old.len(), 0, false, protocol), seeding)?
+    ask.flush()?
+    let request: Vec<u8> = std.sys.Fs.read(wire)?
+    let asked = Conn.over(request)
+    let sums = read_sums(mut asked)?
+
+    let answer = Conn.new(-1, wire_fd.borrow().raw_fd())
+    let source = FileWindow.new(new_fd.borrow().raw_fd(), new.len())
+    let stats = send_delta(mut answer, mut source, sums, seeding, level, forward)?
+    answer.flush()?
+    let reply: Vec<u8> = std.sys.Fs.read(wire)?
+    let c = Conn.over(reply[request.len()..reply.len()])
+    let r = TokenReader.new(level.is_some())?
+    let got: Vec<u8> = []
+    loop {
+        match r.next(mut c)? {
+            .End => break,
+            .Data => got.push_bytes(r.data),
+            .Block { index } => {
+                if forward { assert index * sums.block >= got.len() }
+                let piece: [u8] = old[index * sums.block..index * sums.block + sums.block_len(index)]
+                got.push_bytes(piece)
+                r.remember(piece)?
+            },
+        }
+    }
+    let hasher = seeding.file_hasher()
+    hasher.update(got)
+    assert std.bytes.eq(c.take(16)?, hasher.digest())
+    (got, stats)
+}
+
+test "an edited file is rebuilt from few bytes" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc } {
+        let old = sample_data(400_000 + seed * 977, seed)
+        // Insert, delete and change, so blocks move to odd offsets.
+        let new: Vec<u8> = []
+        new.push_bytes(old[0..100_001])
+        new.push_bytes(b"something new")
+        new.push_bytes(old[100_001..200_000])
+        new.push_bytes(old[203_333..old.len()])
+        new[50_000] = new[50_000] ^ 1
+        for protocol in [29i32, 31] {
+            for level in [Option<u8>.None, Option<u8>.Some(6)] {
+                let (got, stats) = rebuild(old, new, protocol, level, false)?
+                assert got == new
+                assert stats.literal < 6000 && stats.literal + stats.matched == new.len()
+            }
+        }
+        let (got, _) = rebuild(old, new, 31, .None, true)?
+        assert got == new
+    }
+}
+
+test "sizes around the edges of a block" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = sample_data(5000, 1)
+        for a in [0u64, 1, 699, 700, 701, 1400, 1401, 5000] {
+            for b in [0u64, 1, 699, 700, 701, 1399, 1400, 1401, 5000] {
+                let (got, stats) = rebuild(base[0..a], base[0..b], 31, .None, false)?
+                assert got == base[0..b].to_vec()
+                if a == b && a > 0 { assert stats.literal == 0 }
+            }
+        }
+    }
+}
+
+test "a big file with nothing in common" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (got, stats) = rebuild(sample_data(900_000, 5), sample_data(3_000_000, 6), 31, .None, false)?
+        assert got == sample_data(3_000_000, 6)
+        assert stats.matched == 0
+    }
+}
