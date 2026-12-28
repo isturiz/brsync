@@ -1,0 +1,319 @@
+/// The side a person runs: works out which end is remote, starts the server and sums up.
+namespace brsync
+
+/// Where one path on the command line is.
+@derive(Eq, Show)
+pub enum Place {
+    Local { path: Vec<u8> },
+    /// Through a remote shell: `host:path`.
+    Shell { host: str, path: Vec<u8> },
+    /// A daemon: `rsync://host/module/path` or `host::module/path`.
+    Daemon { host: str, port: u16, path: Vec<u8> },
+}
+
+pub fn Place.parse(arg: [u8], port: u16) -> Place fails { Fault } {
+    let scheme: [u8] = b"rsync://"
+    if arg.len() > scheme.len() && std.bytes.eq(arg[0..scheme.len()], scheme) {
+        let rest: [u8] = arg[scheme.len()..arg.len()]
+        let slash: u64 = std.bytes.find_byte(rest, 0, rest.len(), '/')
+        let host: str = shown(rest[0..slash])
+        let path: Vec<u8> = if slash < rest.len() { rest[slash + 1..rest.len()].to_vec() } else { Vec.new() }
+        // The port follows the last colon, unless that one is inside an IPv6 address.
+        let colon: u64 = host.len()
+        for i in 0..host.len() { if host.byte(i) == ':' { colon = i } else if host.byte(i) == ']' { colon = host.len() } }
+        if colon == host.len() { return .Daemon { host, port, path } }
+        let number: u64 = try { std.num.parse_u64(host[colon + 1..host.len()])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Fault.new(EXIT_SYNTAX, "bad port in ${shown(arg)}"),
+        }
+        return .Daemon { host: host[0..colon].clone(), port: number.to_u16(), path }
+    }
+    // A colon before any slash separates a host. Brackets hold an IPv6 address.
+    let at: u64 = 0
+    if arg.len() > 0 && arg[0] == '[' { at = std.bytes.find_byte(arg, 0, arg.len(), ']') }
+    while at < arg.len() && arg[at] != ':' && arg[at] != '/' { at += 1 }
+    if at >= arg.len() || arg[at] == '/' { return .Local { path: arg.to_vec() } }
+    let host: str = shown(arg[0..at])
+    if at + 1 < arg.len() && arg[at + 1] == ':' { return .Daemon { host, port, path: arg[at + 2..arg.len()].to_vec() } }
+    .Shell { host, path: arg[at + 1..arg.len()].to_vec() }
+}
+
+/// Splits the remote shell's command into words. Quotes keep spaces.
+pub fn split_command(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    let open: bool = false
+    let quote: u8 = 0
+    for b in text {
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push(b) }
+        } else if b == '\'' || b == '"' {
+            quote = b
+            open = true
+        } else if b == ' ' || b == '\t' {
+            if open { out.push(std.mem.take(mut word)); open = false }
+        } else {
+            word.push(b)
+            open = true
+        }
+    }
+    if open { out.push(move word) }
+    out
+}
+
+/// Protects an argument from the remote shell. Paths keep their wildcards, which the user wants
+/// expanded there.
+pub fn quote_for_shell(arg: [u8], is_path: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(arg.len() + 8)
+    if is_path && arg.len() > 0 && arg[0] == '-' { out.push_bytes(b"./") }
+    let special: [u8] = b"\t\n !\"#$&'();<>\\`{|}"
+    let wild: [u8] = b"*?[]"
+    for b in arg {
+        if std.bytes.find_byte(special, 0, special.len(), b) < special.len() || (!is_path && std.bytes.find_byte(wild, 0, 4, b) < 4) { out.push('\\') }
+        out.push(b)
+    }
+    out
+}
+
+/// A process on the other end of the connection.
+pub struct Peer { pid: i32, pub in_fd: i32, pub out_fd: i32 }
+
+/// Starts `argv` with pipes for its standard input and output.
+pub fn start_peer(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { Fault } {
+    let to_child = std.sys.PipePair { read: -1, write: -1 }
+    let from_child = std.sys.PipePair { read: -1, write: -1 }
+    let pid = std.sys.SpawnPid { value: 0 }
+    try {
+        let _ = std.sys.ProcSys.pipe(mut to_child)?
+        let _ = std.sys.ProcSys.pipe(mut from_child)?
+        // The child must hold no copy of our ends, or it would never see them close.
+        for fd in [to_child.read, to_child.write, from_child.read, from_child.write] {
+            let _ = std.os.Libc.fcntl(fd, 2, 1)?
+        }
+        let actions = std.sys.SpawnActions { words: [0u64; 12] }
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, to_child.read, 0)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, from_child.write, 1)
+        provide { std.mem.Arena } {
+            let args: Vec<u64> = []
+            for a in argv { args.push(c_text(a)?.as_ptr()) }
+            args.push(0)
+            let env: Vec<u64> = []
+            for e in std.os.environ_bytes() { env.push(c_text(e)?.as_ptr()) }
+            env.push(0)
+            let code: i32 = Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .None, args, env)
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+            if code != 0 { fail std.os.Errno { code } }
+        }
+        std.os.close(std.os.from_raw(to_child.read))?
+        std.os.close(std.os.from_raw(from_child.write))?
+    } catch { e => fail Fault.os(EXIT_IPC, "can't run ${shown(argv[0])}", e) }
+    Peer { pid: pid.value, in_fd: from_child.read, out_fd: to_child.write }
+}
+
+priv fn c_text(text: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_bytes(text)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+/// Waits for the process to end. Answers its exit status.
+pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        try { let _ = std.sys.ProcSys.wait(p.pid, mut status, 0)?; break } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { return EXIT_IPC },
+        }
+    }
+    if status.value & 0x7f != 0 { 20 } else { ((status.value >> 8) & 0xff).to_u8() }
+}
+
+/// The status a finished run exits with.
+pub fn exit_code(c: Conn) -> u8 {
+    if c.io_error & IOERR_DEL_LIMIT != 0 { EXIT_DEL_LIMIT }
+    else if c.io_error & IOERR_GENERAL != 0 || c.failed_files { EXIT_PARTIAL }
+    else if c.io_error & IOERR_VANISHED != 0 { EXIT_VANISHED }
+    else { 0 }
+}
+
+pub fn set_nonblocking(fd: i32) needs { std.os.Libc } { std.os.fcntl_nonblocking(fd, true) ?? () }
+
+/// Runs a client. Answers the exit status.
+pub fn run_client(mut o: Options) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio }
+    fails { Fault }
+{
+    if o.paths.is_empty() { fail Fault.new(EXIT_SYNTAX, "nothing to copy: see brsync --help") }
+    let places: Vec<Place> = []
+    for p in o.paths { places.push(Place.parse(p, o.port)?) }
+    // Without a destination, the source is listed.
+    let dest: Place = .Local { path: b".".to_vec() }
+    if places.len() == 1 {
+        o.list_only = true
+    } else {
+        dest = places.pop() ?? .Local { path: Vec.new() }
+    }
+    if o.list_only && !o.recursive { o.dirs = true }
+    let sending: bool = places[0] is .Local
+    if !sending && !(dest is .Local) { fail Fault.new(EXIT_SYNTAX, "the source and the destination can't both be remote") }
+    let paths: Vec<Vec<u8>> = []
+    for p in places {
+        match p {
+            .Local { path } => { if !sending { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same side") }; paths.push(path.clone()) },
+            .Shell { host, path } => {
+                if !(places[0] is .Shell { host: first, .. } && (host == first || host == "")) { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same host") }
+                paths.push(path.clone())
+            },
+            .Daemon { path, .. } => {
+                if !(places[0] is .Daemon) { fail Fault.new(EXIT_SYNTAX, "all sources must be on the same host") }
+                paths.push(path.clone())
+            },
+        }
+    }
+    let far: Place = if sending { dest.clone() } else { places[0].clone() }
+    if far is .Daemon { host, port, .. } {
+        let far_paths: Vec<Vec<u8>> = if sending { if dest is .Daemon { path, .. } { [path.clone()] } else { Vec.new() } } else { paths.clone() }
+        return run_with_daemon(mut o, host, port, sending, far_paths, paths, if dest is .Local { path } { path.clone() } else { Vec.new() })?
+    }
+
+    let argv: Vec<Vec<u8>> = []
+    let far_paths: Vec<Vec<u8>> = []
+    let through_shell: bool = far is .Shell
+    if far is .Shell { host, path } {
+        let command: Vec<u8> = if !o.shell.is_empty() { o.shell.clone() } else if std.os.env_bytes("RSYNC_RSH") is .Some(e) { e.into_vec() } else { b"ssh".to_vec() }
+        argv = split_command(command)
+        if argv.is_empty() { fail Fault.new(EXIT_SYNTAX, "the remote shell command is empty") }
+        let at: u64 = host.len()
+        for i in 0..host.len() { if host.byte(i) == '@' { at = i } }
+        if at < host.len() {
+            argv.push(b"-l".to_vec())
+            argv.push(std.bytes.of_str(host[0..at]))
+            argv.push(std.bytes.of_str(host[at + 1..host.len()]))
+        } else {
+            argv.push(std.bytes.of_str(host))
+        }
+        argv.append_move(if o.remote_path.is_empty() { [b"rsync".to_vec()] } else { split_command(o.remote_path) })
+        if sending { far_paths.push(path.clone()) } else { far_paths = paths.clone() }
+    } else {
+        // Both ends are here: the other one is another copy of this program.
+        let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
+        argv.push(if o.remote_path.is_empty() { std.bytes.of_str(me) } else { o.remote_path.clone() })
+        if o.whole_file.is_none() { o.whole_file = .Some(true) }
+        if dest is .Local { path } { far_paths.push(path.clone()) }
+    }
+    for a in o.server_args(sending) { argv.push(if through_shell { quote_for_shell(a, false) } else { a.clone() }) }
+    argv.push(b".".to_vec())
+    for p in far_paths {
+        let path: Vec<u8> = if p.is_empty() { b".".to_vec() } else { p.clone() }
+        argv.push(if through_shell { quote_for_shell(path, true) } else { path })
+    }
+
+    let peer: Peer = start_peer(argv)?
+    let c: Conn = Conn.new(peer.in_fd, peer.out_fd)
+    o.paths = move paths
+    let totals = Totals {}
+    let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
+    let status: u8 = peer.wait()
+    match result {
+        .Ok(code) => if code == 0 { status } else { code },
+        .Err(e) => {
+            // The peer's own words, already on the terminal, usually say more than ours.
+            if e.code == EXIT_STREAM && status != 0 { fail Fault.new(status, "the other side failed (code $status)") }
+            fail e
+        },
+    }
+}
+
+/// Everything from the handshake to the summary, on a connection that's open.
+pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest: Vec<u8>, mut totals: Totals) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock }
+    fails { Fault }
+{
+    set_nonblocking(c.in_fd)
+    set_nonblocking(c.out_fd)
+    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    c.quiet = o.quiet
+    c.itemize = o.itemize
+    c.bwlimit = o.bwlimit
+    let start: u64 = std.sys.Clock.now()
+    let seeding: Seeding = handshake(mut c, o, greeted)?
+    if o.remove_source && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--remove-source-files needs protocol 30 or later") }
+    if sending { run_sender(mut c, mut o, seeding, mut totals)? } else { run_receiver(mut c, mut o, seeding, dest, false, mut totals)? }
+    c.hang_up()?
+    summarize(c, o, sending, totals, std.sys.Clock.now() - start)
+    exit_code(c)
+}
+
+priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) needs { std.os.Libc } {
+    if o.quiet { return }
+    let out: str = ""
+    if o.stats {
+        out.push("\nNumber of files: ${grouped(t.files)}\n")
+        out.push("Number of created files: ${grouped(t.created)}\n")
+        out.push("Number of deleted files: ${grouped(t.deleted)}\n")
+        out.push("Number of regular files transferred: ${grouped(t.sent_files)}\n")
+        out.push("Total file size: ${grouped(t.size.to_u64())} bytes\n")
+        out.push("Total transferred file size: ${grouped(t.sent_size.to_u64())} bytes\n")
+        out.push("Literal data: ${grouped(t.literal)} bytes\n")
+        out.push("Matched data: ${grouped(t.matched)} bytes\n")
+        out.push("Total bytes sent: ${grouped(c.bytes_out)}\n")
+        out.push("Total bytes received: ${grouped(c.bytes_in)}\n")
+    }
+    if o.stats || o.verbose > 0 {
+        let _ = sending
+        let moved: u64 = c.bytes_in + c.bytes_out
+        let rate: u64 = if elapsed == 0 { 0 } else { (moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u64() }
+        let hundredths: u64 = if moved == 0 { 0 } else { t.size.to_u64() * 100 / moved }
+        let dry: str = if o.dry_run { " (DRY RUN)" } else { "" }
+        out.push("\nsent ${grouped(c.bytes_out)} bytes  received ${grouped(c.bytes_in)} bytes  ${grouped(rate)} bytes/sec\n")
+        out.push("total size is ${grouped(t.size.to_u64())}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
+    }
+    write_fully(1, out)
+}
+
+priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
+
+/// Runs the side a client started. Answers the exit status.
+pub fn run_server(mut o: Options, in_fd: i32, out_fd: i32) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock }
+{
+    let c: Conn = Conn.new(in_fd, out_fd)
+    c.is_server = true
+    set_nonblocking(in_fd)
+    set_nonblocking(out_fd)
+    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    serve(mut c, mut o, false)
+}
+
+/// The server's part once its options are known. Reports its own failures to the client.
+pub fn serve(mut c: Conn, mut o: Options, greeted: bool) -> u8 needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock } {
+    let totals = Totals {}
+    let sending: bool = o.sender
+    try {
+        // The first path is always "." and stands for nothing.
+        let paths: Vec<Vec<u8>> = std.mem.take(mut o.paths)
+        if paths.len() > 1 && std.bytes.eq(paths[0], b".") { paths = paths.slice(1, paths.len()) }
+        if paths.is_empty() { paths.push(b".".to_vec()) }
+        c.bwlimit = o.bwlimit
+        let seeding: Seeding = handshake(mut c, o, greeted)?
+        if sending {
+            o.paths = move paths
+            run_sender(mut c, mut o, seeding, mut totals)?
+        } else {
+            if paths.len() != 1 { fail Fault.new(EXIT_SYNTAX, "a receiver takes one destination") }
+            run_receiver(mut c, mut o, seeding, paths[0], false, mut totals)?
+        }
+        c.flush()?
+        exit_code(c)
+    } catch {
+        Fault { code, message } => {
+            try {
+                c.write_message(MSG_ERROR, "brsync: $message\n")?
+                if c.protocol >= 31 {
+                    let body = std.bytes.Bytes.new()
+                    put_i32(mut body, code.to_i32())
+                    c.write_message(MSG_ERROR_EXIT, body)?
+                }
+                c.flush()?
+            } catch { Fault { .. } => std.os.write_stderr("brsync: $message\n") }
+            code
+        },
+    }
+}

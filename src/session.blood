@@ -1,0 +1,231 @@
+/// What both roles share: agreeing on a protocol, exchanging filter rules, describing items.
+namespace brsync
+
+/// Bits of the byte a server of protocol 30 or later sends about itself.
+priv const CF_INC_RECURSE: i32 = 1
+priv const CF_SYMLINK_TIMES: i32 = 2
+priv const CF_SAFE_LIST: i32 = 8
+priv const CF_AVOID_XATTR: i32 = 16
+priv const CF_SEED_FIRST: i32 = 32
+
+/// What a request or answer says about its file.
+pub const ITEM_CHANGE: u32 = 1 << 1
+pub const ITEM_SIZE: u32 = 1 << 2
+pub const ITEM_TIME: u32 = 1 << 3
+pub const ITEM_PERMS: u32 = 1 << 4
+pub const ITEM_OWNER: u32 = 1 << 5
+pub const ITEM_GROUP: u32 = 1 << 6
+pub const ITEM_BASIS_FOLLOWS: u32 = 1 << 11
+pub const ITEM_NAME_FOLLOWS: u32 = 1 << 12
+pub const ITEM_NEW: u32 = 1 << 13
+pub const ITEM_LOCAL: u32 = 1 << 14
+pub const ITEM_TRANSFER: u32 = 1 << 15
+
+/// Agrees on the version and the checksum seed. `greeted` when a daemon's text greeting has
+/// already settled the version.
+pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.os.Libc, std.sys.Random } fails { Fault } {
+    if !greeted {
+        c.write_i32(o.protocol)?
+        c.flush()?
+        let theirs: i32 = c.read_i32()?
+        if theirs < 20 || theirs > 1000 {
+            fail Fault.new(EXIT_PROTOCOL, "the other side doesn't speak rsync: is its shell printing something?")
+        }
+        if theirs < PROTOCOL_MIN {
+            fail Fault.new(EXIT_PROTOCOL, "the other side speaks protocol $theirs, too old: $PROTOCOL_MIN is the oldest supported")
+        }
+        c.protocol = std.num.min(o.protocol, theirs)
+    }
+    let seed_first: bool = false
+    if c.protocol >= 30 {
+        let flags: i32 = 0
+        if o.server {
+            flags = CF_SYMLINK_TIMES
+            if o.client_info.contains('f') { flags = flags | CF_SAFE_LIST }
+            if o.client_info.contains('x') { flags = flags | CF_AVOID_XATTR }
+            if o.client_info.contains('C') { flags = flags | CF_SEED_FIRST }
+            c.write_varint(flags)?
+        } else {
+            flags = c.read_varint()?
+            if flags & CF_INC_RECURSE != 0 { fail Fault.new(EXIT_PROTOCOL, "the other side insists on incremental recursion") }
+        }
+        seed_first = flags & CF_SEED_FIRST != 0
+    }
+    let seed: i32 = o.checksum_seed
+    if o.server {
+        while seed == 0 { seed = random_number()?.to_i32() }
+        c.write_i32(seed)?
+        c.flush()?
+    } else {
+        seed = c.read_i32()?
+    }
+    if o.server || c.protocol >= 30 { c.start_mux_out() }
+    if !o.server || c.protocol >= 30 { c.start_mux_in()? }
+    Seeding { kind: digest_kind(c.protocol), seed, seed_first }
+}
+
+pub fn random_number() -> u64 needs { std.sys.Random } fails { Fault } {
+    try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } catch {
+        e => { let _ = e; fail Fault.new(EXIT_IPC, "the system has no random numbers") },
+    }
+}
+
+/// The receiver needs the rules only to know what not to delete.
+priv fn receiver_wants_rules(c: Conn, o: Options) -> bool {
+    !(o.delete is .Never) && (!o.delete_excluded || c.protocol >= 29)
+}
+
+/// Passes the client's rules to the server, each to the side it's for.
+pub fn exchange_rules(mut c: Conn, mut o: Options, sending: bool) needs { std.os.Libc } fails { Fault } {
+    if o.delete_excluded {
+        // Excluded files are to go, so plain rules stop protecting them.
+        for i in 0..o.filter.rules.len() {
+            if o.filter.rules[i].for_sender { o.filter.rules[i].for_receiver = false }
+        }
+    }
+    if o.server {
+        if !sending && !receiver_wants_rules(c, o) { return }
+        loop {
+            let len: u64 = c.read_count("filter rule length", 65536)?
+            if len == 0 { break }
+            let text: Vec<u8> = c.take(len)?.to_vec()
+            // Old clients send bare patterns.
+            if text.len() > 1 && (text[0] == '+' || text[0] == '-' || text[0] == '!') { o.filter.add_rule(text)? }
+            else { o.filter.add_pattern(false, text) }
+        }
+        return
+    }
+    if sending && !receiver_wants_rules(c, o) { return }
+    for r in o.filter.rules {
+        if if sending { !r.for_receiver } else { !r.for_sender } { continue }
+        let text: Vec<u8> = r.to_wire(c.protocol)
+        c.write_i32(text.len().to_i32())?
+        c.write(text)?
+    }
+    c.write_i32(0)?
+}
+
+/// One line of the exchange after the file list: a file's number and what is to happen to it.
+pub struct Item {
+    pub ndx: i32
+    pub flags: u32
+    pub basis: u8
+    /// For a hard link, the name it's linked to.
+    pub other_name: Vec<u8>
+}
+
+pub fn Item.new(ndx: u64, flags: u32) -> Item {
+    Item { ndx: ndx.to_i32(), flags, basis: 0, other_name: Vec.new() }
+}
+
+/// A file number no list has: the peer reports how much it deleted.
+priv const NDX_DEL_STATS: i32 = -3
+
+pub fn read_item(mut c: Conn, count: u64) -> Item needs { std.os.Libc } fails { Fault } {
+    loop {
+        let item = Item { ndx: c.read_ndx()?, flags: ITEM_TRANSFER, basis: 0, other_name: Vec.new() }
+        if item.ndx == NDX_DONE { return item }
+        if item.ndx == NDX_DEL_STATS {
+            for _ in 0u64..5 { let _ = c.read_varint()? }
+            continue
+        }
+        if c.protocol >= 29 {
+            item.flags = c.read_u16()?.to_u32()
+            // One past the end, and new: a keep-alive.
+            if item.ndx.to_i64() == count.to_i64() && item.flags == ITEM_NEW { continue }
+        }
+        if item.ndx < 0 || item.ndx.to_i64() >= count.to_i64() { fail Fault.stream("there is no file number ${item.ndx}") }
+        if item.flags & ITEM_BASIS_FOLLOWS != 0 { item.basis = c.read_u8()? }
+        if item.flags & ITEM_NAME_FOLLOWS != 0 {
+            let len: u64 = c.read_u8()?.to_u64()
+            if len & 0x80 != 0 { len = ((len & 0x7f) << 8) | c.read_u8()?.to_u64() }
+            item.other_name = c.take(len)?.to_vec()
+        }
+        return item
+    }
+}
+
+pub fn write_item(mut c: Conn, item: Item) needs { std.os.Libc } fails { Fault } {
+    c.write_ndx(item.ndx)?
+    if c.protocol < 29 { return }
+    c.write_u16((item.flags & 0xffff).to_u16())?
+    if item.flags & ITEM_BASIS_FOLLOWS != 0 { c.write_u8(item.basis)? }
+    if item.flags & ITEM_NAME_FOLLOWS != 0 {
+        let len: u64 = std.num.min(item.other_name.len(), 0x7fff)
+        if len > 0x7f { c.write_u8((0x80 | (len >> 8)).to_u8())? }
+        c.write_u8((len & 0xff).to_u8())?
+        c.write(item.other_name[0..len])?
+    }
+}
+
+/// The part of the flags that means something changed.
+pub fn significant(flags: u32) -> u32 { flags & ~(ITEM_BASIS_FOLLOWS | ITEM_NAME_FOLLOWS | ITEM_LOCAL) & 0xffff }
+
+/// The eleven characters of `--itemize-changes`.
+pub fn item_code(e: Entry, flags: u32, o: Options, arrow: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(11)
+    let link: bool = is_link(e.mode)
+    out.push_byte(
+        if flags & ITEM_LOCAL != 0 { if flags & ITEM_NAME_FOLLOWS != 0 { 'h' } else { 'c' } }
+        else if flags & ITEM_TRANSFER != 0 { arrow }
+        else { '.' })
+    out.push_byte(
+        if link { 'L' } else if is_dir(e.mode) { 'd' } else if is_special(e.mode) { 'S' }
+        else if is_device(e.mode) { 'D' } else { 'f' })
+    if flags & ITEM_NEW != 0 {
+        out.push_str("+++++++++")
+        return out.to_str() ?? ""
+    }
+    out.push_byte(if flags & ITEM_CHANGE != 0 { 'c' } else { '.' })
+    out.push_byte(if flags & ITEM_SIZE != 0 && !link { 's' } else { '.' })
+    out.push_byte(if flags & ITEM_TIME == 0 { '.' } else if o.times { 't' } else { 'T' })
+    out.push_byte(if flags & ITEM_PERMS != 0 { 'p' } else { '.' })
+    out.push_byte(if flags & ITEM_OWNER != 0 { 'o' } else { '.' })
+    out.push_byte(if flags & ITEM_GROUP != 0 { 'g' } else { '.' })
+    out.push_str("...")
+    let text: str = out.to_str() ?? ""
+    if flags & ITEM_TRANSFER == 0 && text.ends_with(".........") { return "${text[0..2]}         " }
+    text
+}
+
+/// Lists an item, if this is the client and the options ask for it.
+pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs { std.os.Libc } fails { Fault } {
+    if c.is_server || c.quiet { return }
+    let real: bool = significant(item.flags) != 0
+    let wanted: bool = if o.itemize { real || o.verbose > 1 } else {
+        o.verbose > 0 && real && (item.flags & (ITEM_TRANSFER | ITEM_LOCAL) != 0 || is_dir(e.mode))
+    }
+    if !wanted { return }
+    let line = std.bytes.Bytes.new()
+    if o.itemize { line.push_str(item_code(e, item.flags, o, arrow)); line.push_byte(' ') }
+    line.push_bytes(e.name)
+    if is_dir(e.mode) { line.push_byte('/') }
+    if is_link(e.mode) { line.push_str(" -> "); line.push_bytes(e.target) }
+    if item.flags & ITEM_NAME_FOLLOWS != 0 && !item.other_name.is_empty() {
+        line.push_str(" => ")
+        line.push_bytes(item.other_name)
+    }
+    line.push_byte('\n')
+    write_fully(1, line)
+}
+
+/// Totals for the summary.
+@derive(Copy)
+pub struct Totals {
+    pub files: u64 = 0
+    pub sent_files: u64 = 0
+    pub size: i64 = 0
+    pub sent_size: i64 = 0
+    pub literal: u64 = 0
+    pub matched: u64 = 0
+    pub deleted: u64 = 0
+    pub created: u64 = 0
+    /// What the server counted, when it did the sending.
+    pub peer_in: i64 = 0
+    pub peer_out: i64 = 0
+}
+
+pub fn count_totals(list: Vec<Entry>, mut t: Totals) {
+    t.files = list.len()
+    for e in list { if is_reg(e.mode) || is_link(e.mode) { t.size += e.size } }
+}

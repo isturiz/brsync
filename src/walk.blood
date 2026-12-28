@@ -49,7 +49,8 @@ pub fn Source.parse(arg: [u8], relative: bool) -> Source {
 
 pub struct Walked {
     pub list: Vec<Entry>
-    pub sources: Vec<Source>
+    /// The directories that `Entry.root` numbers.
+    pub bases: Vec<Vec<u8>>
     pub io_error: i32
 }
 
@@ -96,10 +97,11 @@ priv struct Walker {
 /// Builds the unsorted list for `o.paths`.
 pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked needs { std.os.Libc, Posix } fails { Fault } {
     let w = Walker { list: Vec.new(), io_error: 0, groups: Map.new() }
-    let sources: Vec<Source> = []
+    let bases: Vec<Vec<u8>> = []
     for arg in paths {
         let s = Source.parse(arg, o.relative)
-        let index: u64 = sources.len()
+        let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
+        if index == bases.len() { bases.push(s.base.clone()) }
         try { w.walk_source(mut c, o, s, index)? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
@@ -107,9 +109,8 @@ pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked need
             },
             Fault { code, message } => fail Fault { code, message },
         }
-        sources.push(move s)
     }
-    Walked { list: std.mem.take(mut w.list), sources, io_error: w.io_error }
+    Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error }
 }
 
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {

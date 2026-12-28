@@ -14,6 +14,11 @@ pub shareable extern service Posix {
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
     fn getgroups(count: i32, @ptr mut list: [u32]) -> i32 fails { std.os.Errno } = "getgroups";
+    /// `argv` and `envp` are the addresses of C strings, zero at the end.
+    fn posix_spawnp(
+        mut pid: std.sys.SpawnPid, file: std.ffi.CStr, actions: std.sys.SpawnActions,
+        attrs: Option<std.sys.SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64],
+    ) -> i32 = "posix_spawnp";
     fn getpwuid(uid: u32) -> Option<std.ffi.Ptr<u64>> = "getpwuid";
     fn getpwnam(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> = "getpwnam";
     fn getgrgid(gid: u32) -> Option<std.ffi.Ptr<u64>> = "getgrgid";
@@ -284,4 +289,11 @@ pub fn list_names(dir: std.os.BorrowedDirFd) -> Vec<DirItem> needs { std.os.Libc
     std.os.DirFd.close_quiet(move own)
     if trouble != 0 { fail std.os.Errno { code: trouble } }
     out
+}
+
+/// `2026/12/27 19:33:01` in this machine's time zone.
+pub fn local_time(sec: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: sec.saturating_mul(1_000_000_000) }
+    let when: std.time.DateTime = try { std.time.local(t)? } catch { e => { let _ = e; std.time.utc(t) } }
+    std.time.format_civil(when, "%Y/%m/%d %H:%M:%S")
 }

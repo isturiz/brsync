@@ -1,3 +1,32 @@
 namespace brsync
 
-pub fn main() -> u8 { 0 }
+priv fn run() -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio }
+{
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let args: Vec<Vec<u8>> = [a.view_of().to_vec() for a in std.os.args_bytes()]
+        let o: Options = Options.parse(args)?
+        if o.help || args.is_empty() {
+            write_fully(1, HELP)
+            return if o.help { 0 } else { EXIT_SYNTAX }
+        }
+        if o.version {
+            write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
+            return 0
+        }
+        if o.server { return run_server(mut o, 0, 1) }
+        run_client(mut o)?
+    } catch {
+        Fault { code, message } => {
+            std.os.write_stderr("brsync: $message\n")
+            code
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix, std.sys.ProcSys, std.Unsafe } {
+        provide { Accounts.Live } { run() }
+    }
+}

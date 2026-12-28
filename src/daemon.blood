@@ -1,0 +1,12 @@
+/// The `rsync://` protocol: a few lines of text before the usual exchange.
+namespace brsync
+
+pub fn run_with_daemon(
+    mut o: Options, host: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
+) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio }
+    fails { Fault }
+{
+    let _ = (o.port, host.len(), port, sending, far_paths.len(), local.len(), dest.len())
+    fail Fault.new(EXIT_UNSUPPORTED, "rsync:// isn't supported yet")
+}

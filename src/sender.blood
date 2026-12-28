@@ -1,0 +1,151 @@
+/// The sending side: offers a list of files and answers requests for them.
+namespace brsync
+
+pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts } fails { Fault } {
+    exchange_rules(mut c, mut o, true)?
+    let w: Walked = walk_sources(mut c, o, o.paths)?
+    sort_list(mut w.list, c.protocol)
+    let f = Fields.of(o)
+    send_list(mut c, w.list, f, w.io_error)?
+    if f.ids_by_name {
+        if f.uid { send_names(mut c, w.list, .User)? }
+        if f.gid { send_names(mut c, w.list, .Group)? }
+    }
+    if c.protocol < 30 { c.write_i32(w.io_error)? }
+    c.flush()?
+    c.io_error = c.io_error | w.io_error
+    count_totals(w.list, mut totals)
+    // A client with nothing to receive hangs up here.
+    if w.list.is_empty() && c.is_server { return }
+
+    let trees: Vec<Tree> = Vec.new_linear<Tree>()
+    defer std.Vec.drain_with(move trees) { move t => Tree.close(move t) }
+    for base in w.bases {
+        let opened: Result<Tree, std.os.Errno> = try Tree.open(base)
+        match move opened {
+            .Ok(t) => { t.follow = o.copy_links; trees.push_linear(move t) },
+            // The walk already complained, and no entry has this base.
+            .Err(_) => trees.push_linear(try { Tree.open(b".")? } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't open the current directory", e) }),
+        }
+    }
+
+    let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
+    let phase: u32 = 0
+    loop {
+        remove_confirmed(mut c, o, w.list, mut trees)?
+        let item: Item = read_item(mut c, w.list.len())?
+        if item.ndx == NDX_DONE {
+            phase += 1
+            if phase > last_phase { break }
+            c.write_ndx(NDX_DONE)?
+            continue
+        }
+        let e: Entry = w.list[item.ndx.to_u64()]
+        if item.flags & ITEM_NEW != 0 { totals.created += 1 }
+        if item.flags & ITEM_TRANSFER == 0 {
+            log_item(mut c, o, e, item, '<')?
+            write_item(mut c, item)?
+            continue
+        }
+        if phase == 2 { fail Fault.stream("a request for a file after the last phase") }
+        if !is_reg(e.mode) { fail Fault.stream("a request for the contents of ${shown(e.name)}, which isn't a file") }
+        if o.dry_run {
+            log_item(mut c, o, e, item, '<')?
+            write_item(mut c, item)?
+            totals.sent_files += 1
+            totals.sent_size += e.size
+            continue
+        }
+        let sums: Sums = read_sums(mut c)?
+        let trouble: i32 = try {
+            let dir = trees[e.root].parent(e.name)?
+            let nofollow: i32 = if o.copy_links { 0 } else { std.os.o_nofollow() }
+            let fd: std.os.Fd = dir.open_at_bytes(leaf_of(e.name), O_RDONLY | nofollow | cloexec_flag() | nonblock_flag(), 0)?
+            defer std.os.close(move fd) ?? ()
+            let m = Meta.from_stat(fd.fstat()?)
+            if !is_reg(m.mode) { fail std.os.Errno { code: std.os.EINVAL } }
+            log_item(mut c, o, e, item, '<')?
+            write_item(mut c, item)?
+            write_sum_head(mut c, sums)?
+            let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
+            let level: Option<u8> = if o.compress { .Some(o.compress_level) } else { .None }
+            let stats = send_delta(mut c, mut source, sums, seeding, level, o.inplace)?
+            if source.damaged {
+                c.io_error = c.io_error | IOERR_GENERAL
+                c.complain("read errors in \"${shown(e.name)}\"")?
+            }
+            totals.sent_files += 1
+            totals.sent_size += m.size
+            totals.literal += stats.literal
+            totals.matched += stats.matched
+            0
+        } catch {
+            std.os.Errno { code } => code,
+            Fault { code, message } => fail Fault { code, message },
+        }
+        if trouble != 0 {
+            c.io_error = c.io_error | (if trouble == std.os.ENOENT { IOERR_VANISHED } else { IOERR_GENERAL })
+            if trouble == std.os.ENOENT {
+                warn(mut c, "file has vanished: \"${shown(e.name)}\"")?
+            } else {
+                c.complain("send_files failed to open \"${shown(e.name)}\": ${std.os.Errno { code: trouble }.message()} ($trouble)")?
+            }
+            if c.protocol >= 30 {
+                let body = std.bytes.Bytes.new()
+                put_i32(mut body, item.ndx)
+                c.write_message(MSG_NO_SEND, body)?
+            }
+        }
+    }
+    c.write_ndx(NDX_DONE)?
+    if c.is_server {
+        c.write_varlong(c.bytes_in.to_i64(), 3)?
+        c.write_varlong(c.bytes_out.to_i64(), 3)?
+        c.write_varlong(totals.size, 3)?
+        if c.protocol >= 29 {
+            // How long the list took to build and to send, in milliseconds.
+            c.write_varlong(0, 3)?
+            c.write_varlong(0, 3)?
+        }
+        if c.io_error != 0 && c.protocol >= 30 {
+            let body = std.bytes.Bytes.new()
+            put_i32(mut body, c.io_error)
+            c.write_message(MSG_IO_ERROR, body)?
+        }
+    }
+    c.flush()?
+    let bye: Item = read_item(mut c, w.list.len())?
+    if bye.ndx == NDX_DONE && c.protocol >= 31 {
+        c.write_ndx(NDX_DONE)?
+        c.flush()?
+        bye = read_item(mut c, w.list.len())?
+    }
+    if bye.ndx != NDX_DONE { fail Fault.stream("something other than goodbye at the end") }
+    remove_confirmed(mut c, o, w.list, mut trees)?
+}
+
+pub fn warn(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
+    let line: str = "brsync: $text\n"
+    if c.is_server { c.write_message(MSG_WARNING, line)? } else { std.os.write_stderr(line) }
+}
+
+/// `--remove-source-files`: deletes what the receiver says it has.
+priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: Vec<Tree>) needs { std.os.Libc } fails { Fault } {
+    if c.confirmed.is_empty() { return }
+    let done: Vec<i32> = std.mem.take(mut c.confirmed)
+    if !o.remove_source || o.dry_run { return }
+    for ndx in done {
+        if ndx < 0 || ndx.to_u64() >= list.len() { continue }
+        let e: Entry = list[ndx.to_u64()]
+        if is_dir(e.mode) { continue }
+        try {
+            let dir = trees[e.root].parent(e.name)?
+            let m = Meta.from_stat(dir.fstatat_bytes(leaf_of(e.name), std.os.AT_SYMLINK_NOFOLLOW)?)
+            // Changed since it was listed: the receiver has an older version.
+            if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime { continue }
+            dir.unlink_at_bytes(leaf_of(e.name), 0)?
+        } catch {
+            std.os.Errno { code } => c.complain("can't remove \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?,
+        }
+    }
+}

@@ -64,10 +64,16 @@ pub struct Conn {
     pub bytes_out: u64
     /// The peer said some of its files couldn't be read.
     pub io_error: i32
-    /// The peer reported an error in a message.
-    pub got_error: bool
-    /// Names the peer deleted, for the client to list.
+    /// Some file didn't make it, here or there.
+    pub failed_files: bool
+    /// Say nothing but errors.
     pub quiet: bool
+    /// List deletions in the format of `--itemize-changes`.
+    pub itemize: bool
+    /// Most bytes to send per second, or zero.
+    pub bwlimit: u64
+    /// Files the peer confirmed, for `--remove-source-files`.
+    pub confirmed: Vec<i32>
 }
 
 pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
@@ -96,8 +102,11 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         bytes_in: 0,
         bytes_out: 0,
         io_error: 0,
-        got_error: false,
+        failed_files: false,
         quiet: false,
+        itemize: false,
+        bwlimit: 0,
+        confirmed: Vec.new(),
     }
 }
 
@@ -316,7 +325,7 @@ priv fn message_number(body: [u8]) -> i32 {
 
 priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.Libc } fails { Fault } {
     if tag == MSG_ERROR || tag == MSG_ERROR_XFER || tag == MSG_ERROR_SOCKET || tag == MSG_ERROR_UTF8 {
-        c.got_error = true
+        if tag == MSG_ERROR_XFER { c.failed_files = true }
         std.os.write_stderr(body)
     } else if tag == MSG_WARNING {
         std.os.write_stderr(body)
@@ -331,19 +340,39 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
         if !c.quiet && body.len() > 0 {
             // A directory's name ends in NUL.
             let dir: bool = body[body.len() - 1] == 0
-            let line = std.bytes.Bytes.new()
-            line.push_str("deleting ")
-            line.push_bytes(if dir { body[0..body.len() - 1] } else { body })
-            line.push_str(if dir { "/\n" } else { "\n" })
-            write_fully(1, line)
+            write_fully(1, deletion_line(if dir { body[0..body.len() - 1] } else { body }, dir, c.itemize))
         }
+    } else if tag == MSG_SUCCESS {
+        c.confirmed.push(message_number(body))
     }
-    // MSG_LOG, MSG_NOOP, MSG_SUCCESS, MSG_REDO, MSG_NO_SEND and MSG_IO_TIMEOUT need no answer:
-    // the phases already account for files that never arrive.
+    // MSG_LOG, MSG_NOOP, MSG_REDO, MSG_NO_SEND and MSG_IO_TIMEOUT need no answer: the phases
+    // already account for files that never arrive.
+}
+
+priv fn deletion_line(name: [u8], dir: bool, itemize: bool) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    line.push_str(if itemize { "*deleting   " } else { "deleting " })
+    line.push_bytes(name)
+    line.push_str(if dir { "/\n" } else { "\n" })
+    line
+}
+
+/// Lists a file that was deleted here.
+pub fn Conn.report_deletion(mut c: Conn, name: [u8], dir: bool) needs { std.os.Libc } fails { Fault } {
+    if !c.is_server {
+        if !c.quiet { write_fully(1, deletion_line(name, dir, c.itemize)) }
+    } else if c.protocol >= 29 {
+        let body: Vec<u8> = name.to_vec()
+        if dir { body.push(0) }
+        c.write_message(MSG_DELETED, body)?
+    } else {
+        c.write_message(MSG_INFO, deletion_line(name, dir, false))?
+    }
 }
 
 /// Tells the user about a file that went wrong.
 pub fn Conn.complain(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
+    c.failed_files = true
     let line: str = "brsync: $text\n"
     if c.is_server { c.write_message(MSG_ERROR_XFER, line)? } else { std.os.write_stderr(line) }
 }
@@ -351,7 +380,21 @@ pub fn Conn.complain(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault
 /// Lists something on the user's standard output.
 pub fn Conn.inform(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
     let line: str = "$text\n"
+    if c.quiet { return }
     if c.is_server { c.write_message(MSG_INFO, line)? } else { write_fully(1, line) }
+}
+
+/// Says goodbye: closes the output and reads on until the other side is gone, so that its last
+/// words are heard.
+pub fn Conn.hang_up(mut c: Conn) needs { std.os.Libc } fails { Fault } {
+    c.flush()?
+    if c.out_fd != c.in_fd { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
+    c.out_fd = -1
+    while !c.eof {
+        c.input.clear()
+        c.input_at = 0
+        if !c.pull_some()? { c.wait(true, false)? }
+    }
 }
 
 /// Best effort: a closed terminal is no reason to stop a transfer.
