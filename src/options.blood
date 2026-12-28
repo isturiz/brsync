@@ -79,6 +79,7 @@ pub struct Options {
     pub zip_choice: Option<Zip>
     pub sum_choice: Option<HashKind>
     pub fsync: bool
+    pub xattrs: bool
     /// Other directories to look in for files the destination lacks.
     /// Where interrupted files wait for the next run, relative to each file's directory.
     pub partial_dir: Vec<u8>
@@ -160,7 +161,7 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
-        zip_choice: .None, sum_choice: .None, fsync: false, partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
+        zip_choice: .None, sum_choice: .None, fsync: false, xattrs: false, partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: Vec.new(), recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
         old_args: false, modify_window: 0,
@@ -205,6 +206,7 @@ What to copy
       --chown=USER:GROUP   give everything to USER and GROUP
       --usermap=FROM:TO,...  change owners by name, number, range or pattern
       --groupmap=FROM:TO,... the same for groups
+  -X, --xattrs             keep extended attributes
   -D                       same as --devices --specials
       --numeric-ids        don't match users and groups by name
   -x, --one-file-system    stay on one file system
@@ -391,6 +393,7 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "old-compress" => { o.compress = on; o.zip_choice = .Some(.Zlib) },
         "new-compress" => { o.compress = on; o.zip_choice = .Some(.Zlibx) },
         "fsync" => o.fsync = on,
+        "xattrs" => o.xattrs = on,
         "delay-updates" => o.delay_updates = on,
         "fuzzy" => o.fuzzy = on,
         "preallocate" => o.preallocate = on,
@@ -542,7 +545,7 @@ priv fn long_of(c: u8) -> str {
         'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
-        'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
+        'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'X' => "xattrs", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
         _ => "",
     }
 }
@@ -676,6 +679,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.cvs_exclude { short.push_byte('C') }
     if o.omit_link_times && sending { short.push_byte('J') }
     if o.perms { short.push_byte('p') } else if o.executability && sending { short.push_byte('E') }
+    if o.xattrs { short.push_byte('X') }
     if o.recursive { short.push_byte('r') }
     if o.dirs && !o.recursive { short.push_byte('d') }
     if o.checksum { short.push_byte('c') }

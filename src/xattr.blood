@@ -1,0 +1,268 @@
+/// Extended attributes, for `--xattrs`.
+///
+/// Files often carry the same ones, so lists are numbered as they're first sent and referred to
+/// by number afterwards. Values over 32 bytes travel as a digest, always MD5, and the receiver asks
+/// for the ones it lacks. On the wire names always have Linux's namespaces: other systems have one of
+/// their own, which is `user.` here.
+namespace brsync
+
+pub shareable extern service XattrSys {
+    @target(os: "linux") fn list_linux(fd: i32, mut names: [u8]) -> i64 fails { std.os.Errno } = "flistxattr";
+    @target(os: "macos") fn list_macos(fd: i32, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "flistxattr";
+    @target(os: "linux") fn get_linux(fd: i32, name: std.ffi.CStr, mut value: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr";
+    @target(os: "macos") fn get_macos(fd: i32, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "fgetxattr";
+    @target(os: "linux") fn set_linux(fd: i32, name: std.ffi.CStr, value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
+    @target(os: "macos") fn set_macos(fd: i32, name: std.ffi.CStr, value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
+    @target(os: "linux") fn remove_linux(fd: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "fremovexattr";
+    @target(os: "macos") fn remove_macos(fd: i32, name: std.ffi.CStr, options: i32) -> i32 fails { std.os.Errno } = "fremovexattr";
+}
+
+/// Values up to this long are sent in the list.
+priv const SHORT: u64 = 32
+/// What Linux allows. A Mac's resource forks can be longer, and are refused.
+priv const VALUE_MAX: u64 = 16777216
+priv const LIST_MAX: u64 = 65536
+
+pub struct Xattr {
+    pub name: Vec<u8>
+    pub len: u64
+    /// The value, or its digest when it's long and hasn't arrived.
+    pub value: Vec<u8>
+    pub full: bool
+    /// It's on its way. A value is asked for once, however many files share it.
+    pub asked: bool = false
+}
+
+/// Every distinct list of the session.
+pub struct XattrStore {
+    pub lists: Vec<Vec<Xattr>>
+    /// Which list has these contents. Only the sender needs to know.
+    priv known: Map<Vec<u8>, u64>
+    /// The number each list travelled under.
+    priv sent: Map<u64, i32>
+}
+
+pub fn XattrStore.new() -> XattrStore { XattrStore { lists: Vec.new(), known: Map.new(), sent: Map.new() } }
+
+/// Files up here the list of attributes of an open file. Sorted by name, as the wire has it.
+pub fn read_xattrs(fd: i32) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errno } {
+    let names: Vec<u8> = std.Vec.filled(LIST_MAX, 0u8)
+    let len: i64 = try {
+        if std.os.linux() { XattrSys.list_linux(fd, mut names)? } else { XattrSys.list_macos(fd, mut names, 0)? }
+    } catch {
+        // A file system without them has none.
+        std.os.Errno { code } => { if code == std.os.ENOTSUP { return Vec.new() }; fail std.os.Errno { code } },
+    }
+    let out: Vec<Xattr> = []
+    let at: u64 = 0
+    while at < len.to_u64() {
+        let end: u64 = std.bytes.find_byte(names, at, len.to_u64(), 0)
+        let local: Vec<u8> = names[at..end].to_vec()
+        at = end + 1
+        let name: Vec<u8> = if std.os.linux() { local.clone() } else { join_bytes(b"user.", local) }
+        // Those are the system's own, such as ACLs.
+        if starts_with(name, b"system.") { continue }
+        let value: Vec<u8> = get_value(fd, local)?
+        out.push(Xattr { name, len: value.len(), value, full: true })
+    }
+    out.sort_by { (a: Xattr, b: Xattr) -> std.Ordering => std.bytes.cmp(a.name, b.name) }
+    out
+}
+
+pub fn starts_with(text: [u8], head: [u8]) -> bool { text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head) }
+
+priv fn get_value(fd: i32, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } {
+    let size: u64 = 256
+    loop {
+        let value: Vec<u8> = std.Vec.filled(size, 0u8)
+        let got: i64 = try {
+            provide { std.mem.Arena } {
+                if std.os.linux() { XattrSys.get_linux(fd, c_name(name)?, mut value)? }
+                else { XattrSys.get_macos(fd, c_name(name)?, mut value, 0, 0)? }
+            }
+        } catch { std.os.Errno { code } => { if code != std.os.ERANGE || size >= VALUE_MAX { fail std.os.Errno { code } }; -1 } }
+        // A Mac fills the buffer and says nothing when there's more.
+        if got >= 0 && (got.to_u64() < size || size >= VALUE_MAX) {
+            value.truncate(got.to_u64())
+            return value
+        }
+        size *= 16
+    }
+}
+
+/// Stores a list read from a file. Answers its place.
+pub fn XattrStore.add(mut s: XattrStore, move list: Vec<Xattr>) -> u64 {
+    let key: Vec<u8> = []
+    for x in list {
+        key.push_bytes(x.name)
+        key.push(0)
+        for shift in [0u64, 8, 16, 24] { key.push(((x.len >> shift) & 0xff).to_u8()) }
+        key.push_bytes(x.value)
+    }
+    if s.known.lookup(key) is .Some(at) { return at }
+    let at: u64 = s.lists.len()
+    s.lists.push(move list)
+    s.known.insert(move key, at)
+    at
+}
+
+pub fn XattrStore.write(mut s: XattrStore, mut c: Conn, at: u64) needs { std.os.Libc } fails { Fault } {
+    if s.sent.lookup(at) is .Some(number) { return c.write_varint(number + 1)? }
+    s.sent.insert(at, s.sent.len().to_i32())
+    c.write_varint(0)?
+    c.write_varint(s.lists[at].len().to_i32())?
+    for x in s.lists[at] {
+        c.write_varint((x.name.len() + 1).to_i32())?
+        c.write_varint(x.len.to_i32())?
+        c.write(x.name)?
+        c.write_u8(0)?
+        if x.len > SHORT { c.write(digest_of(.Md5, x.value))? } else { c.write(x.value)? }
+    }
+}
+
+/// Reads the attributes of an entry. Answers the place of its list.
+pub fn XattrStore.read(mut s: XattrStore, mut c: Conn) -> u64 needs { std.os.Libc } fails { Fault } {
+    let number: i32 = c.read_varint()?
+    if number < 0 || number.to_u64() > s.lists.len() { fail Fault.stream("attributes number $number, which weren't sent") }
+    if number > 0 { return number.to_u64() - 1 }
+    let count: i32 = c.read_varint()?
+    if count < 0 || count > 10_000 { fail Fault.stream("impossible count of attributes: $count") }
+    let list: Vec<Xattr> = []
+    for _ in 0..count {
+        let name_len: i32 = c.read_varint()?
+        let len: i32 = c.read_varint()?
+        if name_len < 2 || name_len > 4096 || len < 0 || len.to_u64() > VALUE_MAX { fail Fault.stream("impossible length of an attribute") }
+        let name: Vec<u8> = c.take(name_len.to_u64())?.to_vec()
+        // A NUL ends the name, and only that.
+        let ends: bool = std.bytes.find_byte(name, 0, name.len(), 0) == name.len() - 1
+        name.truncate(name.len() - 1)
+        if !ends { fail Fault.stream("a malformed attribute name") }
+        let full: bool = len.to_u64() <= SHORT
+        let value: Vec<u8> = c.take(if full { len.to_u64() } else { 16 })?.to_vec()
+        list.push(Xattr { name, len: len.to_u64(), value, full })
+    }
+    s.lists.push(move list)
+    s.lists.len() - 1
+}
+
+/// Whether this process may have attribute `name` on its files. Only root can set the ones
+/// outside `user.`.
+priv fn is_ours(name: [u8], root: bool) -> bool {
+    if starts_with(name, b"user.") { return true }
+    std.os.linux() && root && !starts_with(name, b"system.")
+}
+
+/// What `there` lacks of list `at`. `.None` when nothing differs, or else the numbers of the long
+/// values to ask for, counting from one.
+pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, root: bool) -> Option<Vec<u64>> {
+    let ask: Vec<u64> = []
+    let differs: bool = false
+    let matched: u64 = 0
+    for i in 0..s.lists[at].len() {
+        if !is_ours(s.lists[at][i].name, root) { continue }
+        let same: bool = false
+        for y in there {
+            if y.name != s.lists[at][i].name { continue }
+            matched += 1
+            if y.len != s.lists[at][i].len { continue }
+            if s.lists[at][i].full { same = y.value == s.lists[at][i].value; continue }
+            if std.bytes.eq(digest_of(.Md5, y.value), s.lists[at][i].value) {
+                // The file here has the value that the list only has the digest of.
+                same = true
+                s.lists[at][i].value = y.value.clone()
+                s.lists[at][i].full = true
+            }
+        }
+        if !same {
+            differs = true
+            if !s.lists[at][i].full && !s.lists[at][i].asked { ask.push(i + 1) }
+        }
+    }
+    let ours: u64 = 0
+    for y in there { if is_ours(y.name, root) { ours += 1 } }
+    if differs || matched != ours { .Some(ask) } else { .None }
+}
+
+/// Makes the attributes of an open file those of list `at`.
+pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, root: bool) needs { XattrSys } fails { std.os.Errno } {
+    let there: Vec<Xattr> = read_xattrs(fd)?
+    for x in s.lists[at] {
+        if !is_ours(x.name, root) { continue }
+        let same: bool = false
+        for y in there {
+            if y.name == x.name && y.len == x.len { same = if x.full { y.value == x.value } else { std.bytes.eq(digest_of(.Md5, y.value), x.value) } }
+        }
+        if same { continue }
+        // A long value that was asked for and never came.
+        if !x.full { fail std.os.Errno { code: std.os.EIO } }
+        provide { std.mem.Arena } {
+            let name = c_name(local_name(x.name))?
+            let _ = if std.os.linux() { XattrSys.set_linux(fd, name, x.value, 0)? } else { XattrSys.set_macos(fd, name, x.value, 0, 0)? }
+        }
+    }
+    for y in there {
+        if !is_ours(y.name, root) || s.lists[at].find_index({ x => x.name == y.name }).is_some() { continue }
+        provide { std.mem.Arena } {
+            let name = c_name(local_name(y.name))?
+            // A Mac keeps some to itself, and says so in many ways.
+            let _ = if std.os.linux() { XattrSys.remove_linux(fd, name)? } else { XattrSys.remove_macos(fd, name, 0) ?? 0 }
+        }
+    }
+}
+
+priv fn local_name(name: [u8]) -> [u8] { if std.os.linux() { name } else { name[5..name.len()] } }
+
+/// The numbers of the values a receiver asks for, each as the distance from the one before.
+pub fn XattrStore.write_wants(mut s: XattrStore, mut c: Conn, at: u64, wants: Vec<u64>) needs { std.os.Libc } fails { Fault } {
+    let last: u64 = 0
+    for n in wants {
+        c.write_varint((n - last).to_i32())?
+        s.lists[at][n - 1].asked = true
+        last = n
+    }
+    c.write_varint(0)?
+}
+
+pub fn read_wants(mut c: Conn) -> Vec<u64> needs { std.os.Libc } fails { Fault } {
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    loop {
+        let step: i32 = c.read_varint()?
+        if step == 0 { return out }
+        if step < 0 || out.len() > 10_000 { fail Fault.stream("a malformed request for attributes") }
+        last += step.to_u64()
+        out.push(last)
+    }
+}
+
+/// The sender's answer: the same numbers, with the values.
+pub fn XattrStore.write_values(s: XattrStore, mut c: Conn, at: u64, wants: Vec<u64>) needs { std.os.Libc } fails { Fault } {
+    let last: u64 = 0
+    for n in wants {
+        if n > s.lists[at].len() { fail Fault.stream("a request for attribute $n of ${s.lists[at].len()}") }
+        let x: Xattr = s.lists[at][n - 1]
+        c.write_varint((n - last).to_i32())?
+        c.write_varint(x.len.to_i32())?
+        c.write(x.value)?
+        last = n
+    }
+    c.write_varint(0)?
+}
+
+pub fn XattrStore.read_values(mut s: XattrStore, mut c: Conn, at: u64) needs { std.os.Libc } fails { Fault } {
+    let last: u64 = 0
+    loop {
+        let step: i32 = c.read_varint()?
+        if step == 0 { return }
+        last += step.to_u32().to_u64()
+        let len: i32 = c.read_varint()?
+        if step < 0 || last > s.lists[at].len() || len < 0 || len.to_u64() > VALUE_MAX { fail Fault.stream("malformed attribute values") }
+        let value: Vec<u8> = c.take(len.to_u64())?.to_vec()
+        // Another file with the same list may have brought it already.
+        if s.lists[at][last - 1].full { continue }
+        if !std.bytes.eq(digest_of(.Md5, value), s.lists[at][last - 1].value) { fail Fault.stream("an attribute value that isn't the one announced") }
+        s.lists[at][last - 1].len = value.len()
+        s.lists[at][last - 1].value = move value
+        s.lists[at][last - 1].full = true
+    }
+}

@@ -38,7 +38,7 @@ test "users resolve both ways" {
 }
 
 test "a tree becomes a list" {
-    provide { std.sys.Host, std.os.Libc, Posix } {
+    provide { std.sys.Host, std.os.Libc, Posix, XattrSys } {
         let tmp = std.r#test.TempDir.with_prefix("brsync")?
         defer std.r#test.TempDir.close(move tmp)?
         std.sys.Fs.make_dir_all(tmp.join("src/d/e"))?

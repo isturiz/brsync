@@ -27,6 +27,8 @@ pub struct Entry {
     pub top: bool
     /// Only on the way to something else. With --no-implied-dirs its attributes don't count.
     pub implied: bool
+    /// Which list of extended attributes it has, with --xattrs.
+    pub xattrs: Option<u64>
     /// Which source argument it came from. Only the sender knows.
     pub root: u64
     /// Dropped as a duplicate. It keeps its number.
@@ -38,7 +40,7 @@ pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
         name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, uid: m.uid, gid: m.gid,
         major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
         minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
-        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, root: 0,
+        target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, xattrs: .None, root: 0,
         skipped: false,
     }
 }
@@ -126,6 +128,7 @@ pub struct Fields {
     pub specials: bool
     pub links: bool
     pub hard: bool
+    pub xattrs: bool
     /// Bytes of each file's digest, or zero.
     pub digest: u64
     pub ids_by_name: bool
@@ -134,7 +137,7 @@ pub struct Fields {
 pub fn Fields.of(o: Options, kind: HashKind) -> Fields {
     Fields {
         uid: o.owner, gid: o.group, devices: o.devices, specials: o.specials, links: o.links,
-        hard: o.hard_links, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
+        hard: o.hard_links, xattrs: o.xattrs, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
     }
 }
 
@@ -153,11 +156,14 @@ priv struct Last {
     dev: i64 = 0
 }
 
-pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32) needs { std.os.Libc } fails { Fault } {
+pub fn send_list(mut c: Conn, list: Vec<Entry>, f: Fields, io_error: i32, mut store: XattrStore) needs { std.os.Libc } fails { Fault } {
     let last = Last { name: Vec.new() }
     // For protocol 30 on: which entry was the first name of each file.
     let firsts: Map<u64, i32> = Map.new()
-    for i in 0..list.len() { send_entry(mut c, list[i], i.to_i32(), f, mut last, mut firsts)? }
+    for i in 0..list.len() {
+        send_entry(mut c, list[i], i.to_i32(), f, mut last, mut firsts)?
+        if f.xattrs { store.write(mut c, list[i].xattrs ?? 0)? }
+    }
     if c.varint_flags {
         c.write_varint(0)?
         c.write_varint(io_error)?
@@ -301,11 +307,12 @@ pub fn check_name(name: [u8]) fails { Fault } {
     if bad { fail Fault.new(EXIT_UNSUPPORTED, "refusing an unsafe name from the other side: ${shown(name)}") }
 }
 
-pub struct Received { pub list: Vec<Entry>, pub io_error: i32 }
+pub struct Received { pub list: Vec<Entry>, pub io_error: i32, pub xattrs: XattrStore }
 
 /// Reads the list in the order it was sent. The caller sorts it.
 pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fails { Fault } {
     let list: Vec<Entry> = []
+    let xattrs = XattrStore.new()
     let last = Last { name: Vec.new() }
     let io_error: i32 = 0
     let hard_ids: Map<(i64, i64), u64> = Map.new()
@@ -321,9 +328,10 @@ pub fn receive_list(mut c: Conn, f: Fields) -> Received needs { std.os.Libc } fa
             break
         }
         let e: Entry = receive_entry(mut c, flags, f, mut last, list, mut hard_ids)?
+        if f.xattrs { e.xattrs = .Some(xattrs.read(mut c)?) }
         list.push(move e)
     }
-    Received { list, io_error }
+    Received { list, io_error, xattrs }
 }
 
 priv fn receive_entry(

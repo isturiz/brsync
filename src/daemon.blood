@@ -83,7 +83,7 @@ priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, std.sys.Env, s
 pub fn run_with_daemon(
     mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
 ) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
 {
     let at: u64 = 0
@@ -233,7 +233,7 @@ priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc } fails { Fa
 /// Waits for connections and starts a process for each. With a connection as standard input, as
 /// inetd gives it, serves that one.
 pub fn run_daemon(o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
     fails { Fault }
 {
     let config: DaemonConfig = load_config(o)?
@@ -276,7 +276,7 @@ priv fn refuse(mut c: Conn, why: str) -> u8 needs { std.os.Libc } fails { Fault 
 }
 
 priv fn serve_connection(config: DaemonConfig) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
 {
     let c = Conn.new(0, 1)
     c.is_server = true

@@ -60,10 +60,6 @@ priv fn ends_with(text: [u8], tail: [u8]) -> bool {
     text.len() >= tail.len() && std.bytes.eq(text[text.len() - tail.len()..text.len()], tail)
 }
 
-pub fn starts_with(text: [u8], head: [u8]) -> bool {
-    text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head)
-}
-
 pub fn Rule.new(include: bool, text: [u8]) -> Rule {
     let from: u64 = 0
     let to: u64 = text.len()

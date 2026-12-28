@@ -295,6 +295,33 @@ def fuzzy(s, d):
 @scenario("-a --preallocate", itemize=False, linux=True)
 def preallocate(s, d): basic(s); write(f"{d}/a.txt", "a longer old version", T0 - 1)
 
+def tagged(s, d):
+    big, other = b"v" * 3000, noise(300, 31)
+    write(f"{s}/none"); write(f"{s}/small"); write(f"{s}/twin"); write(f"{s}/long"); write(f"{s}/many"); write(f"{s}/sub/f"); write(f"{s}/locked", mode=0o444)
+    for n in ("small", "twin"): os.setxattr(f"{s}/{n}", "user.a", b"1")
+    os.setxattr(f"{s}/long", "user.big", big); os.setxattr(f"{s}/locked", "user.a", b"1", follow_symlinks=False) if os.geteuid() == 0 else None
+    for i in range(30): os.setxattr(f"{s}/many", f"user.n{i}", (b"%d" % i) * (i + 1))
+    os.setxattr(f"{s}/many", "user.empty", b""); os.setxattr(f"{s}/sub", "user.dir", other); os.setxattr(f"{s}/sub/f", "user.big", big); os.symlink("none", f"{s}/link")
+
+@scenario("-aX", protocols=(30, 31), linux=True, xattrs=True)
+def xattrs(s, d): tagged(s, d)
+
+@scenario("-aX --no-whole-file", protocols=(30, 31), linux=True, xattrs=True)
+def xattrs_change(s, d):
+    tagged(s, d); shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True); settle(d)
+    os.setxattr(f"{d}/small", "user.a", b"2"); os.setxattr(f"{d}/none", "user.extra", b"x"); os.setxattr(f"{d}/long", "user.big", b"w" * 3000)
+    os.removexattr(f"{d}/many", "user.n7"); os.setxattr(f"{d}/sub", "user.dir", b"short"); write(f"{s}/twin", "new contents", T0 + 4); os.setxattr(f"{s}/twin", "user.a", b"3" * 100)
+
+@scenario("-aXH", protocols=(30, 31), linux=True, xattrs=True, itemize=False)
+def xattrs_and_links(s, d): tagged(s, d); os.link(f"{s}/long", f"{s}/long2"); os.link(f"{s}/none", f"{s}/z")
+
+@scenario("-aX -n", linux=True, xattrs=True)
+def xattrs_dry_run(s, d): tagged(s, d)
+
+@scenario("-aX --link-dest=../prev", linux=True, xattrs=True, itemize=False)
+def xattrs_link_dest(s, d):
+    p = os.path.dirname(d) + "/prev"; tagged(s, d); shutil.copytree(s, p, symlinks=True); settle(p); os.setxattr(f"{p}/small", "user.a", b"other")
+
 @scenario("-a --mkpath --fsync")
 def mkpath(s, d): write(f"{s}/f", "f")
 mkpath.sources = lambda s: [f"{s}/f"]
@@ -553,6 +580,7 @@ def snapshot(root, opts):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
                 if st.st_nlink > 1: rec.append(("links", inodes.setdefault(st.st_ino, os.path.relpath(p, os.fsencode(root)))))
+            if opts.get("xattrs") and not stat.S_ISLNK(st.st_mode): rec.append(tuple((n, hashlib.md5(os.getxattr(p, n)).hexdigest()) for n in sorted(os.listxattr(p))))
             if stat.S_ISLNK(st.st_mode): rec.append(os.readlink(p))
             if kind in (stat.S_IFCHR, stat.S_IFBLK): rec.append(st.st_rdev)
             out[os.path.relpath(p, os.fsencode(root))] = tuple(rec)

@@ -86,6 +86,12 @@ pub struct Meta {
     pub nlink: u64
 }
 
+pub fn Meta.of_open(fd: i32) -> Meta needs { std.os.Libc } fails { std.os.Errno } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    Meta.from_stat(st)
+}
+
 pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
     let when: std.os.Timespec = std.sys.stat_mtime(st)
     Meta {
@@ -102,7 +108,7 @@ pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
     }
 }
 
-priv fn c_name(name: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+pub fn c_name(name: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
     try { std.ffi.CStr.from_bytes(name)? } catch {
         std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
     }
