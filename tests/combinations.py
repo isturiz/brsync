@@ -111,7 +111,8 @@ def disturb(r, root, amount):
         elif what == 7 and not os.path.islink(path): os.chmod(path, r.choice([0o755, 0o700, 0o744]))
         elif what == 8:
             shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
-            r.choice([lambda: write(path, "other", T0 + 1), lambda: os.symlink("a", path), lambda: write(f"{path}/in", "side")])()
+            # Unless the directory it was in is something else by now.
+            if os.path.isdir(os.path.dirname(path)) and not os.path.lexists(path): r.choice([lambda: write(path, "other", T0 + 1), lambda: os.symlink("a", path), lambda: write(f"{path}/in", "side")])()
         elif what == 9 and os.path.isdir(path) and not os.path.islink(path) and not os.path.lexists(more := f"{path}/{r.choice(['extra', 'x.o', 'a'])}"): write(more, "more")
 
 
@@ -151,6 +152,9 @@ def pick(r, root):
     if any(w.startswith(("--link-dest", "--compare-dest")) for w in words): options = [o for o in options if not o.startswith(("-b", "--backup"))]
     # Two names for one file, and it's gone after the first: sometimes the second comes in time.
     if any(o.startswith("--files-from") for o in options): options = [o for o in options if o != "--remove-source-files"]
+    if {"-L", "-k", "--copy-unsafe-links"} & set(words): options = [o for o in options if o != "--remove-source-files"]
+    # A similar file that's written in place can change while it's still read.
+    if {"-y", "-yy"} & set(words): options = [o for o in options if "--inplace" not in o]
     # Whether a directory of a list counts as named or as being on the way isn't clear then.
     if any(o.startswith("--files-from") for o in options): options = [o.replace("-R --no-implied-dirs", "-R") for o in options]
     # Reading a file to compare it changes its access time.
@@ -159,7 +163,7 @@ def pick(r, root):
     if any(w.startswith("--link-dest") for w in words): options = [o for o in options if o not in ("-U", "-UU")]
     # Which name of a new file is sent depends on what has arrived by then.
     if "-H" in words: options.append("--no-i-r")
-    if "--append" in words or "--append-verify" in words: options = [o for o in options if "-dest=" not in o and o not in ("-y", "-yy")]
+    if "--append" in words or "--append-verify" in words: options = [o for o in options if "-dest=" not in o and o not in ("-y", "-yy", "-S")]
     return options
 
 
@@ -203,6 +207,8 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if any(s.startswith(("exclude", "include", "filter")) for s in settings): result["hides"] = True
     # What the other names of a file are compared with, when only some are elsewhere, is a matter of taste too.
     if "-H" in flat and result.get("copies"): result["out"] = [l for l in result["out"] if not l.startswith(b"hf")]
+    # So is which name starts from something similar.
+    if "-H" in flat and {"-y", "-yy"} & set(flat): result["out"] = [l for l in result["out"] if l[:2] not in (b"hf", b">f", b"<f")]
     # Before protocol 29 the two sides list different things, and which of a group of links a dry run names is a matter of taste.
     if "--protocol=28" in flat or "-n" in flat and "-H" in flat: result["out"] = []
     # Files that go through a symlink that stays may find nothing behind it, and stock rsync lists them first.
@@ -211,6 +217,14 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if ctx.ports: result["out"] = [l.replace(b"skipping directory /", b"skipping directory ") for l in result["out"] if l != b"skipping directory ."]
     # Neither does what is asked of a daemon and how it's found.
     result["out"] = [l for l in result["out"] if not l.startswith((b"total size is", b"sending daemon args", b"opening tcp connection", b"protected args")) and b"arg does not exist" not in l]
+    # A list with names inside each other counts what they share as often as it's sent, which depends on how the list is cut.
+    if any("--files-from" in o for o in options): result["out"] = [l for l in result["out"] if not l.startswith(b"Number of files:")]
+    # Stock rsync tells of a backup of an unsafe symlink that it doesn't make, and makes the directory for it. It does that
+    # for more that has no backup, when it writes in place.
+    if any("--safe-links" in o for o in options): result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
+    result["files"] = {k: v for k, v in result["files"].items() if not (k == b"kept" or k.startswith(b"kept/")) or not v[0].startswith("0o4") or any(n.startswith(k + b"/") and not w[0].startswith("0o4") for n, w in result["files"].items())}
+    # A dry run only tells of backups that it doesn't make.
+    if "-n" in flat: result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
     # Which side looks at a rule, and how often, says nothing about the copy.
     result["out"] = [l for l in result["out"] if not l.startswith((b"[sender]", b"[generator]"))]
     # Whether an access time differs depends on who looked last.
@@ -230,7 +244,7 @@ def differences(want, got):
     # of itself. And a bad rule file ends a copy wherever it happens to be.
     # Without chroot, a stock daemon with "fake super" finds nothing behind a symlink.
     if b"file has vanished" in want["err"] and "fake super" in want["said"]: return out
-    if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"Unknown filter rule", b"over-long filter", b"rejecting excluded file-list name")): return out
+    if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"unexpected tag", b"Unknown filter rule", b"rule has trailing characters", b"over-long filter", b"rejecting excluded file-list name")): return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
     # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
     if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}
@@ -266,6 +280,8 @@ def attempt(case, ctx):
         while shrinking:
             shrinking = False
             for i in range(len(options)):
+                # These are there to make stock rsync do the same each time.
+                if options[i] in ("-p", "--no-i-r"): continue
                 fewer = options[:i] + options[i + 1:]; left = compare(fewer)[1]
                 if left: options, found, shrinking = fewer, left, True; break
         who = {"client": "ours->stock", "server": "stock->ours", "both": "ours->ours"}[far] if direction != "local" else "local"

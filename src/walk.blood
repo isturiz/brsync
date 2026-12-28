@@ -99,7 +99,7 @@ pub fn Source.parse(arg: [u8], relative: bool) -> Source {
         // "/./" marks where the kept part starts.
         let mark: u64 = std.bytes.find(arg, 0, arg.len(), b"/./")
         if mark < arg.len() {
-            return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]), contents: ends_in_slash(arg) }
+            return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]), contents: ends_in_slash(arg), dotted: starts_with(arg[mark + 3..arg.len()], b"./") }
         }
         return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg), contents: ends_in_slash(arg), dotted: starts_with(arg, b"./") && !starts_with(arg, b"././") }
     }
@@ -263,6 +263,14 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 
 /// Builds the unsorted list for `paths`. With incremental recursion, only its first piece.
 pub fn Walker.start(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walker needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
+    if !o.files_from.is_empty() {
+        // The names are inside of it, so without it there's nothing to look for.
+        let base: Vec<u8> = if paths.is_empty() || paths[0].is_empty() { b".".to_vec() } else { paths[0].clone() }
+        let there = Base { path: base, given: .None, through: Vec.new() }
+        try { Tree.close(there.open(o)?) } catch {
+            std.os.Errno { code } => fail Fault.new(EXIT_FILE_SELECT, "change_dir \"${shown(there.path)}\" failed: ${std.os.Errno { code }.message()} ($code)"),
+        }
+    }
     let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), read_at: Map.new(), bases: Vec.new(), later: Map.new(), way: (0, Vec.new()) }
     for s in list_sources(o, paths, names) {
         let index: u64 = w.bases.find_index({ b => b.path == s.base && b.given == s.given }) ?? w.bases.len()
@@ -316,7 +324,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     }
     if s.dotted && !std.bytes.eq(s.name, b".") {
         if !o.recursive && !o.dirs { c.inform("skipping directory .")? }
-        else if o.implied_dirs && tree.stat_as(b".", o.fakes())? is .Some(m) {
+        else if o.implied_dirs && !c.filtered(o.filter, b".", true, .Sending)? && tree.stat_as(b".", o.fakes())? is .Some(m) {
             let e = Entry.new(b".".to_vec(), m)
             e.root = index
             e.implied = true
@@ -557,7 +565,9 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
             let real: u32 = if o.fakes() { (tree.stat(path)? ?? m).mode } else { m.mode }
             let reach: Reach = o.reach(Posix.geteuid() == 0, .Sending)
             reach.rules = o.filter.xattr_rules(path)
-            if is_reg(real) || is_dir(real) {
+            if is_dir(real) {
+                w.extras.read(mut e, o, Holder.open(tree.dir(path)?.raw_fd()), m.mode, reach)?
+            } else if is_reg(real) {
                 // Through the symlink, if that's what it was.
                 let fd: std.os.Fd = tree.open_file(path, O_RDONLY | nonblock_flag(), o.follows_links(), false)?
                 defer std.os.close(move fd) ?? ()

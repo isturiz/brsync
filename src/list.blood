@@ -96,6 +96,30 @@ pub fn sort_list(mut list: Vec<Entry>, protocol: i32) {
             kept = i
         }
     }
+    if protocol < 29 { return }
+    // Files come before directories, so there one name for both isn't side by side.
+    for i in 0..list.len() {
+        if !is_dir(list[i].mode) || list[i].skipped { continue }
+        let (from, to) = (0u64, i)
+        while from < to {
+            let mid: u64 = from + (to - from) / 2
+            if name_order(list[mid].name, is_dir(list[mid].mode), list[i].name, false, protocol) is .Less { from = mid + 1 } else { to = mid }
+        }
+        while from < i && !is_dir(list[from].mode) && list[from].name == list[i].name { list[from].skipped = true; from += 1 }
+    }
+}
+
+/// A directory can be there for being on the way to something, and again for itself. What goes for
+/// one of them goes for the one that's kept. Runs on the sorted list, once all of it is here.
+pub fn merge_duplicates(mut list: Vec<Entry>) {
+    let kept: u64 = 0
+    for i in 1..list.len() {
+        if !list[i].skipped { kept = i; continue }
+        if !is_dir(list[i].mode) || !is_dir(list[kept].mode) || list[i].name != list[kept].name { continue }
+        if list[i].content { list[kept].content = true }
+        if list[i].top { list[kept].top = true }
+        if !list[i].implied { list[kept].implied = false }
+    }
 }
 
 /// Where the root is in a sorted list, if it's there.

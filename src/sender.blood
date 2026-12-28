@@ -276,6 +276,8 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
         if ndx < 0 { continue }
         let e: Entry = list[ndx.to_u64()]
         if is_dir(e.mode) { continue }
+        // The names of a relative copy from the root have lost their slash.
+        let name: str = "${if o.relative && std.bytes.eq(c.log.roots[e.root], b"/") { "/" } else { "" }}${shown(e.name)}"
         try {
             let dir = trees[e.root].parent(e.name)?
             let m = Meta.from_stat(dir.fstatat_bytes(leaf_of(e.name), std.os.AT_SYMLINK_NOFOLLOW)?)
@@ -285,7 +287,7 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             // What a device holds went as a file.
             if o.copy_devices && is_device(m.mode) && is_reg(e.mode) { m.mode = e.mode; m.size = e.size }
             if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime || (m.mode & S_IFMT) != (e.mode & S_IFMT) {
-                c.complain("not removing \"${shown(e.name)}\", which has changed")?
+                c.complain("not removing \"$name\", which has changed")?
                 continue
             }
             dir.unlink_at_bytes(leaf_of(e.name), 0)?
@@ -293,11 +295,11 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             Fault { code, message } => fail Fault { code, message },
             std.os.Errno { code } => {
                 // Followed symlinks can lead twice to the same file.
-                if code == std.os.ENOENT { c.inform("sender file already removed: ${shown(e.name)}")?; continue }
-                c.complain("can't remove \"${shown(e.name)}\": ${std.os.Errno { code }.message()} ($code)")?
+                if code == std.os.ENOENT { c.inform("sender file already removed: $name")?; continue }
+                c.complain("can't remove \"$name\": ${std.os.Errno { code }.message()} ($code)")?
                 continue
             },
         }
-        if o.info.remove > 0 { c.inform("sender removed ${shown(e.name)}")? }
+        if o.info.remove > 0 { c.inform("sender removed $name")? }
     }
 }

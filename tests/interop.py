@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, functools, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
+import argparse, functools, glob, hashlib, itertools, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -324,7 +324,7 @@ def temp_dir(s, d): delta(s, d); os.makedirs(f"{d}/tmp")
 @scenario("-ab --temp-dir=/dev/shm", itemize=False, linux=True)
 def temp_dir_elsewhere(s, d): delta(s, d); write(f"{s}/mode", "x", mode=0o751)
 
-@scenario("-aH --delay-updates --no-whole-file", protocols=True, itemize=False)
+@scenario("-aH --delay-updates --no-whole-file", protocols=True)
 def delay_updates(s, d): delta(s, d); write(f"{s}/d/x", "x"); os.link(f"{s}/d/x", f"{s}/d/y")
 
 @scenario("-ab --delay-updates --delete-after", itemize=False)
@@ -1660,10 +1660,20 @@ def counts_empty(s, d): write(f"{s}/c/f"); os.makedirs(f"{s}/a/b")
 for name in ("md4", "md5", "sha1", "xxh64", "xxh3", "xxh128", "md5,md4", "md4,md5", "auto"):
     setup = lambda s, d: delta(s, d); setup.__name__ = "matches_with_" + name.replace(",", "_"); told(f"-a --stats --no-whole-file --checksum-choice={name}", protocols=(29, 30, 31), no_local=True)(setup)
 
-# Reading a file for one of its names is no access for the others.
-@scenario("-aU", atimes=True)
-def atimes_of_other_names(s, d):
-    for k in range(40): write(f"{s}/d{k:02}/f", noise(3000 + k)); os.utime(f"{s}/d{k:02}/f", (T0 - k, T0 + k)); os.makedirs(f"{s}/e{k:02}"); os.link(f"{s}/d{k:02}/f", f"{s}/e{k:02}/g")
+def named_twice(s, d):
+    write(f"{s}/h/f"); write(f"{s}/h/q/g"); write(f"{s}/t"); write(f"{d}/h/x"); write(f"{d}/h/q/x"); write(f"{d}/k"); os.symlink("h", f"{s}/l")
+for number, names in enumerate(("h", "h/", "h/f\nh", "h\nh/f", "h/f\nh/", "h/q\nh", "h\nh/q/g", "h/f", "h/q/g", ".", "t\n.", "l/", "l/f\nl")):
+    for name, options in (("deep", "-rlt --delete"), ("shallow", "-dlt --delete"), ("flat", "-rlt --delete --no-R"), ("before", "-rlt --delete-before")):
+        setup = lambda s, d: named_twice(s, d); setup.__name__ = f"named_twice_{name}_{number}"; scenario(options + " --files-from=NAMES", files_from=names + "\n", push_only=name == "before")(setup)
+
+# A symlink and what it leads to, by one name.
+def both_ways(s, d): write(f"{s}/a/f"); write(f"{s}/b/g"); os.symlink("../b", f"{s}/a/l"); os.symlink("b", f"{s}/m"); write(f"{s}/z")
+for number, names in enumerate(("a/l/\na", "a\na/l/", "a/l/g\na", "m/\nm", "m\nm/", "m/g\nm", "a/l/\na/l\nz")):
+    for name, options in (("", "-rt"), ("_kept", "-rlt"), ("_flat", "-dlt"), ("_delete", "-rlt --delete")):
+        setup = lambda s, d: both_ways(s, d); setup.__name__ = f"both_ways{name}_{number}"; scenario(options + " --files-from=NAMES", files_from=names + "\n", protocols=(28, 31) if name == "_kept" else False)(setup)
+
+for name, where in (("nothing", "none"), ("a_file", "t")):
+    setup = lambda s, d: named_twice(s, d); setup.sources = lambda s, where=where: [f"{s}/{where}"]; setup.__name__ = "names_from_" + name; scenario("-r --files-from=NAMES", files_from="h\n", push_only=True, any_failure=True)(setup)
 
 # The other names of a file say little in a list, and what comes next is compared with what they have.
 def after_other_names(s, d):
@@ -1684,6 +1694,11 @@ def nodes_after_other_names(s, d):
 for name, options in (("", "-aH"), ("_at_once", "-aH --no-i-r")):
     setup = lambda s, d: nodes_after_other_names(s, d); setup.__name__ = "nodes_after_other_names" + name; scenario(options, protocols=True, root=True, itemize=False)(setup)
 
+# Reading a file for one of its names is no access for the others.
+@scenario("-aU", atimes=True)
+def atimes_of_other_names(s, d):
+    for k in range(40): write(f"{s}/d{k:02}/f", noise(3000 + k)); os.utime(f"{s}/d{k:02}/f", (T0 - k, T0 + k)); os.makedirs(f"{s}/e{k:02}"); os.link(f"{s}/d{k:02}/f", f"{s}/e{k:02}/g")
+
 def alike_elsewhere(s, d, here=False):
     p = os.path.dirname(d) + "/prev"
     for n in ("chapter-one", "x/chapter-two", "x/moved"): write(f"{s}/{n}", text(60_000, n)); write(f"{p}/{n}.old", text(60_000, n)[:-5000], T0 - 50)
@@ -1692,6 +1707,73 @@ def alike_elsewhere(s, d, here=False):
 for kind in ("link", "copy", "compare"):
     for name, options in (("", "-yy"), ("_once", "-y"), ("_undone", "-yy --no-y -y")):
         for here in (False, True): setup = lambda s, d, here=here: alike_elsewhere(s, d, here); setup.__name__ = f"alike_{kind}{name}{'_and_here' * here}"; told(f"-a {options} --no-whole-file --stats --{kind}-dest=../prev")(setup)
+
+# What is in the way of a name whose file has others. The names of one that waited are told about differently.
+IN_THE_WAY = {"nothing": lambda p, s: None, "link": lambda p, s: os.symlink("q", p), "dir": lambda p, s: os.mkdir(p), "same": lambda p, s: shutil.copy2(f"{s}/a", p), "other": lambda p, s: write(p, "x")}
+
+def names_of_one(s, d, first, second):
+    write(f"{s}/a", "contents"); os.link(f"{s}/a", f"{s}/b"); os.makedirs(d, exist_ok=True); IN_THE_WAY[first](f"{d}/a", s); IN_THE_WAY[second](f"{d}/b", s)
+for first in IN_THE_WAY:
+    for second in IN_THE_WAY:
+        for name, options in (("", "-aH"), ("_dry", "-aHn"), ("_later", "-aH --delay-updates")):
+            setup = lambda s, d, first=first, second=second: names_of_one(s, d, first, second); setup.__name__ = f"linked_over_{first}_{second}{name}"; scenario(options, push_only=name != "")(setup)
+
+def other_names_elsewhere(s, d, names):
+    p = os.path.dirname(d) + "/prev"; names_of_one(s, d, "other", "nothing"); os.makedirs(p); [shutil.copy2(f"{s}/a", f"{p}/{n}") for n in names]
+for names in ("b", "ab"):
+    for how in ("copy", "link"):
+        setup = lambda s, d, names=names: other_names_elsewhere(s, d, names); setup.__name__ = f"linked_{how}_elsewhere_{names}"; scenario(f"-aH --{how}-dest=../prev")(setup)
+
+# With --update, a newer file is still made a link if an older one of its names came before it.
+AGES = {"none": None, "same": T0, "old": T0 - 9, "new": T0 + 9}
+def aged_names(s, d, ages):
+    write(f"{s}/a", "contents"); os.makedirs(d, exist_ok=True)
+    for n in "bc": os.link(f"{s}/a", f"{s}/{n}")
+    for n, age in zip("abc", ages):
+        if AGES[age]: write(f"{d}/{n}", "contents" if age == "same" else "x", AGES[age])
+for ages in itertools.product(AGES, repeat=3):
+    if sum(a in ("old", "new") for a in ages) > 1 or ages == ("old", "same", "same"):
+        for name, options in (("", "-aHu --no-i-r"), ("_window", "-aHu --no-i-r --modify-window=1")):
+            setup = lambda s, d, ages=ages: aged_names(s, d, ages); setup.__name__ = "aged_names_" + "_".join(ages) + name; scenario(options, push_only=True)(setup)
+
+def dotted_path(s, d): write(f"{s}/a/f"); write(f"{s}/b"); settle(s); os.makedirs(d, exist_ok=True); os.utime(d, (T0 - 9, T0 - 9))
+for number, tail in enumerate(("./a", "././a", "./././a", "././a/f", "./a/", "a/././f", "././", "a/./f")):
+    for name, options in (("", "-aR"), ("_ruled", "-aR --exclude=*"), ("_some", "-aR --include=a/ --include=f --exclude=*")):
+        setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s, tail=tail: [f"{s}/{tail}"]; setup.__name__ = f"dotted_path{name}_{number}"; scenario(options, push_only=name != "")(setup)
+
+def without_referent(s, d): write(f"{s}/a/f"); write(f"{s}/b/f"); os.symlink("nowhere", f"{s}/a/bad")
+for name, options in (("during", "-aL --delete"), ("before", "-aL --delete-before"), ("after", "-aL --delete-after"), ("ignored", "-aL --delete --ignore-errors")):
+    for there in (False, True):
+        def setup(s, d, there=there):
+            without_referent(s, d)
+            if there: write(f"{d}/a/extra"); write(f"{d}/b/f")
+        setup.__name__ = f"without_referent_{name}{'_there' * there}"; told(options + " --no-i-r -v", any_failure=True)(setup)
+
+# With --ignore-existing, whatever has one of the names leaves the other to be made.
+for first, second in (("nothing", "link"), ("nothing", "other"), ("nothing", "dir"), ("link", "nothing"), ("other", "nothing"), ("dir", "nothing")):
+    for kind in ("compare", "copy", "link"):
+        for names in ("", "b" if first != "nothing" else ""):
+            def setup(s, d, first=first, second=second, names=names):
+                p = os.path.dirname(d) + "/prev"; names_of_one(s, d, first, second); os.makedirs(p); [shutil.copy2(f"{s}/a", f"{p}/{n}") for n in names]
+            setup.__name__ = f"linked_ignoring_{kind}_{first}_{second}{'_there' * bool(names)}"; scenario(f"-aH --ignore-existing --{kind}-dest=../prev")(setup)
+
+def linked_already(s, d): hard_links(s, d); subprocess.run(["cp", "-a", f"{s}/.", d], check=True)
+for name, options in (("told", "-aH -vv"), ("itemized", "-aH -vvi"), ("twice", "-aH -ii"), ("once", "-aHv"), ("dry", "-aHn -vvi"), ("at_once", "-aH -vvi --no-i-r")):
+    setup = lambda s, d: linked_already(s, d); setup.__name__ = "linked_already_" + name; told(options)(setup)
+
+def outward(s, d): write(f"{s}/x", "n"); os.symlink("other", f"{s}/y"); os.makedirs(f"{s}/z"); os.makedirs(d, exist_ok=True); [os.symlink(t, f"{d}/{n}") for n, t in (("x", "/etc/hostname"), ("y", "../../up"), ("z", "/etc"), ("gone", "/etc/hostname"), ("near", "x"))]
+for name, options in (("", "-ab --delete"), ("_safe", "-ab --delete --safe-links -v"), ("_munged", "-ab --delete --munge-links"), ("_copied", "-ab --delete --copy-unsafe-links --safe-links")):
+    setup = lambda s, d: outward(s, d); setup.__name__ = "backup_of_links" + name; told(options)(setup)
+
+def in_the_place_of(s, d): write(f"{s}/e/x", "n"); os.symlink("u", f"{s}/e/y"); write(f"{s}/e/z", "n"); write(f"{d}/e/x/in"); write(f"{d}/e/x/deep/in"); os.symlink("q", f"{d}/e/x/l"); os.makedirs(f"{d}/e/y"); os.mkfifo(f"{d}/e/z"); write(f"{d}/gone/in")
+for name, options in (("deleting", "-rl --delete"), ("forced", "-rl --force"), ("both", "-rl --delete --force"), ("after", "-rl --delete-after"), ("neither", "-rl"), ("backed_up", "-rlb --delete")):
+    setup = lambda s, d: in_the_place_of(s, d); setup.__name__ = "counts_what_makes_room_" + name; told(options + " --stats")(setup)
+
+def nearly_as_old(s, d):
+    for k in (-3, -2, -1, 0, 1, 2, 3): write(f"{s}/f{k}", "same"); write(f"{d}/f{k}", "same", T0 + k)
+    for k in (0, 1, 2, 3): os.makedirs(f"{s}/d{k}"); os.makedirs(f"{d}/d{k}"); os.utime(f"{s}/d{k}", (T0, T0)); os.utime(f"{d}/d{k}", (T0 + k, T0 + k))
+for name, options in (("", ""), ("_by_contents", "-c"), ("_by_size", "--size-only"), ("_anyway", "-I")):
+    for size in (0, 1, 2): setup = lambda s, d: nearly_as_old(s, d); setup.__name__ = f"nearly_as_old_{size}{name}"; scenario(f"-a --modify-window={size} {options}")(setup)
 
 for name, options in (("list", "-av"), ("list_at_once", "-av --no-i-r"), ("deltas", "-avv --no-whole-file"), ("whole", "-avv -W"), ("stats", "-a --stats --no-i-r"), ("silenced", "-av --info=flist0"), ("quiet", "-avq")):
     setup = lambda s, d: delta(s, d); setup.__name__ = "announces_" + name; told(options)(setup)
@@ -2422,6 +2504,9 @@ def daemon_checks(ours, ref, ctx):
                 fill_kept(); go(program, "-r", "--no-whole-file", *options, f"{w}/x/", f"{url}/{place}")
                 seen = {n: open(f"{w}/k/{n}", errors="replace").read(6) if os.path.exists(f"{w}/k/{n}") else None for n in (*kept, "up/f", "shut/new")}
                 check(f"what the module {module} keeps, with {options} in {place}", all(seen[n] == "hidden" for n in kept) and seen["up/f"] in ("old", "client", None) and seen["shut/new"] is None, seen)
+            # A name that's refused doesn't take the file's other names with it.
+            fill_kept(); write(f"{w}/x/ok"); os.makedirs(f"{w}/x/shut"); os.link(f"{w}/x/ok", f"{w}/x/shut/z"); got = go(program, "-rH", "--no-i-r", f"{w}/x/", f"{url}/")
+            check(f"the other name of a file that the module {module} refuses", os.path.exists(f"{w}/k/ok") and not os.path.exists(f"{w}/k/shut/z"), got)
             for options in (["--delete"], ["--delete-delay"], ["--delete", "-b", "--backup-dir=/old"], ["--delete", "--force"], ["--delete", "-y"]):
                 fill_kept(); go(program, "-rK", *options, f"{w}/bare/", f"{url}/"); seen = [os.path.exists(f"{w}/k/{n}") for n in kept[:1]]
                 check(f"what the module {module} keeps in a linked directory, with {options}", seen == [True], seen)
@@ -2576,7 +2661,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "alike_"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "without_referent", "backup_of_links", "nearly_as_old"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
