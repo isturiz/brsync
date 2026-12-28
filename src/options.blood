@@ -86,6 +86,9 @@ pub struct Options {
     pub compress_level: u8
     /// Chosen by the user instead of negotiated.
     pub zip_choice: Option<Zip>
+    /// What to offer when nobody chooses, if not the usual.
+    pub sums_offered: str
+    pub zips_offered: str
     pub sum_choice: Option<SumChoice>
     pub fsync: bool
     pub xattrs: bool
@@ -251,7 +254,7 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
-        zip_choice: .None, sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
+        zip_choice: .None, sums_offered: "", zips_offered: "", sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
         munge_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
@@ -931,15 +934,7 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
     if o.inplace && (o.delay_updates || !o.partial_dir.is_empty()) {
         fail Fault.new(EXIT_SYNTAX, "--inplace doesn't work with --partial-dir or --delay-updates")
     }
-    // What waits there isn't part of either tree.
-    if !o.partial_dir.is_empty() && o.partial_dir[0] != '/' {
-        let rule = Rule.new(false, o.partial_dir)
-        rule.dir_only = true
-        // A leftover one doesn't keep a deleted directory alive.
-        rule.perishable = true
-        rule.lenient = true
-        o.filter.rules.push(move rule)
-    }
+    if !o.partial_dir.is_empty() { o.use_partial_dir(o.partial_dir.clone()) }
     if o.acls && !std.os.linux() { fail Fault.new(EXIT_UNSUPPORTED, "--acls only works on Linux") }
     if o.crtimes && !has_birth() { fail Fault.new(EXIT_SYNTAX, "--crtimes (-N) isn't supported on this system") }
     if o.preallocate && !std.os.linux() { fail Fault.new(EXIT_UNSUPPORTED, "--preallocate only works on Linux") }
@@ -955,6 +950,35 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
         fail Fault.new(EXIT_SYNTAX, "--delete needs --recursive (-r) or --dirs (-d)")
     }
     o
+}
+
+/// Keeps unfinished files in `dir`, which isn't part of either tree.
+pub fn Options.use_partial_dir(mut o: Options, dir: Vec<u8>) {
+    if !is_absolute(dir) {
+        let rule = Rule.new(false, dir)
+        rule.dir_only = true
+        // A leftover one doesn't keep a deleted directory alive.
+        rule.perishable = true
+        rule.lenient = true
+        o.filter.rules.push(move rule)
+    }
+    o.partial_dir = dir.clone()
+}
+
+/// The names to offer from `$RSYNC_CHECKSUM_LIST` or `$RSYNC_COMPRESS_LIST`, or none to go by the
+/// usual ones. A server goes by what comes after an `&`, and a client by what comes before.
+pub fn offered(text: str, server: bool, known: |str| -> Option<str>) -> str {
+    let amp: u64 = text.find("&") ?? text.len()
+    let part: str = if amp == text.len() { text.clone() } else if server { text[amp + 1..text.len()].clone() } else { text[0..amp].clone() }
+    let names: Vec<str> = []
+    let asked: bool = false
+    for word in part.split(" ") {
+        if word == "" { continue }
+        asked = true
+        if known(word) is .Some(name) { names.push(name) }
+    }
+    // Something that nobody has, so that both sides see there's nothing in common.
+    if asked && names.is_empty() { "INVALID" } else { std.text.join(names, " ") }
 }
 
 /// Works out how much to say, from everything that has a word in it.

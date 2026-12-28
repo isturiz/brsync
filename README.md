@@ -39,8 +39,8 @@ that brsync doesn't have is an error, never ignored.
 - Interrupted copies that go on: `--partial-dir`, `--append`
 - Batches to repeat an update elsewhere (`--write-batch`, `--read-batch`), in
   rsync's own format. One that rsync writes needs `--no-inc-recursive`
-- Extended attributes (`-X`), ACLs on Linux (`-A`), and creation times on
-  macOS (`-N`)
+- Extended attributes (`-X`), ACLs on Linux (`-A`), both on special files too,
+  and creation times on macOS (`-N`)
 - Lists and records that say what you ask for: `--info`, `--out-format`,
   `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
 - An end at a set time: `--stop-at`, `--stop-after`
@@ -51,7 +51,8 @@ that brsync doesn't have is an error, never ignored.
 - Backups that keep owners, devices and ACLs without being root
   (`--fake-super`), written down as rsync does
 - Copying as another user, on this side only (`--copy-as`)
-- `rsync://` daemons, as client and as server
+- `rsync://` daemons, as client and as server, also over ssh, through an HTTP
+  proxy (`RSYNC_PROXY`) or a program of yours (`RSYNC_CONNECT_PROG`)
 - Protocols 27 to 33, which rsync 2.6 to 3.5 and openrsync speak
 
 Copies aren't atomic as a set, only file by file, as in rsync.

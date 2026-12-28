@@ -90,8 +90,8 @@ pub fn command_text(argv: Vec<Vec<u8>>) -> str {
 pub struct Peer { pid: i32, pub in_fd: i32, pub out_fd: i32 }
 
 /// Starts `argv` with `input` and `output` as its standard input and output. Answers its pid.
-/// Every other descriptor of ours has to be close-on-exec.
-pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32) -> i32 needs { Posix, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
+/// Every other descriptor of ours has to be close-on-exec. `extra` goes into its environment.
+pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32, extra: Vec<Vec<u8>>) -> i32 needs { Posix, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
     let pid = std.sys.SpawnPid { value: 0 }
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     let _ = std.sys.ProcSys.actions_init(mut actions)
@@ -102,7 +102,11 @@ pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32) -> i32 needs { Posix, 
         for a in argv { args.push(c_text(a)?.as_ptr()) }
         args.push(0)
         let env: Vec<u64> = []
-        for e in std.os.environ_bytes() { env.push(c_text(e)?.as_ptr()) }
+        for e in extra { env.push(c_text(e)?.as_ptr()) }
+        for e in std.os.environ_bytes() {
+            let name: [u8] = e.view_range(0, std.num.min(std.bytes.find_byte(e, 0, e.len(), '=') + 1, e.len()))
+            if !extra.any({ x => starts_with(x, name) }) { env.push(c_text(e)?.as_ptr()) }
+        }
         env.push(0)
         Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .None, args, env)
     }
@@ -111,8 +115,47 @@ pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32) -> i32 needs { Posix, 
     pid.value
 }
 
+/// Two ends of a TCP connection of this machine with itself. A daemon knows by one that somebody
+/// started it for a connection, and on a Mac stock rsync doesn't take a local socket for it.
+priv fn tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let listener: std.os.Fd = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.os.close(move listener) ?? ()
+    let near: std.os.Fd = std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(own_port(listener)?), .None)?
+    errdefer std.os.close(move near) ?? ()
+    let mine: u16 = own_port(near)?
+    loop {
+        let from: std.os.SockAddrIn = std.os.sockaddr_in(0, 0)
+        let len = std.os.SockLen { len: 128 }
+        let far: std.os.Fd = std.os.from_raw(std.os.Libc.accept(listener.borrow().raw_fd(), mut from, mut len)?)
+        // Somebody else on this machine may have been faster.
+        let port: u16 = try { std.os.sockaddr_decode(from, len.len)?.port() } catch { std.os.Errno { .. } => 0 }
+        if port == mine { return (move near, move far) }
+        std.os.close(move far) ?? ()
+    }
+}
+
+priv fn own_port(fd: std.os.Fd) -> u16 needs { std.os.Libc } fails { std.os.Errno } {
+    let addr: std.os.SockAddrIn = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut addr, mut len)?
+    std.os.sockaddr_decode(addr, len.len)?.port()
+}
+
+/// Starts `argv` with one socket for both, as a daemon expects of whoever starts it.
+pub fn start_on_socket(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { Fault } {
+    try {
+        let (near, far) = tcp_pair()?
+        let ours: i32 = std.os.into_raw(move near)
+        let theirs: i32 = std.os.into_raw(move far)
+        for fd in [ours, theirs] { let _ = std.os.Libc.fcntl(fd, 2, 1)? }
+        let pid: i32 = spawn(argv, theirs, theirs, Vec.new())?
+        std.os.close(std.os.from_raw(theirs))?
+        Peer { pid, in_fd: ours, out_fd: ours }
+    } catch { e => fail Fault.os(EXIT_IPC, "can't run ${shown(argv[0])}", e) }
+}
+
 /// Starts `argv` with pipes for its standard input and output.
-pub fn start_peer(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { Fault } {
+pub fn start_peer(argv: Vec<Vec<u8>>, extra: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { Fault } {
     let to_child = std.sys.PipePair { read: -1, write: -1 }
     let from_child = std.sys.PipePair { read: -1, write: -1 }
     try {
@@ -122,7 +165,7 @@ pub fn start_peer(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sy
         for fd in [to_child.read, to_child.write, from_child.read, from_child.write] {
             let _ = std.os.Libc.fcntl(fd, 2, 1)?
         }
-        let pid: i32 = spawn(argv, to_child.read, from_child.write)?
+        let pid: i32 = spawn(argv, to_child.read, from_child.write, extra)?
         std.os.close(std.os.from_raw(to_child.read))?
         std.os.close(std.os.from_raw(from_child.write))?
         Peer { pid, in_fd: from_child.read, out_fd: to_child.write }
@@ -142,6 +185,43 @@ pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
         }
     }
     if status.value & 0x7f != 0 { 20 } else { ((status.value >> 8) & 0xff).to_u8() }
+}
+
+/// Closes the connection to a process and waits for it. Answers the status of the whole run, which
+/// is the process's own when only that one knows what went wrong.
+pub fn Peer.finish(p: Peer, mut c: Conn, result: Result<u8, Fault>) -> u8 needs { std.os.Libc, std.sys.ProcSys } fails { Fault } {
+    // After a failure the pipes may still be open, and the peer waiting for more.
+    c.abandon()
+    let status: u8 = p.wait()
+    match result {
+        .Ok(code) => if code == 0 { status } else { code },
+        .Err(e) => {
+            // The peer's own words, already on the terminal, usually say more than ours.
+            if e.code == EXIT_STREAM && status != 0 && (e.message == HUNG_UP || e.message.starts_with(CANT_WRITE)) { fail Fault.new(status, "the other side failed (code $status)") }
+            fail Fault { code: e.code, message: e.message.clone() }
+        },
+    }
+}
+
+/// The command that runs rsync on `address`, which may begin with a user, through a remote shell.
+/// `named` when the shell's command may have a user already, and the one in `address` is for a
+/// daemon.
+pub fn remote_command(o: Options, shell: Vec<u8>, address: str, named: bool) -> Vec<Vec<u8>> fails { Fault } {
+    let argv: Vec<Vec<u8>> = split_command(shell)
+    if argv.is_empty() { fail Fault.new(EXIT_SYNTAX, "the remote shell command is empty") }
+    let has_user: bool = named && argv.contains(b"-l".to_vec())
+    // Other shells may not have these options.
+    if o.family is .Some(f) && std.bytes.eq(leaf_of(argv[0]), b"ssh") { argv.push(if f is .V4 { b"-4".to_vec() } else { b"-6".to_vec() }) }
+    let at: u64 = address.len()
+    for i in 0..address.len() { if address.byte(i) == '@' { at = i } }
+    if at < address.len() {
+        if !has_user { argv.push(b"-l".to_vec()); argv.push(std.bytes.of_str(address[0..at])) }
+        argv.push(std.bytes.of_str(address[at + 1..address.len()]))
+    } else {
+        argv.push(std.bytes.of_str(address))
+    }
+    argv.append_move(if o.remote_path.is_empty() { [b"rsync".to_vec()] } else { split_command(o.remote_path) })
+    argv
 }
 
 /// Turns the signals that ask a process to end into a failure of the connection.
@@ -198,6 +278,9 @@ pub fn run_client(mut o: Options) -> u8
     }
     settle_quoting(mut o)?
     if o.iconv.is_none() && std.os.env_bytes("RSYNC_ICONV") is .Some(spec) { o.iconv = .Some(if std.bytes.eq(spec, b"-") { Vec.new() } else { spec.into_vec() }) }
+    let kept: Vec<u8> = if std.os.env_bytes("RSYNC_PARTIAL_DIR") is .Some(dir) { dir.into_vec() } else { Vec.new() }
+    // It only says where, for whoever keeps partial files anyway.
+    if !kept.is_empty() && o.partial && o.partial_dir.is_empty() && !o.inplace { o.use_partial_dir(kept) }
     find_names_there(mut o, if sending { dest } else { places[0] })?
     // The user it copies as may not be able to read this.
     if o.names_there.is_empty() && !o.copy_as.is_empty() && !o.files_from.is_empty() { read_from_names(mut o, !sending)? }
@@ -218,20 +301,7 @@ pub fn run_client(mut o: Options) -> u8
     let quotes_options: bool = far is .Shell && old_args < 2
     if far is .Shell { host, path } {
         let command: Vec<u8> = if !o.shell.is_empty() { o.shell.clone() } else if std.os.env_bytes("RSYNC_RSH") is .Some(e) { e.into_vec() } else { b"ssh".to_vec() }
-        argv = split_command(command)
-        if argv.is_empty() { fail Fault.new(EXIT_SYNTAX, "the remote shell command is empty") }
-        // Other shells may not have these options.
-        if o.family is .Some(f) && std.bytes.eq(leaf_of(argv[0]), b"ssh") { argv.push(if f is .V4 { b"-4".to_vec() } else { b"-6".to_vec() }) }
-        let at: u64 = host.len()
-        for i in 0..host.len() { if host.byte(i) == '@' { at = i } }
-        if at < host.len() {
-            argv.push(b"-l".to_vec())
-            argv.push(std.bytes.of_str(host[0..at]))
-            argv.push(std.bytes.of_str(host[at + 1..host.len()]))
-        } else {
-            argv.push(std.bytes.of_str(host))
-        }
-        argv.append_move(if o.remote_path.is_empty() { [b"rsync".to_vec()] } else { split_command(o.remote_path) })
+        argv = remote_command(o, command, host, false)?
         if sending { far_paths.push(path.clone()) } else { far_paths = paths.clone() }
     } else {
         // Both ends are here: the other one is another copy of this program.
@@ -262,7 +332,7 @@ pub fn run_client(mut o: Options) -> u8
 
     // The remote shell runs as whoever started this. Here, the other side copies too.
     if !(far is .Shell) { copy_as(o)? }
-    let peer: Peer = start_peer(argv)?
+    let peer: Peer = start_peer(argv, Vec.new())?
     if far is .Shell { copy_as(o)? }
     let c: Conn = Conn.new(peer.in_fd, peer.out_fd)
     c.deadline = deadline
@@ -276,17 +346,7 @@ pub fn run_client(mut o: Options) -> u8
     let totals = Totals {}
     if !hidden.is_empty() { c.write_secluded(o.name_codec()?, hidden)? }
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
-    // After a failure the pipes may still be open, and the peer waiting for more.
-    c.abandon()
-    let status: u8 = peer.wait()
-    match result {
-        .Ok(code) => if code == 0 { status } else { code },
-        .Err(e) => {
-            // The peer's own words, already on the terminal, usually say more than ours.
-            if e.code == EXIT_STREAM && status != 0 && (e.message == HUNG_UP || e.message.starts_with(CANT_WRITE)) { fail Fault.new(status, "the other side failed (code $status)") }
-            fail e
-        },
-    }
+    peer.finish(mut c, result)?
 }
 
 /// When `--stop-at` or `--stop-after` end the run, on the monotonic clock, or zero.

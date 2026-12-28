@@ -132,6 +132,11 @@ pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
     }
 }
 
+/// Whether `fd` is a socket.
+pub fn is_socket(fd: i32) -> bool needs { std.os.Libc } {
+    try { Meta.of_open(fd)?.mode & S_IFMT == S_IFSOCK } catch { std.os.Errno { .. } => false }
+}
+
 pub fn c_name(name: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
     try { std.ffi.CStr.from_bytes(name)? } catch {
         std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },

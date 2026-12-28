@@ -246,10 +246,10 @@ pub fn Conn.write_name(mut c: Conn, name: [u8]) needs { std.os.Libc } fails { Fa
     c.output.push_byte(0)
 }
 
-/// Talks through a socket from now on.
-pub fn Conn.use_socket(mut c: Conn, fd: i32) {
-    c.in_fd = fd
-    c.out_fd = fd
+/// Talks through these from now on. For a socket they're the same.
+pub fn Conn.use_pipes(mut c: Conn, in_fd: i32, out_fd: i32) {
+    c.in_fd = in_fd
+    c.out_fd = out_fd
 }
 
 /// The number the other side knows file `ndx` by, and back.

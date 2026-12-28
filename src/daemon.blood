@@ -134,25 +134,113 @@ priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, Posix, std.sys
 pub fn run_with_daemon(
     mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>, deadline: u64,
 ) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks }
     fails { Fault }
 {
-    let at: u64 = 0
-    let user: str = std.os.env("USER") ?? std.os.env("LOGNAME") ?? "nobody"
-    for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
-    if at > 1 { user = address[0..at - 1].clone() }
     let c = Conn.new(-1, -1)
     c.log.setup(o)
-    let host: str = address[at..address.len()].clone()
-    if o.debug.connect > 0 { c.log.say("opening tcp connection to $host port $port\n") }
-    let (fd, where) = connect(host, port, o)?
-    if o.debug.connect > 1 { c.log.say("Connected to $host ($where)\n") }
-    c.use_socket(fd)
     c.deadline = deadline
-    set_nonblocking(fd)
+    let peer: Option<Peer> = reach_daemon(mut c, o, address, port)?
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    let result: Result<Option<u8>, Fault> = try talk_to_daemon(mut c, mut o, address, sending, far_paths, local, dest)
+    if peer is .Some(p) {
+        match result {
+            .Ok(.Some(code)) => return p.finish(mut c, .Ok(code))?,
+            .Err(e) => return p.finish(mut c, .Err(Fault { code: e.code, message: e.message.clone() }))?,
+            // It gave its list. How it ends after that says nothing: stock rsync ends in 255.
+            .Ok(.None) => { c.abandon(); let _ = p.wait() },
+        }
+    }
+    match result {
+        .Ok(code) => code ?? 0,
+        .Err(e) => fail Fault { code: e.code, message: e.message.clone() },
+    }
+}
+
+/// Opens a connection to the daemon: through a remote shell if the user names one with `-e`, or
+/// through a program of theirs, or by TCP. Answers the process behind it, if there is one.
+priv fn reach_daemon(mut c: Conn, o: Options, address: str, port: u16) -> Option<Peer>
+    needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env, std.sys.Dns } fails { Fault }
+{
+    let at: u64 = 0
+    for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
+    let host: str = address[at..address.len()].clone()
+    let program: str = std.os.env("RSYNC_CONNECT_PROG") ?? ""
+    if !o.shell.is_empty() {
+        if o.connect_timeout > 0 { fail Fault.new(EXIT_SYNTAX, "--contimeout is only for connections to a daemon") }
+        // Its daemon only serves this connection.
+        let argv: Vec<Vec<u8>> = remote_command(o, o.shell.clone(), address, true)?
+        for word in ["--server", "--daemon", "."] { argv.push(std.bytes.of_str(word)) }
+        if o.debug.cmd > 0 { c.log.say("opening connection using: ${command_text(argv)}\n") }
+        let peer: Peer = start_peer(argv, [std.bytes.of_str("RSYNC_PORT=${if port == 873 { 0 } else { port }}")])?
+        c.use_pipes(peer.in_fd, peer.out_fd)
+        set_nonblocking(peer.in_fd)
+        set_nonblocking(peer.out_fd)
+        return .Some(peer)
+    }
+    if program != "" {
+        let command: str = ""
+        let i: u64 = 0
+        while i < program.len() {
+            let pair: bool = program.byte(i) == '%' && i + 1 < program.len()
+            if pair && program.byte(i + 1) == 'H' { command.push(host); i += 2 }
+            else if pair && program.byte(i + 1) == '%' { command.push("%"); i += 2 }
+            else { command.push(program[i..i + 1]); i += 1 }
+        }
+        let shell: str = std.os.env("RSYNC_SHELL") ?? "sh"
+        let peer: Peer = start_on_socket([std.bytes.of_str(shell), b"-c".to_vec(), std.bytes.of_str(command)])?
+        c.use_pipes(peer.in_fd, peer.out_fd)
+        set_nonblocking(peer.in_fd)
+        return .Some(peer)
+    }
+    let proxy: str = std.os.env("RSYNC_PROXY") ?? ""
+    let (next, next_port, secret) = if proxy == "" { (host.clone(), port, "") } else { split_proxy(proxy)? }
+    if o.debug.connect > 0 { c.log.say("opening tcp connection to $next port $next_port\n") }
+    let (fd, where) = connect(next, next_port, o)?
+    if o.debug.connect > 1 { c.log.say("Connected to $next ($where)\n") }
+    c.use_pipes(fd, fd)
+    set_nonblocking(fd)
+    if proxy != "" { c.pass_proxy("$host:$port", secret)? }
+    .None
+}
+
+/// `[USER:PASSWORD@]HOST:PORT`. The user and the password come back in base64.
+priv fn split_proxy(text: str) -> (str, u16, str) fails { Fault } {
+    let at: u64 = 0
+    let colon: u64 = text.len()
+    for i in 0..text.len() { if text.byte(i) == '@' { at = i + 1 } else if text.byte(i) == ':' { colon = i } }
+    if colon == text.len() || colon < at { fail Fault.new(EXIT_SOCKET, "invalid proxy specification: should be HOST:PORT") }
+    let port: u64 = std.num.parse_u64(text[colon + 1..text.len()]) ?? 0
+    if port == 0 || port > 65535 { fail Fault.new(EXIT_SOCKET, "invalid proxy specification: ${text[colon + 1..text.len()]} isn't a port") }
+    (text[at..colon].clone(), port.to_u16(), if at == 0 { "" } else { std.enc.base64_str(std.bytes.of_str(text[0..at - 1]), .Standard) })
+}
+
+/// Asks an HTTP proxy to put us through to `target`.
+priv fn Conn.pass_proxy(mut c: Conn, target: str, secret: str) needs { std.os.Libc } fails { Fault } {
+    c.write("CONNECT $target HTTP/1.0\r\n")?
+    if secret != "" { c.write("Proxy-Authorization: Basic $secret\r\n")? }
+    c.write("\r\n")?
+    c.flush()?
+    let line: str = c.read_line()?
+    let status: u64 = line.find(" ") ?? line.len()
+    if !line.starts_with("HTTP/") || status + 1 >= line.len() || line.byte(status + 1) != '2' { fail Fault.new(EXIT_SOCKET, "bad response from proxy -- $line") }
+    // Its headers end in an empty line.
+    while c.read_line()? != "" {}
+}
+
+/// The conversation from the greeting on. `.None` when the daemon only listed its modules.
+priv fn talk_to_daemon(
+    mut c: Conn, mut o: Options, address: str, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
+) -> Option<u8>
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.tasks.Tasks }
+    fails { Fault }
+{
+    let user: str = std.os.env("USER") ?? std.os.env("LOGNAME") ?? "nobody"
+    let at: u64 = 0
+    for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
+    if at > 1 { user = address[0..at - 1].clone() }
     greet(mut c, o.protocol)?
 
     if !o.early_input.is_empty() {
@@ -172,7 +260,7 @@ pub fn run_with_daemon(
         let line: str = c.read_line()?
         if line == "@RSYNCD: OK" { break }
         // The end of a list of modules.
-        if line == "@RSYNCD: EXIT" { c.abandon(); return 0 }
+        if line == "@RSYNCD: EXIT" { c.abandon(); return .None }
         if line.starts_with("@RSYNCD: AUTHREQD ") {
             let answer: str = answer_to(line[18..line.len()], find_password(o)?, c.password_sum)
             c.write("$user $answer\n")?
@@ -203,7 +291,7 @@ pub fn run_with_daemon(
     if !sending { ask_for(mut o, [path_in_module(p, as_text(module), o.relative) for p in far_paths])? }
     o.paths = local.clone()
     let totals = Totals {}
-    run_role(mut c, mut o, sending, true, dest, mut totals)?
+    .Some(run_role(mut c, mut o, sending, true, dest, mut totals)?)
 }
 
 // ---- server
@@ -323,7 +411,7 @@ pub fn run_daemon(o: Options) -> u8
     fails { Fault }
 {
     let config: DaemonConfig = load_config(o)?
-    if o.server { return serve_connection(config)? }
+    if o.server || is_socket(0) { return serve_connection(config)? }
     let port: u16 = if o.port != 873 { o.port } else { config.port ?? 873 }
     let address: str = if o.address != "" { o.address.clone() } else if config.address != "" { config.address.clone() } else { "0.0.0.0" }
     let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
@@ -347,7 +435,7 @@ pub fn run_daemon(o: Options) -> u8
                 },
             }
             let raw: i32 = peer.borrow().raw_fd()
-            try { let _ = spawn(argv, raw, raw)? } catch {
+            try { let _ = spawn(argv, raw, raw, Vec.new())? } catch {
                 std.os.Errno { code } => std.os.write_stderr("brsync: can't start a session: ${std.os.Errno { code }.message()}\n"),
             }
             std.os.close(move peer) ?? ()

@@ -37,6 +37,8 @@ priv fn run() -> u8
             write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
             return 0
         }
+        o.sums_offered = offered(std.os.env("RSYNC_CHECKSUM_LIST") ?? "", o.server, { n => if HashKind.named(n) is .Some(k) { .Some(k.name()) } else { .None } })
+        o.zips_offered = offered(std.os.env("RSYNC_COMPRESS_LIST") ?? "", o.server, { n => if Zip.named(n) is .Some(z) { .Some(z.name()) } else { .None } })
         if o.cvs_exclude { o.cvs_words = cvs_words() }
         let limit: str = std.os.env("RSYNC_MAX_ALLOC") ?? ""
         if limit != "" && !o.server && !o.daemon && !o.limits_memory() { o.limit_memory(limit)? }

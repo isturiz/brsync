@@ -81,8 +81,8 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         if c.varint_flags {
             let ask_zip: bool = o.compress && o.zip_choice.is_none()
             // A batch has no place to say what was agreed on.
-            let sums: str = if o.uses_batch() { "md5" } else if o.server { "$CHECKSUMS none" } else { CHECKSUMS }
-            let zips: str = if o.uses_batch() { "zlib" } else if o.server { "$COMPRESSIONS none" } else { COMPRESSIONS }
+            let sums: str = if o.uses_batch() { "md5" } else if o.sums_offered != "" { o.sums_offered.clone() } else if o.server { "$CHECKSUMS none" } else { CHECKSUMS }
+            let zips: str = if o.uses_batch() { "zlib" } else if o.zips_offered != "" { o.zips_offered.clone() } else if o.server { "$COMPRESSIONS none" } else { COMPRESSIONS }
             if o.sum_choice.is_none() { write_names(mut c, sums)? }
             if ask_zip { write_names(mut c, zips)? }
             c.flush()?
@@ -95,12 +95,19 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
             }
         }
     }
+    // An administrator limits the choice this way.
+    if o.server && o.sum_choice.is_some() && o.sums_offered != "" && !(o.sums_offered.split(" ").contains(kind.name()) && o.sums_offered.split(" ").contains(list_kind.name())) {
+        fail Fault.new(EXIT_UNSUPPORTED, "Your --checksum-choice value (${kind.name()}) was refused by the server.")
+    }
+    if o.server && o.zip_choice.is_some() && o.zips_offered != "" && !o.zips_offered.split(" ").contains(zip.name()) {
+        fail Fault.new(EXIT_UNSUPPORTED, "Your --compress-choice value (${zip.name()}) was refused by the server.")
+    }
     if o.uses_batch() { check_batch_choices(o, digest_kind(c.protocol))? }
     if c.debug.nstr > 0 && !o.server {
         let how: str = if c.varint_flags { " negotiated" } else { "" }
         c.inform("Client${if o.sum_choice.is_none() { how } else { "" }} checksum: ${kind.name()}")?
         if !(zip is .Off) {
-            let name: str = if zip is .Zlib | .Zlibx { "${zip.name()} (level ${o.compress_level})" } else { zip.name() }
+            let name: str = match zip { .Zlib | .Zlibx => "${zip.name()} (level ${o.compress_level})", .Lz4 => "lz4 (level 0)", _ => zip.name() }
             c.inform("Client${if o.zip_choice.is_none() { how } else { "" }} compress: $name")?
         }
     }
