@@ -209,7 +209,11 @@ class Trial:
         except subprocess.TimeoutExpired: t.notes.append((line, "HANG"))
 
     def finish(t):
-        time.sleep(0.15); t.daemon.send_signal(signal.SIGTERM)
+        # What runs after the last visit takes its time on a busy machine.
+        size = lambda: [os.path.getsize(p) if os.path.exists(p := f"{t.w}/{t.c[k]}") else 0 for k in ("logs", "tells") if k in t.c]
+        time.sleep(0.15); before = None
+        while before != size(): before = size(); time.sleep(0.3 if before else 0)
+        t.daemon.send_signal(signal.SIGTERM)
         try: t.daemon.wait(5)
         except subprocess.TimeoutExpired: t.daemon.kill(); t.notes.append("the daemon doesn't stop")
         seen = {f"status of {n[0]}" if isinstance(n, tuple) and isinstance(n[1], (int, str)) else f"note {i}": n[1] if isinstance(n, tuple) else n for i, n in enumerate(t.notes)}
