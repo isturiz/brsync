@@ -5,7 +5,7 @@
 /// that keeps its state.
 namespace brsync
 
-priv const HISTORY: u64 = 32768
+pub const HISTORY: u64 = 32768
 priv const MIN_MATCH: u64 = 4
 priv const MAX_MATCH: u64 = 258
 priv const HASH_BITS: u32 = 15
@@ -129,6 +129,17 @@ priv fn Deflater.store(mut d: Deflater, data: [u8]) {
 pub fn Deflater.sync(mut d: Deflater) {
     d.bits(0, 3)
     if d.acc_bits > 0 { d.bits(0, 8 - d.acc_bits) }
+}
+
+/// `sync`, with the bytes that rsync leaves out: the stream goes on right after.
+pub fn Deflater.mark(mut d: Deflater) {
+    d.sync()
+    d.out.push_bytes([0u8, 0, 0xff, 0xff])
+}
+
+/// The last data seen, which what comes next can refer to.
+pub fn Deflater.recent(d: Deflater) -> [u8] from { d } {
+    d.window.view_range(d.window.len() - std.num.min(d.window.len(), HISTORY), d.window.len())
 }
 
 @inline

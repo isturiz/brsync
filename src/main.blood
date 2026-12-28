@@ -19,7 +19,7 @@ priv fn cvs_words() -> Vec<Vec<u8>> needs { std.os.Libc, Posix, std.sys.Env } {
 }
 
 priv fn run() -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
 {
     std.sys.Process.ignore_sigpipe()
     try {
@@ -54,6 +54,6 @@ priv fn run() -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Posix, XattrSys, IconvSys, std.sys.ProcSys, std.Unsafe } {
-        provide { Accounts.Live, Charsets.Live } { run() }
+        provide { Accounts.Live, Charsets.Live, std.tasks.PoolTasks } { run() }
     }
 }

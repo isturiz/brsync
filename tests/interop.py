@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import argparse, functools, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -28,10 +28,12 @@ def write(path, data=b"", mtime=T0, mode=0o644):
     os.utime(path, (mtime, mtime))
 
 
+@functools.lru_cache(32)
 def noise(n, seed=1):
     return random.Random(seed).randbytes(n)
 
 
+@functools.lru_cache(32)
 def text(n, seed=1):
     r = random.Random(seed)
     words = [bytes(r.choices(b"abcdefghijklmnop", k=r.randint(2, 9))) for _ in range(500)]
@@ -1227,8 +1229,21 @@ def packed(s, d):
     for i, n in enumerate(("a.gz", "b.MP4", "c.txt", "d.dat", "empty.gz")): write(f"{s}/{n}", b"" if n.startswith("e") else noise(150_000, i) + text(200_000))
     write(f"{d}/a.gz", noise(150_000, 0) + text(120_000) + b"!" * 5000, T0 - 5)
 
-@scenario("-az --zc=zlibx --compress-threads=1")
+@scenario("-az --compress-threads=1")
 def one_thread(s, d): basic(s)
+
+def big(s, d):
+    write(f"{s}/big", text(18_000_000)); write(f"{s}/small", text(9_000), T0 + 1); write(f"{s}/noise", noise(6_000_000)); basic(s)
+    write(f"{s}/edited", text(9_000_000, 3) + b"end"); write(f"{d}/edited", b"start" + text(9_000_000, 3), T0 - 9)
+
+@scenario("-az --zt=4 --no-whole-file")
+def threads(s, d): big(s, d)
+
+@scenario("-az --zc=zlib --zt=3 --no-whole-file")
+def threads_zlib(s, d): big(s, d)
+
+@scenario("-az --zc=zlibx --zt=3 --no-whole-file")
+def threads_zlibx(s, d): big(s, d)
 
 @scenario("-a --max-alloc=2M")
 def memory_limit(s, d): basic(s)
@@ -1624,7 +1639,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
-OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})

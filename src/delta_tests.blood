@@ -27,7 +27,7 @@ test "block sizes are sane at every size" {
 /// Writes `old` and `new` to files, runs the whole exchange and answers what the receiver
 /// rebuilt and how much of it was sent as data.
 priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) -> (Vec<u8>, DeltaStats)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
     fails { Fault, std.sys.IoError, std.os.Errno }
 {
     let tmp = std.r#test.TempDir.with_prefix("brsync")?
@@ -54,7 +54,7 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) ->
     let sums = read_sums(mut asked, seeding.kind.len(), false)?
 
     let answer = Conn.new(-1, wire_fd.borrow().raw_fd())
-    let writer = TokenWriter.new(zip, 6)
+    let writer = TokenWriter.new(zip, 6, 1)
     let source = FileWindow.new(new_fd.borrow().raw_fd(), new.len())
     writer.begin(false)
     let stats = send_delta(mut answer, mut source, sums, seeding, mut writer, forward, .Off)?
@@ -83,7 +83,7 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) ->
 }
 
 test "an edited file is rebuilt from few bytes" (seed: u64) {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let old = sample_data(400_000 + seed * 977, seed)
         // Insert, delete and change, so blocks move to odd offsets.
         let new: Vec<u8> = []
@@ -105,7 +105,7 @@ test "an edited file is rebuilt from few bytes" (seed: u64) {
 }
 
 test "sizes around the edges of a block" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let base = sample_data(5000, 1)
         for a in [0u64, 1, 699, 700, 701, 1400, 1401, 5000] {
             for b in [0u64, 1, 699, 700, 701, 1399, 1400, 1401, 5000] {
@@ -118,7 +118,7 @@ test "sizes around the edges of a block" {
 }
 
 test "a big file with nothing in common" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let (got, stats) = rebuild(sample_data(900_000, 5), sample_data(3_000_000, 6), 31, .Off, false)?
         assert got == sample_data(3_000_000, 6)
         assert stats.matched == 0

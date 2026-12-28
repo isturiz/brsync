@@ -148,7 +148,7 @@ pub fn quoted(text: [u8]) -> Vec<u8> {
 
 /// `--read-batch`: updates the only path that's given.
 pub fn play_batch(mut o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
     fails { Fault }
 {
     let last: Vec<u8> = o.paths.pop() ?? fail Fault.new(EXIT_SYNTAX, "--read-batch needs a destination")

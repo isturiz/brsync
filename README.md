@@ -22,7 +22,8 @@ that brsync doesn't have is an error, never ignored.
 
 - Push, pull and local copies, over ssh or any other remote shell
 - Delta transfer, with XXH64, MD5 or MD4 checksums
-- Compression (`-z`) with zstd or zlib, in one thread. With zlib,
+- Compression (`-z`) with zstd or zlib, in several threads if you ask for them
+  (`--compress-threads`, for zlib too). With zlib,
   `--skip-compress` leaves out files that are compressed already, which stock
   rsync 3.5 accepts without doing it
 - Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
@@ -82,7 +83,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 142 of them |
+| Long options, without the `--no-` forms | 143 | all of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
 | Memory for the file list | freed as it goes | mostly kept until the end |

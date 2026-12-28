@@ -165,7 +165,7 @@ pub fn set_nonblocking(fd: i32) needs { std.os.Libc } { std.os.fcntl_nonblocking
 
 /// Runs a client. Answers the exit status.
 pub fn run_client(mut o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Fault }
 {
     if o.paths.is_empty() { fail Fault.new(EXIT_SYNTAX, "nothing to copy: see brsync --help") }
@@ -398,7 +398,7 @@ priv fn with_translations(o: Options, paths: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs
 
 /// Everything from the handshake to the summary, on a connection that's open.
 pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest: Vec<u8>, mut totals: Totals) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
     fails { Fault }
 {
     if !c.playing {
@@ -482,7 +482,7 @@ priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
 
 /// Runs the side a client started. Answers the exit status.
 pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -> u8
-    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
     fails { Fault }
 {
     let c: Conn = Conn.new(in_fd, out_fd)
@@ -513,7 +513,7 @@ pub fn Options.expand_paths(mut o: Options, confined: bool) needs { std.os.Libc 
 ///
 /// A daemon passes the reason why a request is refused, which the client can only be told after
 /// the handshake.
-pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock } {
+pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let totals = Totals {}
     let sending: bool = o.sender
     try {

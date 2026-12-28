@@ -260,7 +260,7 @@ priv const LITERAL_HIGH: u64 = 262144
 /// offset are already gone there.
 pub fn send_delta(
     mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, mut out: TokenWriter, forward_only: bool, append: Append,
-) -> DeltaStats needs { std.os.Libc } fails { Fault } {
+) -> DeltaStats needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     if !(append is .Off) { return send_rest(mut c, mut w, s.file_len(), seeding, mut out, append is .Verify)? }
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}
@@ -288,7 +288,7 @@ pub fn send_delta(
 /// `--append`: only what comes after the `had` bytes the receiver has.
 priv fn send_rest(
     mut c: Conn, mut w: FileWindow, had: u64, seeding: Seeding, mut out: TokenWriter, verify: bool,
-) -> DeltaStats needs { std.os.Libc } fails { Fault } {
+) -> DeltaStats needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}
     let done: u64 = 0
@@ -314,7 +314,7 @@ priv fn send_rest(
 priv fn send_matches(
     mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, forward_only: bool,
     mut out: TokenWriter, mut hasher: Hasher, mut stats: DeltaStats,
-) -> u64 needs { std.os.Libc } fails { Fault } {
+) -> u64 needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     let index: Index = Index.new(s)
     let size: u64 = w.size
     let shortest: u64 = s.block_len(s.count - 1)

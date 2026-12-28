@@ -12,6 +12,11 @@ priv const PIECE: u64 = 32768
 /// Longest piece of compressed data: its length has 14 bits.
 priv const ZIPPED_PIECE: u64 = 16383
 
+/// How much data a thread compresses by itself, at least and at most. With zstd it can't refer to
+/// what came before, which costs some size, so there the shares are big.
+priv const ZSTD_SHARE: (u64, u64) = (2097152, 8388608)
+priv const ZLIB_SHARE: (u64, u64) = (262144, 1048576)
+
 priv const T_END: u8 = 0
 priv const T_LONG: u8 = 0x20
 priv const T_LONG_RUN: u8 = 0x21
@@ -43,18 +48,24 @@ pub struct TokenWriter {
     /// The last block of the run before.
     priv run_end: u64
     priv unflushed: bool
+    priv level: u8
+    priv threads: u64
+    /// Data that waits until there's a share for every thread.
+    priv waiting: std.bytes.Bytes
+    /// The zstd stream has begun a frame.
+    priv in_frame: bool
 }
 
-pub fn TokenWriter.new(zip: Zip, level: u8) -> TokenWriter {
+pub fn TokenWriter.new(zip: Zip, level: u8, threads: u64) -> TokenWriter {
     let t = TokenWriter {
         zip, zlib: Vec.new(), zstd: Vec.new(), packed: std.bytes.Bytes.new(), run_start: 0, run_len: 0, run_end: 0,
-        unflushed: false,
+        unflushed: false, level, threads, waiting: std.bytes.Bytes.new(), in_frame: false,
     }
     match zip {
         .Off => {},
         .Zlib | .Zlibx => t.zlib.push(Deflater.new(level)),
         // The stream never ends, so nobody would see its checksum.
-        .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 20, checksum: false })),
+        .Zstd => t.zstd.push(std.compress.zstd.Encoder.with_options(zstd_options())),
     }
     t
 }
@@ -69,7 +80,7 @@ pub fn TokenWriter.begin(mut t: TokenWriter, packed: bool) {
     t.unflushed = false
 }
 
-pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { std.os.Libc } fails { Fault } {
+pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     if data.is_empty() { return }
     if t.zip is .Off {
         let at: u64 = 0
@@ -82,16 +93,86 @@ pub fn TokenWriter.literal(mut t: TokenWriter, mut c: Conn, data: [u8]) needs { 
         return
     }
     t.end_run(mut c)?
+    t.unflushed = true
+    if t.threads > 1 && (t.zip is .Zstd || !t.zlib[0].plain) {
+        t.waiting.push_bytes(data)
+        let (_, most) = if t.zip is .Zstd { ZSTD_SHARE } else { ZLIB_SHARE }
+        if t.waiting.len() >= t.threads * most { t.pack_together() }
+    } else {
+        t.pack(data)
+    }
+    t.send_packed(mut c, ZIPPED_PIECE)?
+}
+
+priv fn TokenWriter.pack(mut t: TokenWriter, data: [u8]) {
     if t.zip is .Zstd {
         let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
         t.zstd[0].push(data, mut out)
+        t.in_frame = true
         t.packed = std.bytes.Bytes.from_vec(move out)
     } else {
         t.zlib[0].push(data)
         t.collect()
     }
-    t.unflushed = true
-    t.send_packed(mut c, ZIPPED_PIECE)?
+}
+
+/// Compresses what waits with all threads. The shares come out as zstd frames of their own, or as
+/// pieces of one deflate stream, so any reader puts them together without knowing.
+priv fn TokenWriter.pack_together(mut t: TokenWriter) needs { std.tasks.Tasks } {
+    let data: Vec<u8> = std.mem.replace(mut t.waiting, std.bytes.Bytes.new()).into_vec()
+    let zstd: bool = t.zip is .Zstd
+    let (least, most) = if zstd { ZSTD_SHARE } else { ZLIB_SHARE }
+    let share: u64 = std.num.clamp((data.len() + t.threads - 1) / t.threads, least, most)
+    let shares: u64 = (data.len() + share - 1) / share
+    if shares < 2 { return t.pack(data) }
+    let level: u8 = t.level
+    let threads: u64 = t.threads
+    let before: Vec<u8> = if zstd { Vec.new() } else { t.zlib[0].recent().to_vec() }
+    let done: Vec<Vec<u8>> = std.tasks.for_n_bounded(shares, threads) { k =>
+        let from: u64 = k * share
+        let piece: [u8] = data[from..std.num.min(from + share, data.len())]
+        if zstd { pack_frame(piece) } else { pack_piece(if k == 0 { before.clone() } else { data[from - HISTORY..from].to_vec() }, piece, level) }
+    }
+    if zstd {
+        if t.in_frame { t.end_frame() }
+    } else {
+        // The pieces start at a byte.
+        t.zlib[0].mark()
+        t.collect()
+        t.zlib[0].remember(data)
+    }
+    for d in done { t.packed.push_bytes(d) }
+}
+
+priv fn TokenWriter.end_frame(mut t: TokenWriter) {
+    let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
+    // It only fails for a frame that promised a size.
+    t.zstd[0].finish_reuse(mut out) ?? ()
+    // Without it, what comes next would go on without a header.
+    t.zstd[0].reset()
+    t.packed = std.bytes.Bytes.from_vec(move out)
+    t.in_frame = false
+}
+
+priv fn zstd_options() -> std.compress.zstd.EncodeOptions {
+    std.compress.zstd.EncodeOptions { window_log: 20, checksum: false }
+}
+
+priv fn pack_frame(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len() / 2)
+    let e = std.compress.zstd.Encoder.with_options(zstd_options())
+    e.push(data, mut out)
+    e.finish(mut out) ?? ()
+    out
+}
+
+/// One piece of a deflate stream, which may refer to the data `before` it.
+priv fn pack_piece(before: Vec<u8>, data: [u8], level: u8) -> Vec<u8> {
+    let d = Deflater.new(level)
+    d.remember(before)
+    d.push(data)
+    d.mark()
+    d.out.into_vec()
 }
 
 /// Takes over what the zlib compressor put out.
@@ -118,7 +199,7 @@ priv fn TokenWriter.send_packed(mut t: TokenWriter, mut c: Conn, least: u64) nee
 }
 
 /// Block `index` of the file the receiver has goes here. `data` is its contents.
-pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]) needs { std.os.Libc } fails { Fault } {
+pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     if t.zip is .Off {
         c.write_i32(-(index.to_i32()) - 1)?
         return
@@ -130,12 +211,16 @@ pub fn TokenWriter.block(mut t: TokenWriter, mut c: Conn, index: u64, data: [u8]
     if t.zip is .Zlib { t.zlib[0].remember(data) }
 }
 
-priv fn TokenWriter.end_data(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc } fails { Fault } {
+priv fn TokenWriter.end_data(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     if !t.unflushed { return }
+    if !t.waiting.is_empty() { t.pack_together() }
     if t.zip is .Zstd {
-        let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
-        t.zstd[0].flush(mut out)
-        t.packed = std.bytes.Bytes.from_vec(move out)
+        // Flushing would begin a frame if there's none, and what threads made is complete.
+        if t.in_frame {
+            let out: Vec<u8> = std.mem.replace(mut t.packed, std.bytes.Bytes.new()).into_vec()
+            t.zstd[0].flush(mut out)
+            t.packed = std.bytes.Bytes.from_vec(move out)
+        }
     } else {
         t.zlib[0].sync()
         t.collect()
@@ -158,7 +243,7 @@ priv fn TokenWriter.end_run(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc
     t.run_len = 0
 }
 
-pub fn TokenWriter.finish(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc } fails { Fault } {
+pub fn TokenWriter.finish(mut t: TokenWriter, mut c: Conn) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     if t.zip is .Off { c.write_i32(0)?; return }
     t.end_run(mut c)?
     t.end_data(mut c)?

@@ -2,14 +2,14 @@ namespace brsync
 
 /// Replays a mix of data and blocks and checks that the reader sees the same file.
 /// Several files in a row, because some compressors carry their state over.
-priv fn replay(zip: Zip, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
-    let w = TokenWriter.new(zip, 6)
+priv fn replay(zip: Zip, seed: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let w = TokenWriter.new(zip, 6, 1)
     let r = TokenReader.new(zip)
     for n in 0u64..3 { if !replay_one(mut w, mut r, seed * 3 + n)? { return false } }
     true
 }
 
-priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
+priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
     let block: u64 = 700
     let old = sample_data(block * 200, seed)
     let want: Vec<u8> = []
@@ -54,7 +54,56 @@ priv fn replay_one(mut w: TokenWriter, mut r: TokenReader, seed: u64) -> bool ne
 }
 
 test "contents survive, plain and compressed" (seed: u64) {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, std.tasks.PoolTasks } {
         for zip in [Zip.Off, Zip.Zlib, Zip.Zlibx, Zip.Zstd] { assert replay(zip, seed)? }
+    }
+}
+
+/// Files of several megabytes, small ones between them, and blocks in the middle.
+priv fn replay_threads(zip: Zip) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Fault, std.sys.IoError, std.os.Errno } {
+    let tmp = std.r#test.TempDir.with_prefix("brsync")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let w = TokenWriter.new(zip, 6, 3)
+    let r = TokenReader.new(zip)
+    let block: Vec<u8> = sample_data(1000, 9)
+    for (n, size) in [(1u64, 100u64), (2, 5_000_000), (3, 0), (4, 30_000_000), (5, 40_000), (6, 4_194_305)] {
+        let data: Vec<u8> = sample_data(size, n)
+        let again: [u8] = data[0..std.num.min(data.len(), 4_500_000)]
+        let wire: str = tmp.join("wire$n")?
+        let fd: std.os.Fd = std.os.open_bytes(wire, O_WRONLY | create_new_flags(), 0o600)?
+        defer std.os.close(move fd)?
+        let c = Conn.new(-1, fd.borrow().raw_fd())
+        w.begin(false)
+        let at: u64 = 0
+        while at < data.len() {
+            let to: u64 = std.num.min(at + 262144, data.len())
+            w.literal(mut c, data[at..to])?
+            at = to
+        }
+        w.block(mut c, 0, block)?
+        w.literal(mut c, again)?
+        w.finish(mut c)?
+        c.flush()?
+        let want: Vec<u8> = data.clone()
+        want.push_bytes(block)
+        want.push_bytes(again)
+        let back = Conn.over(std.sys.Fs.read(wire)?)
+        r.begin()?
+        let got: Vec<u8> = []
+        loop {
+            match r.next(mut back)? {
+                .End => break,
+                .Data => got.push_bytes(r.data),
+                .Block { .. } => { got.push_bytes(block); r.remember(block)? },
+            }
+        }
+        if got != want { return false }
+    }
+    true
+}
+
+test "several threads make one stream" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert replay_threads(.Zlib)? && replay_threads(.Zlibx)? && replay_threads(.Zstd)?
     }
 }

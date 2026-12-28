@@ -1,7 +1,7 @@
 /// The sending side: offers a list of files and answers requests for them.
 namespace brsync
 
-pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets } fails { Fault } {
+pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys, Charsets, std.tasks.Tasks } fails { Fault } {
     if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
     if o.crtimes && !c.varint_flags { fail Fault.new(EXIT_PROTOCOL, "--crtimes needs protocol 30, and rsync 3.2 or later on the other side") }
     let codec: Option<NameCodec> = o.name_codec()?
@@ -48,7 +48,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
 
     c.log.roots = [b.path.clone() for b in w.bases]
-    let out = TokenWriter.new(seeding.zip, o.compress_level)
+    let out = TokenWriter.new(seeding.zip, o.compress_level, std.num.min(o.compress_threads, std.os.cpu_count()))
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
     // Whatever is asked for again arrived damaged.
