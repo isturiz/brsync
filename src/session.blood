@@ -54,7 +54,8 @@ pub fn handshake(mut c: Conn, o: Options, greeted: bool) -> Seeding needs { std.
         // Nothing a server says can travel yet.
         if o.server { std.os.write_stderr("$line\n") } else { c.inform(line)? }
     }
-    let seed_first: bool = false
+    // Before protocol 30 there was only MD4, and what's used now instead does it the new way.
+    let seed_first: bool = c.protocol < 30
     // A choice of the user reaches the server as an option, so there's nothing to agree on.
     let kind: HashKind = digest_kind(c.protocol)
     let list_kind: HashKind = kind
@@ -377,7 +378,7 @@ pub fn item_code(e: Entry, flags: u32, o: Options, arrow: u8) -> str {
     }
     out.push_byte(if flags & ITEM_CHANGE != 0 { 'c' } else { '.' })
     out.push_byte(if flags & ITEM_SIZE != 0 && !link { 's' } else { '.' })
-    out.push_byte(if flags & ITEM_TIME == 0 { '.' } else if o.times && !(is_link(e.mode) && o.omit_link_times) { 't' } else { 'T' })
+    out.push_byte(if flags & ITEM_TIME == 0 { '.' } else if o.times { 't' } else { 'T' })
     out.push_byte(if flags & ITEM_PERMS != 0 { 'p' } else { '.' })
     out.push_byte(if flags & ITEM_OWNER != 0 { 'o' } else { '.' })
     out.push_byte(if flags & ITEM_GROUP != 0 { 'g' } else { '.' })
@@ -442,8 +443,6 @@ pub struct Totals {
 pub fn count_totals(list: Vec<Entry>, mut t: Totals) {
     t.files += list.len()
     for e in list {
-        // Named twice, and there only once.
-        if e.skipped { continue }
         t.kinds.add(e.mode)
         if is_reg(e.mode) || is_link(e.mode) { t.size += e.size }
     }

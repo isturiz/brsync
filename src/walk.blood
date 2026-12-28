@@ -13,6 +13,8 @@ pub struct Source {
     pub name: Vec<u8>
     /// Without recursion, a directory still brings what's directly in it.
     pub contents: bool = false
+    /// Given as "./name": with --relative, the directory it starts from is on the way as well.
+    pub dotted: bool = false
     /// How much of `base` the user gave, when the rest comes from a `--files-from` list.
     pub given: Option<u64> = .None
 }
@@ -97,7 +99,7 @@ pub fn Source.parse(arg: [u8], relative: bool) -> Source {
         if mark < arg.len() {
             return Source { base: if mark == 0 { b"/".to_vec() } else { arg[0..mark].to_vec() }, name: tidy(arg[mark + 3..arg.len()]), contents: ends_in_slash(arg) }
         }
-        return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg), contents: ends_in_slash(arg) }
+        return Source { base: if arg[0] == '/' { b"/".to_vec() } else { b".".to_vec() }, name: tidy(arg), contents: ends_in_slash(arg), dotted: starts_with(arg, b"./") && !starts_with(arg, b"././") }
     }
     let leaf: [u8] = leaf_of(arg)
     if leaf.is_empty() || std.bytes.eq(leaf, b".") || std.bytes.eq(leaf, b"..") {
@@ -205,6 +207,9 @@ pub struct Walker {
     pub bases: Vec<Base>
     /// With incremental recursion: what to look into once the turn of a directory comes.
     later: Map<Vec<u8>, Step>
+    /// The last directories that were listed for being on the way to a source: in which base, and the
+    /// longest.
+    way: (u64, Vec<u8>)
 }
 
 /// The sources that `paths` name. With `--files-from`, the names it gave, inside the one path.
@@ -254,7 +259,7 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 
 /// Builds the unsorted list for `paths`. With incremental recursion, only its first piece.
 pub fn Walker.start(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walker needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
-    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), bases: Vec.new(), later: Map.new() }
+    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), kind, groups: Map.new(), bases: Vec.new(), later: Map.new(), way: (0, Vec.new()) }
     for s in list_sources(o, paths, names) {
         let index: u64 = w.bases.find_index({ b => b.path == s.base && b.given == s.given }) ?? w.bases.len()
         if index == w.bases.len() { w.bases.push(Base { path: s.base.clone(), given: s.given, through: Vec.new() }) }
@@ -305,11 +310,22 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         // As if it weren't there, by its own name or through a symlink.
         if o.filter.hides(s.name, false) || o.filter.hides(s.name, true) || hides_behind(o, s.base, s.name) { fail std.os.Errno { code: std.os.ENOENT } }
     }
-    let named: bool = s.contents && !o.follows_links() && !std.bytes.eq(s.name, b".") && tree.stat(s.name)? is .Some(m) && is_link(m.mode) && tree.stat_through(s.name)? is .Some(d) && is_dir(d.mode)
+    if s.dotted && !std.bytes.eq(s.name, b".") {
+        if !o.recursive && !o.dirs { c.inform("skipping directory .")? }
+        else if o.implied_dirs && tree.stat_as(b".", o.fakes())? is .Some(m) {
+            let e = Entry.new(b".".to_vec(), m)
+            e.root = index
+            e.implied = true
+            w.list.push(move e)
+        }
+    }
+    let named: bool = s.contents && !o.copy_links && !std.bytes.eq(s.name, b".") && tree.stat(s.name)? is .Some(m) && is_link(m.mode) && (tree.stat_through(s.name) ?? .None) is .Some(d) && is_dir(d.mode)
     if named {
         // With the slash, it's the directory that's meant.
-        w.bases[index].pass(mut tree, o, s.name)?
-        if !w.bases[index].through.contains(s.name) { w.bases[index].through.push(s.name.clone()) }
+        if !o.follows_links() {
+            w.bases[index].pass(mut tree, o, s.name)?
+            if !w.bases[index].through.contains(s.name) { w.bases[index].through.push(s.name.clone()) }
+        }
     }
     let links: u32 = 0
     let .Some(meta) = (if named { tree.stat_through(s.name)? } else { w.find(mut c, o, mut tree, s.name, mut links)? }) else {
@@ -327,11 +343,14 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
     if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
     if is_dir(meta.mode) && !o.recursive && !o.dirs {
-        c.inform("skipping directory ${if std.bytes.eq(s.base, b"/") && o.relative { "/" } else { "" }}${shown(s.name)}")?
+        c.inform("skipping directory ${if o.relative && std.bytes.eq(s.base, b"/") { "/" } else { "" }}${shown(s.name)}")?
         return
     }
     // Older receivers make the directories they miss. Newer ones want to be told.
-    if o.relative && (o.implied_dirs || c.protocol >= 30) && !std.bytes.eq(s.name, b".") {
+    // A source before this one may have gone the same way.
+    let way: Vec<u8> = parent_of(s.name).to_vec()
+    let known: bool = way.is_empty() || w.way.0 == index && (w.way.1 == way || starts_with(w.way.1, join_bytes(way, b"/")))
+    if o.relative && !known && (o.implied_dirs || c.protocol >= 30) && !std.bytes.eq(s.name, b".") {
         // The directories on the way, without their contents.
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
@@ -347,6 +366,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
             e.implied = true
             w.list.push(move e)
         }
+        w.way = (index, move way)
     }
     let before: u64 = w.list.len()
     w.add(mut c, o, mut tree, s.name, meta, index, kind)?

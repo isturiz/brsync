@@ -546,6 +546,7 @@ priv fn Conn.receive_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.L
     } else if tag == MSG_WARNING {
         c.log.protest(body)
     } else if tag == MSG_INFO || tag == MSG_CLIENT {
+        if c.progress.midline { c.log.put("\n"); c.progress.midline = false }
         if c.quiet { c.log.keep(body) } else { c.log.say(body) }
     } else if tag == MSG_IO_ERROR {
         c.io_error = c.io_error | message_number(body)
@@ -602,6 +603,7 @@ pub fn Conn.complain(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault
 /// Lists something on the user's standard output.
 pub fn Conn.inform(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault } {
     let line: str = "$text\n"
+    if c.progress.midline { c.log.put("\n"); c.progress.midline = false }
     if c.is_server { c.write_message(MSG_INFO, line)? } else if c.quiet { c.log.keep(line) } else { c.log.say(line) }
 }
 
@@ -661,6 +663,20 @@ priv fn Conn.need(mut c: Conn, n: u64) needs { std.os.Libc } fails { Fault } {
         let _ = c.push_some()?
         if !c.pull_some()? { c.wait(true, c.pending() > 0)? }
     }
+}
+
+/// Waits for data. `false` if before that comes word of a file that the other side can't send:
+/// then there may be nothing else to wait for.
+pub fn Conn.hears_data(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
+    c.close_frame()
+    while c.input_at == c.input.len() && !c.eof {
+        if !c.unsent.is_empty() { return false }
+        c.input.clear()
+        c.input_at = 0
+        let _ = c.push_some()?
+        if !c.pull_some()? { c.wait(true, c.pending() > 0)? }
+    }
+    true
 }
 
 /// `true` when `n` bytes can be read without waiting for the other side.

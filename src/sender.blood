@@ -27,6 +27,11 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     if codec is .Some(n) {
         let wired: Vec<Entry> = n.send(mut c, mut w.list, mut w.io_error)?
         writer.send(mut c, wired, 0, f, w.io_error, mut w.extras)?
+    } else if c.protocol < 29 && root_of(w.list) is .Some(at) && at > 0 {
+        // In those days "-x" sorted before ".", but where to delete is told by what follows the root.
+        let sent: Vec<Entry> = [w.list[at].clone()]
+        for i in 0..w.list.len() { if i != at { sent.push(w.list[i].clone()) } }
+        writer.send(mut c, sent, 0, f, w.io_error, mut w.extras)?
     } else { writer.send(mut c, w.list, 0, f, w.io_error, mut w.extras)? }
     if f.ids_by_name && !c.recurses {
         if f.uid || f.acls { send_names(mut c, w.list, .User, f.uid, w.extras.acls.ids(.User, (0, 0)), f.nameless)? }
@@ -274,10 +279,18 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
         try {
             let dir = trees[e.root].parent(e.name)?
             let m = Meta.from_stat(dir.fstatat_bytes(leaf_of(e.name), std.os.AT_SYMLINK_NOFOLLOW)?)
+            // What was sent for a symlink is what it led to, but it's the symlink that goes.
+            if o.copy_links && is_link(m.mode) && !is_link(e.mode) { m = Meta.from_stat(dir.fstatat_bytes(leaf_of(e.name), 0)?) }
             // Changed since it was listed: the receiver has an older version.
-            if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime { continue }
+            // What a device holds went as a file.
+            if o.copy_devices && is_device(m.mode) && is_reg(e.mode) { m.mode = e.mode; m.size = e.size }
+            if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime || (m.mode & S_IFMT) != (e.mode & S_IFMT) {
+                c.complain("not removing \"${shown(e.name)}\", which has changed")?
+                continue
+            }
             dir.unlink_at_bytes(leaf_of(e.name), 0)?
         } catch {
+            Fault { code, message } => fail Fault { code, message },
             std.os.Errno { code } => {
                 // Followed symlinks can lead twice to the same file.
                 if code == std.os.ENOENT { c.inform("sender file already removed: ${shown(e.name)}")?; continue }

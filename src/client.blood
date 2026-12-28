@@ -246,9 +246,9 @@ pub fn watch_signals(mut c: Conn) -> std.sys.SignalWatcher needs { std.sys.Signa
 
 /// The status a finished run exits with.
 pub fn exit_code(c: Conn) -> u8 {
-    if c.io_error & IOERR_DEL_LIMIT != 0 { EXIT_DEL_LIMIT }
-    else if c.io_error & IOERR_GENERAL != 0 || c.failed_files { EXIT_PARTIAL }
+    if c.io_error & IOERR_GENERAL != 0 || c.failed_files { EXIT_PARTIAL }
     else if c.io_error & IOERR_VANISHED != 0 { EXIT_VANISHED }
+    else if c.io_error & IOERR_DEL_LIMIT != 0 { EXIT_DEL_LIMIT }
     else { 0 }
 }
 

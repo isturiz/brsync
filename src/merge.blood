@@ -210,7 +210,9 @@ priv fn rule_lines(data: [u8], words: bool) -> Vec<(Vec<u8>, u64)> {
         let end: u64 = std.bytes.next_line(data, mut at)
         number += 1
         if !words {
-            if end > start && data[start] != '#' && data[start] != ';' { out.push((data[start..end].to_vec(), number)) }
+            // As for a C program, a NUL ends the line.
+            let stop: u64 = std.bytes.find_byte(data, start, end, 0)
+            if stop > start && data[start] != '#' && data[start] != ';' { out.push((data[start..stop].to_vec(), number)) }
             continue
         }
         let from: u64 = start

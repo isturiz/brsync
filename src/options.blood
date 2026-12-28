@@ -1269,7 +1269,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (sending && o.write_devices, "--write-devices"), (sending && o.super_user == Option.Some(true), "--super"),
         (o.copy_unsafe_links, "--copy-unsafe-links"),
         (o.missing is .Delete, "--delete-missing-args"), (o.missing is .Ignore && !sending, "--ignore-missing-args"),
-        (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
+        (o.remove_source, "--remove-source-files"), (o.delete_excluded && sending, "--delete-excluded"),
         (sending && o.itemize && !o.itemize_all, "--log-format=%i"), (sending && o.itemize_all, "--log-format=%i%I"),
         // It keeps the server from listing files itself: that's done here.
         (sending && !o.itemize && o.verbose == 0 && (o.info.name > 0 || o.out_format.is_some()), "--log-format=X"),

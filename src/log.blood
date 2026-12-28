@@ -39,6 +39,7 @@ pub fn Info.cap(mut i: Info, most: Info) {
     i.backup = std.num.min(i.backup, most.backup); i.del = std.num.min(i.del, most.del); i.name = std.num.min(i.name, most.name)
     i.nonreg = std.num.min(i.nonreg, most.nonreg); i.remove = std.num.min(i.remove, most.remove)
     i.skip = std.num.min(i.skip, most.skip); i.symsafe = std.num.min(i.symsafe, most.symsafe)
+    i.flist = std.num.min(i.flist, most.flist); i.mount = std.num.min(i.mount, most.mount)
 }
 
 /// Applies `name2,del,stats0` over what there is.
@@ -134,6 +135,7 @@ pub fn Debug.cap(mut d: Debug, most: Debug) {
     d.backup = std.num.min(d.backup, most.backup); d.cmd = std.num.min(d.cmd, most.cmd); d.connect = std.num.min(d.connect, most.connect)
     d.del = std.num.min(d.del, most.del); d.filter = std.num.min(d.filter, most.filter); d.fuzzy = std.num.min(d.fuzzy, most.fuzzy)
     d.nstr = std.num.min(d.nstr, most.nstr); d.proto = std.num.min(d.proto, most.proto)
+    d.deltasum = std.num.min(d.deltasum, most.deltasum); d.flist = std.num.min(d.flist, most.flist)
 }
 
 pub fn Debug.change(mut d: Debug, text: str) fails { Fault } {

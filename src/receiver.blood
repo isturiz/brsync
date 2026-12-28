@@ -282,9 +282,10 @@ priv fn Intake.next(mut t: Intake, mut c: Conn, o: Options, filter: Filter, mut 
     if !o.wanted.is_empty() && !o.trust_sender { refuse_uninvited(mut c, o, filter, mut list)? }
     sort_list(mut list, c.protocol)
     if t.codec.is_some() { c.number_as_sent(list) }
-    if c.protocol < 30 { spread_content(mut list) }
-    if o.prune_empty { prune_empty_dirs(o, mut list) }
+    // With -d nobody went into them, and deleting there would be a mistake.
+    if c.protocol < 30 && o.recursive { spread_content(mut list) }
     count_totals(list, mut totals)
+    if o.prune_empty { prune_empty_dirs(o, mut list) }
     c.progress.total_files += list.len()
     c.progress.total_size = totals.size.to_u64()
     list
@@ -488,11 +489,7 @@ priv fn Receiver.advance(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     r.at += 1
     if r.list[i].skipped || (c.recurses && is_dir(r.list[i].mode) && !r.list[i].is_root()) { return }
     r.generate(mut c, o, mut tree, mut others, i)?
-    // The one the others of its group wait for may have been left out.
-    if c.recurses && r.list[i].hard is .Some(group) && r.leaders.lookup(group) == Option.Some(i) && !r.asked[i] && !r.ready.contains(group) {
-        let _ = r.lost.insert(group)
-        if !r.late_links.is_empty() { r.finish_links(mut c, o, mut tree, mut others, true)? }
-    }
+    if c.recurses && r.list[i].hard is .Some(group) && r.lost.contains(group) && !r.late_links.is_empty() { r.finish_links(mut c, o, mut tree, mut others, true)? }
 }
 
 /// Notes which entries from `from` on are names of one file.
@@ -581,6 +578,7 @@ priv fn Receiver.exchange_files(
             r.finish_links(mut c, o, mut tree, mut others, true)?
             continue
         }
+        if c.recurses && !c.playing && !c.hears_data()? { continue }
         let item: Item = read_item(mut c, r.list.len())?
         if item.ndx == NDX_DONE {
             // The sender says so for each piece too, except the last.
@@ -884,11 +882,13 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     }
     // Too big or too small: then so are its other names.
     if is_reg(mode) && r.beyond_limits(mut c, o, i, path)? { return }
-    if there is .Some(m) && r.is_newer(o, i, m) {
+    // Another name of what's in place already is linked to it, whatever is there.
+    let settled: bool = if r.list[i].hard is .Some(group) { r.ready.contains(group) } else { false }
+    if !settled && there is .Some(m) && r.is_newer(o, i, m) {
         if o.info.skip > 0 { c.inform("${shown(path)} is newer")? }
         return
     }
-    if there is .Some(m) && r.is_complete(o, i, m) && r.list[i].hard.is_some() && !r.is_current(o, mut tree, i, path, m) { return }
+    if !settled && there is .Some(m) && r.is_complete(o, i, m) && r.list[i].hard.is_some() && !r.is_current(o, mut tree, i, path, m) { return }
     if r.list[i].hard is .Some(group) && !(r.alternatives > 0 && o.alt_use is .Skip && r.has_whole_group(o, mut others, group)) {
         if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, mut others, group, i)) }
         if r.leaders.lookup(group) != Option.Some(i) {
@@ -1169,7 +1169,7 @@ priv fn Receiver.make_dirs_like(r: Receiver, o: Options, mut tree: Tree, mut oth
     let gid: u32 = if o.group && r.may_give(m.gid) { m.gid } else { std.u32.MAX }
     if o.owner && r.root || gid != std.u32.MAX { let _ = try set_owner(dir, leaf_of(path), if o.owner && r.root { m.uid } else { std.u32.MAX }, gid) }
     let made: u32 = Meta.from_stat(dir.fstatat_bytes(leaf_of(path), std.os.AT_SYMLINK_NOFOLLOW)?).mode
-    set_mode(dir, leaf_of(path), m.mode & 0o7777 | made & 0o2000 | 0o700)?
+    set_mode(dir, leaf_of(path), m.mode & 0o7777 | (if o.perms { 0 } else { made & 0o2000 }) | 0o700)?
 }
 
 /// Makes a symlink, device, pipe or socket under a temporary name and moves it into place.
@@ -1319,7 +1319,8 @@ priv struct Found {
     current: bool
 }
 
-priv fn Found.exact(f: Found) -> bool { f.current && f.differs == 0 }
+/// Access times change by looking, so they don't count.
+priv fn Found.exact(f: Found) -> bool { f.current && f.differs & ~ITEM_ATIME == 0 }
 
 /// The version to use of what's at `path` in those directories: the first that's right in every
 /// way, or else the first with the right contents, or else the first at all.
@@ -2086,7 +2087,7 @@ priv fn Receiver.copy_aside(mut r: Receiver, o: Options, mut tree: Tree, path: V
 
 priv fn Receiver.tell_backup(r: Receiver, mut c: Conn, o: Options, path: Vec<u8>) needs { std.os.Libc } fails { Fault } {
     if o.info.backup > 0 {
-        let where: Vec<u8> = if r.backup_root.is_empty() { path.clone() } else { join_path(r.backup_root, path) }
+        let where: Vec<u8> = if r.backup_root.is_empty() { path.clone() } else { join_path(o.backup_dir, path) }
         c.inform("backed up ${shown(path)} to ${shown(where)}${shown(o.suffix)}")?
     }
 }
@@ -2113,7 +2114,7 @@ priv fn Receiver.clear_way(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
         }
         tree.forget()
         if !gone {
-            if !all || r.delete_refused { c.inform("cannot delete non-empty directory: ${shown(path)}")? }
+            if !all { c.inform("cannot delete non-empty directory: ${shown(path)}")? }
             c.complain("could not make way for \"${shown(path)}\"")?
         }
         return gone
@@ -2178,12 +2179,11 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
     }
     if there is .Some(m) && is_dir(m.mode) && !r.clear_way(mut c, o, mut tree, to, m)? { return }
     if announce {
-        let same_kind: bool = if there is .Some(m) { (m.mode & S_IFMT) == (r.list[i].mode & S_IFMT) } else { false }
         let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(o, mut others, i, to) } else { .None }
         let timeless: u32 = if keeps_time(o, r.list[i].mode) { 0 } else { ITEM_TIME }
         // With --link-dest, a link that was there in that other directory as well isn't news.
         let known: bool = o.alt_use is .Link && other is .Some(f) && f.exact()
-        let flags: u32 = if there is .Some(m) && same_kind { r.differences(o, r.list[i], m) | timeless }
+        let flags: u32 = if there is .Some(m) && !is_dir(m.mode) { r.differences(o, r.list[i], m) | timeless }
             else if known { 0 } else if !(o.alt_use is .Link) && other is .Some(f) && f.current && !(o.alt_use is .Skip && f.exact()) { f.differs & ~ITEM_XATTR | timeless } else { ITEM_NEW }
         if !known || o.itemize_all || o.info.name > 1 { r.announce(mut c, o, i, ITEM_LOCAL | flags, from.clone(), .None)? }
     }
@@ -2284,11 +2284,12 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
             if !r.remove(mut c, o, mut tree, below, inner, true)? { empty = false }
         }
         if !empty {
-            if !r.delete_refused { c.inform("cannot delete non-empty directory: ${shown(path)}")? }
+            c.inform("cannot delete non-empty directory: ${shown(path)}")?
             return false
         }
     }
-    if o.max_delete is .Some(most) && r.removed >= most {
+    // What only makes room doesn't count, but what was in it does.
+    if listed && o.max_delete is .Some(most) && r.removed >= most {
         if !r.delete_refused { warn(mut c, "deletions stopped due to --max-delete limit")? }
         r.delete_refused = true
         return false
@@ -2313,7 +2314,7 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
             Fault { code, message } => fail Fault { code, message },
         }
     }
-    r.removed += 1
+    if listed { r.removed += 1 }
     r.removed_kinds.add(m.mode)
     if listed { c.report_deletion(path, m.mode)? }
     true

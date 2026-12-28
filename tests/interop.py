@@ -1525,7 +1525,7 @@ def linked_group(there):
             if how != "-": write(f"{d}/{n}", {"n": "newer!!", "o": "old", "r": "source"}[how], T0 + {"n": 50, "o": -50, "r": 0}[how])
     return setup
 
-for there in ("n--", "nr-", "no-", "-n-", "--n", "nnn", "o--", "-o-", "r--", "rrr", "-r-"):
+for there in ("n--", "nr-", "no-", "-n-", "--n", "nnn", "o--", "-o-", "r--", "rrr", "-r-", "rn-", "r-n", "rnn", "ron", "-rn"):
     for name, options in (("update", "-aHu"), ("ignore_existing", "-aH --ignore-existing"), ("existing", "-aH --existing"), ("too_big", "-aH --max-size=2"), ("removing", "-aH --remove-source-files")):
         setup = linked_group(there); setup.__name__ = f"group_{name}_{there.replace('-', '_')}"; setup.compare_source = True; scenario(options)(setup)
 
@@ -1538,6 +1538,11 @@ def in_the_way(s, d):
 
 for name, options in (("plain", "-a"), ("dry", "-an"), ("delete", "-a --delete"), ("delete_dry", "-an --delete"), ("force_dry", "-an --force"), ("protected", "-an --delete --exclude=k"), ("backup", "-ab"), ("backup_delete", "-ab --delete"), ("existing", "-a --existing")):
     setup = lambda s, d: in_the_way(s, d); setup.__name__ = "in_the_way_" + name; setup.no_dir_times = True; scenario(options)(setup)
+
+def crowded(s, d): write(f"{s}/y"); write(f"{d}/y/in"); write(f"{s}/z"); write(f"{d}/z/q/in"); write(f"{s}/e"); os.makedirs(f"{d}/e"); os.symlink("q", f"{s}/l"); write(f"{d}/l/one"); write(f"{d}/l/two"); write(f"{d}/zz")
+for most in range(8):
+    for name, options in (("force", "-a --force"), ("delete", "-a --delete"), ("dry", "-an --delete")):
+        setup = lambda s, d: crowded(s, d); setup.no_dir_times = True; setup.__name__ = f"in_the_way_{name}_at_most_{most}"; scenario(f"{options} --max-delete={most}")(setup)
 
 # Stock rsync gives the file that stays the time of the directory that couldn't be made.
 @scenario("-a --ignore-existing", itemize=False)
@@ -1595,6 +1600,28 @@ for name, options in (("dirlinks", "-aXk"), ("unsafe", "-aX --copy-unsafe-links"
         for p in (f"{s}/real", f"{s}/real/f", out, f"{out}/o"): os.setxattr(p, "user.k", b"v")
     setup.__name__ = "followed_with_attributes_" + name; scenario(options, linux=True)(setup)
 
+# Nothing of what was asked for comes, and nothing else either.
+for name, options in (("at_once", "-r --no-i-r"), ("in_pieces", "-r"), ("links", "-rH")):
+    def setup(s, d, links=name == "links"):
+        for n in ("only", "x/one", "x/two"): write(f"{s}/{n}", "secret", mode=0)
+        if links: [os.link(f"{s}/only", f"{s}/{n}") for n in ("another", "x/three")]
+    setup.__name__ = "unreadable_" + name; scenario(options, unprivileged=True)(setup)
+
+def not_below(s, d): write(f"{s}/f"); os.makedirs(f"{s}/x"); write(f"{d}/x/keep"); write(f"{d}/x/in/keep"); write(f"{d}/gone"); write(f"{d}/{os.path.basename(s)}/x/keep")
+
+@scenario("-rlt --delete", protocols=True)
+def sorts_before_root(s, d):
+    for n in ("-x", "+", "#h", "a"): write(f"{s}/{n}/f"); write(f"{d}/{n}/gone"); write(f"{d}/{n}/in/gone")
+
+for name, options in (("contents", "-dlt --delete"), ("excluded", "-dt --delete-excluded --exclude=zz"), ("itself", "-dt --delete")):
+    setup = lambda s, d: not_below(s, d); setup.__name__ = "not_below_" + name
+    if name == "itself": setup.sources = lambda s: [s]
+    scenario(options, protocols=True)(setup)
+
+for name, options in (("all", "-aL"), ("dirlinks", "-ak"), ("unsafe", "-a --copy-unsafe-links"), ("none", "-a")):
+    def setup(s, d): write(f"{s}/f"); os.symlink("f", f"{s}/l"); os.symlink("/etc/hosts", f"{s}/u"); write(f"{s}/x/g"); os.symlink("x", f"{s}/dl"); os.symlink("none", f"{s}/z")
+    setup.__name__ = "followed_and_removed_" + name; setup.compare_source = True; scenario(options + " --remove-source-files", itemize=False)(setup)
+
 @scenario("-a --remove-source-files -kK", itemize=False)
 def removed_by_another_name(s, d): write(f"{s}/real/f"); os.symlink("real", f"{s}/again")
 
@@ -1615,11 +1642,23 @@ for line in ("- *.o", "*.o", "+ a.o\n*.o", "*.o\n!\nc", "# c\n*.o", "-*.o", "P a
         setup.__name__ = "patterns_only_" + re.sub("[^A-Za-z0-9]+", lambda m: "_" + "".join(f"{ord(c):x}" for c in m[0]) + "_", kind + line)
         scenario(["-a", f"--exclude-from={{W}}/src/.f" if kind == "exclude-from" else f"--filter={kind} {{W}}/src/.f" if kind == ".-" else f"--filter={kind}" if kind == ":C" else f"--filter={kind} .f"], push_only=True)(setup)
 
-for there in ("o--", "-o-", "nr-", "nnn", "-r-"):
+for there in ("o--", "-o-", "nr-", "nnn", "-r-", "rn-", "r-n", "rnn"):
     setup = linked_group(there); setup.__name__ = f"group_append_{there.replace('-', '_')}"; scenario("-aH --append")(setup)
 
 @scenario("-rt --usermap=0:7 --groupmap=0:7 --no-o --no-g", linux=True, root=True)
 def maps_taken_back(s, d): basic(s)
+
+TWICE = "a\na/b/c/one\na/b/c/two\na/b/three\na/b/c/one\nx\na/b\n"
+for name, options in (("named", ""), ("named_deep", "-r"), ("pruned", "-rm --no-R")):
+    def setup(s, d): [write(f"{s}/{n}", n) for n in ("a/b/c/one", "a/b/c/two", "a/b/three", "x")]; os.makedirs(f"{s}/a/empty")
+    setup.__name__ = "counts_" + name; told(f"-ai --stats --files-from=NAMES {options}", files_from=TWICE)(setup)
+
+@told("-rmi --stats")
+def counts_empty(s, d): write(f"{s}/c/f"); os.makedirs(f"{s}/a/b")
+
+# The files end up right without a single match, but everything is sent again.
+for name in ("md4", "md5", "sha1", "xxh64", "xxh3", "xxh128", "md5,md4", "md4,md5", "auto"):
+    setup = lambda s, d: delta(s, d); setup.__name__ = "matches_with_" + name.replace(",", "_"); told(f"-a --stats --no-whole-file --checksum-choice={name}", protocols=(29, 30, 31), no_local=True)(setup)
 
 for name, options in (("list", "-av"), ("list_at_once", "-av --no-i-r"), ("deltas", "-avv --no-whole-file"), ("whole", "-avv -W"), ("stats", "-a --stats --no-i-r"), ("silenced", "-av --info=flist0"), ("quiet", "-avq")):
     setup = lambda s, d: delta(s, d); setup.__name__ = "announces_" + name; told(options)(setup)
@@ -2436,7 +2475,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "starts_elsewhere", "announces_", "itemized_before", "inherits_group", "backup_directories"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
@@ -2468,7 +2507,7 @@ def main():
     newest = int((re.search(rb"protocol version (\d+)", about) or [0, b"29"])[1]); counts_blocks = newest >= 33
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
-        if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
+        if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0) or (sc.get("unprivileged") and os.geteuid() == 0): continue
         if sc.get("trusted") and not may_trust(ctx.tmp): continue
         # What looks different in older versions.
         if ctx.version < sc.get("since", (0,)): continue
