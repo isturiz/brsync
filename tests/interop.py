@@ -895,14 +895,15 @@ foreign_link_to_destination.target = lambda d: f"{os.path.dirname(d)}/evil/dst/"
 @scenario("-a --exclude-from={W}/evil/ex", linux=True, root=True)
 def foreign_link_to_patterns(s, d): foreign(s, d)
 
-@scenario("-a --backup-dir={W}/evil/kept", linux=True, root=True, itemize=False, only="a.txt")
+@scenario("-a --backup-dir={W}/evil/kept", linux=True, root=True, itemize=False, only="a.txt", any_failure=True)
 def foreign_link_to_backups(s, d): foreign(s, d)
 
 @scenario("-a --insecure-links -M--insecure-links --exclude-from={W}/evil/ex --backup-dir={W}/evil/kept", linux=True, root=True)
 def insecure_links(s, d): foreign(s, d)
 insecure_links.target = foreign_link_to_destination.target
 
-@scenario("-a --confine-root={W}/dst -M--confine-root={W}/dst --backup-dir={W}/kept", itemize=False, only="a.txt")
+# When both halves of a stock receiver fail, it's up to chance which one's status it ends with.
+@scenario("-a --confine-root={W}/dst -M--confine-root={W}/dst --backup-dir={W}/kept", itemize=False, only="a.txt", any_failure=True)
 def confine_backups(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 9)
 
 # On a Mac, stock rsync 3.5.2 leaves some of these files without their time and mode.
@@ -1339,6 +1340,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
                                   if os.path.isfile(p := f"{prev}/{os.path.relpath(f'{b}/{f}', d)}") and not os.path.islink(p) and os.path.samefile(p, f"{b}/{f}"))
     if sc.get("source_atimes"): result["source"] = snapshot(s, dict(opts, atimes=True))
     if getattr(fn, "compare_source", False): result["source"] = snapshot(s, dict(opts, check_times=False))
+    if sc.get("any_failure") and status not in (0, "HANG"): result["status"] = "failed"
     if "only" in sc: result["files"] = {k: v for k, v in result["files"].items() if k == sc["only"].encode()}
     if sc.get("only_status_and_count"): result["files"] = len(result["files"])
     return result
