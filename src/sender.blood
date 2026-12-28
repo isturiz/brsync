@@ -2,7 +2,7 @@
 namespace brsync
 
 pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Totals) needs { std.os.Libc, Posix, Accounts, XattrSys } fails { Fault } {
-    if o.xattrs && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs needs protocol 30 or later") }
+    if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
         else if c.is_server { receive_from_names(mut c)? }
@@ -15,10 +15,10 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
     sort_list(mut w.list, c.protocol)
     let f = Fields.of(o, seeding.kind)
-    send_list(mut c, w.list, f, w.io_error, mut w.xattrs)?
+    send_list(mut c, w.list, f, w.io_error, mut w.extras)?
     if f.ids_by_name {
-        if f.uid { send_names(mut c, w.list, .User)? }
-        if f.gid { send_names(mut c, w.list, .Group)? }
+        if f.uid || f.acls { send_names(mut c, w.list, .User, f.uid, w.extras.acls.ids(.User))? }
+        if f.gid || f.acls { send_names(mut c, w.list, .Group, f.gid, w.extras.acls.ids(.Group))? }
     }
     if c.protocol < 30 { c.write_i32(w.io_error)? }
     c.flush()?
@@ -57,7 +57,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         if item.flags & ITEM_TRANSFER == 0 {
             log_item(mut c, o, e, item, '<')?
             write_item(mut c, item)?
-            if asks { w.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
+            if asks { w.extras.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
             continue
         }
         if phase == 2 { fail Fault.stream("a request for a file after the last phase") }
@@ -81,7 +81,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             if !is_reg(m.mode) { fail std.os.Errno { code: std.os.EINVAL } }
             log_item(mut c, o, e, item, '<')?
             write_item(mut c, item)?
-            if asks { w.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
+            if asks { w.extras.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }
             write_sum_head(mut c, sums)?
             let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
             let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace, append)?

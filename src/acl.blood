@@ -1,0 +1,244 @@
+/// Access control lists, for `--acls`. Linux only: there they are an attribute in a binary format,
+/// so no library is needed.
+///
+/// What the mode of a file already says is left out on the wire. As with attributes, a list is
+/// numbered when it's first sent. Default lists, which directories hand to new files, are
+/// numbered apart.
+namespace brsync
+
+@derive(Copy, Eq)
+pub struct AclName { pub id: u32, pub user: bool, pub perms: u8 }
+
+/// Permissions from 0 to 7. `.None` where the mode says it, or nobody does.
+@derive(Eq)
+pub struct Acl {
+    pub user: Option<u8>
+    pub group: Option<u8>
+    pub mask: Option<u8>
+    pub other: Option<u8>
+    pub names: Vec<AclName>
+}
+
+pub fn Acl.empty() -> Acl { Acl { user: .None, group: .None, mask: .None, other: .None, names: Vec.new() } }
+
+pub fn Acl.is_empty(a: Acl) -> bool { a.user.is_none() && a.group.is_none() && a.mask.is_none() && a.other.is_none() && a.names.is_empty() }
+
+/// The tags of `struct posix_acl_xattr_entry`.
+priv const TAG_USER_OBJ: u16 = 1
+priv const TAG_USER: u16 = 2
+priv const TAG_GROUP_OBJ: u16 = 4
+priv const TAG_GROUP: u16 = 8
+priv const TAG_MASK: u16 = 16
+priv const TAG_OTHER: u16 = 32
+priv const NO_ID: u32 = 0xffff_ffff
+
+/// Reads the kernel's form: a version, then eight bytes for each entry.
+pub fn Acl.parse(data: [u8]) -> Acl fails { std.Malformed } {
+    let a = Acl.empty()
+    if data.len() < 4 || (data.len() - 4) % 8 != 0 || std.bytes.load_u32_le(data, 0) != 2 { fail std.Malformed { at: 0 } }
+    let at: u64 = 4
+    while at < data.len() {
+        let tag: u16 = std.bytes.load_u16_le(data, at)
+        let perms: u8 = (std.bytes.load_u16_le(data, at + 2) & 7).to_u8()
+        let id: u32 = std.bytes.load_u32_le(data, at + 4)
+        if tag == TAG_USER_OBJ { a.user = .Some(perms) }
+        else if tag == TAG_GROUP_OBJ { a.group = .Some(perms) }
+        else if tag == TAG_MASK { a.mask = .Some(perms) }
+        else if tag == TAG_OTHER { a.other = .Some(perms) }
+        else if tag == TAG_USER || tag == TAG_GROUP { a.names.push(AclName { id, user: tag == TAG_USER, perms }) }
+        else { fail std.Malformed { at } }
+        at += 8
+    }
+    a.sort()
+    a
+}
+
+/// The kernel wants users before groups, and each by number.
+priv fn Acl.sort(mut a: Acl) {
+    a.names.sort_by { (x: AclName, y: AclName) -> std.Ordering =>
+        (if x.user { 0u8 } else { 1u8 }).cmp(if y.user { 0u8 } else { 1u8 }).then(x.id.cmp(y.id))
+    }
+}
+
+/// Leaves out what a file's `mode` repeats. With a mask, the mode's group bits are the mask.
+pub fn Acl.strip(mut a: Acl, mode: u32) {
+    let group: u8 = ((mode >> 3) & 7).to_u8()
+    a.user = .None
+    a.other = .None
+    if a.mask.is_none() || a.group == Option.Some(group) { a.group = .None }
+    if !a.names.is_empty() && a.mask == Option.Some(group) { a.mask = .None }
+}
+
+/// The kernel's form of a file's list, filling in from `mode`. `.None` when the mode says it all.
+pub fn Acl.for_mode(a: Acl, mode: u32) -> Option<Vec<u8>> {
+    if a.names.is_empty() && a.mask.is_none() { return .None }
+    let group: u8 = ((mode >> 3) & 7).to_u8()
+    .Some(pack(a.user ?? ((mode >> 6) & 7).to_u8(), a.group ?? group, .Some(a.mask ?? group), a.other ?? (mode & 7).to_u8(), a.names))
+}
+
+/// The kernel's form of a directory's default list.
+pub fn Acl.as_default(a: Acl) -> Option<Vec<u8>> {
+    if a.is_empty() { return .None }
+    .Some(pack(a.user ?? 7, a.group ?? 0, a.mask, a.other ?? 0, a.names))
+}
+
+priv fn pack(user: u8, group: u8, mask: Option<u8>, other: u8, names: Vec<AclName>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(2)
+    pack_entry(mut out, TAG_USER_OBJ, user, NO_ID)
+    for n in names { if n.user { pack_entry(mut out, TAG_USER, n.perms, n.id) } }
+    pack_entry(mut out, TAG_GROUP_OBJ, group, NO_ID)
+    for n in names { if !n.user { pack_entry(mut out, TAG_GROUP, n.perms, n.id) } }
+    if mask is .Some(m) { pack_entry(mut out, TAG_MASK, m, NO_ID) }
+    pack_entry(mut out, TAG_OTHER, other, NO_ID)
+    out.into_vec()
+}
+
+priv fn pack_entry(mut out: std.bytes.Bytes, tag: u16, perms: u8, id: u32) {
+    out.push_u16_le(tag)
+    out.push_u16_le(perms.to_u16())
+    out.push_u32_le(id)
+}
+
+priv const ACCESS: str = "system.posix_acl_access"
+priv const DEFAULT: str = "system.posix_acl_default"
+/// Linux's `ENODATA`: the attribute isn't there.
+priv const NO_DATA: i32 = 61
+
+/// The two lists of an open file, without what `mode` says.
+@derive(Eq)
+pub struct AclPair { pub access: Acl, pub default: Acl }
+
+pub fn read_acls(fd: i32, mode: u32) -> AclPair needs { XattrSys } fails { std.os.Errno } {
+    let access: Acl = read_one(fd, ACCESS)?
+    access.strip(mode)
+    AclPair { access, default: if is_dir(mode) { read_one(fd, DEFAULT)? } else { Acl.empty() } }
+}
+
+priv fn read_one(fd: i32, name: str) -> Acl needs { XattrSys } fails { std.os.Errno } {
+    let raw: Vec<u8> = try { get_value(fd, name)? } catch {
+        std.os.Errno { code } => {
+            // None, or a file system that has no such thing.
+            if code == NO_DATA || code == std.os.ENOTSUP { return Acl.empty() }
+            fail std.os.Errno { code }
+        },
+    }
+    try { Acl.parse(raw)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+/// Gives an open file its mode and its lists. A list the file inherited and shouldn't have goes
+/// first: while it's there, the mode's group bits are its mask.
+pub fn set_acls(fd: i32, mode: u32, pair: AclPair) needs { Posix, XattrSys } fails { std.os.Errno } {
+    let access: Option<Vec<u8>> = pair.access.for_mode(mode)
+    if access.is_none() { set_one(fd, ACCESS, .None)? }
+    set_open_mode(fd, mode)?
+    if access.is_some() { set_one(fd, ACCESS, access)? }
+    if is_dir(mode) { set_one(fd, DEFAULT, pair.default.as_default())? }
+}
+
+priv fn set_one(fd: i32, name: str, value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
+    try { set_value(fd, name, value)? } catch {
+        std.os.Errno { code } => if value.is_some() || (code != NO_DATA && code != std.os.ENOTSUP) { fail std.os.Errno { code } },
+    }
+}
+
+priv const HAS_USER: u8 = 1
+priv const HAS_GROUP: u8 = 2
+priv const HAS_MASK: u8 = 4
+priv const HAS_OTHER: u8 = 8
+priv const HAS_NAMES: u8 = 16
+
+/// The lists of one kind in a session, by number.
+pub struct AclStore {
+    pub lists: Vec<Acl>
+    /// Sender only: the number each list travelled under.
+    priv sent: Vec<Option<i32>>
+    priv count: i32
+}
+
+pub fn AclStore.new() -> AclStore { AclStore { lists: Vec.new(), sent: Vec.new(), count: 0 } }
+
+pub fn AclStore.add(mut s: AclStore, move a: Acl) -> u64 {
+    if s.lists.find_index({ x => x == a }) is .Some(at) { return at }
+    s.lists.push(move a)
+    s.sent.push(.None)
+    s.lists.len() - 1
+}
+
+pub fn AclStore.write(mut s: AclStore, mut c: Conn, at: u64) needs { std.os.Libc } fails { Fault } {
+    if s.sent[at] is .Some(number) { return c.write_varint(number + 1)? }
+    s.sent[at] = .Some(s.count)
+    s.count += 1
+    c.write_varint(0)?
+    let a: Acl = s.lists[at]
+    c.write_u8(
+        (if a.user.is_some() { HAS_USER } else { 0 }) | (if a.group.is_some() { HAS_GROUP } else { 0 })
+        | (if a.mask.is_some() { HAS_MASK } else { 0 }) | (if a.other.is_some() { HAS_OTHER } else { 0 })
+        | (if a.names.is_empty() { 0 } else { HAS_NAMES }))?
+    if a.user is .Some(p) { c.write_u8(p)? }
+    if a.group is .Some(p) { c.write_u8(p)? }
+    if a.mask is .Some(p) { c.write_u8(p)? }
+    if a.other is .Some(p) { c.write_u8(p)? }
+    if a.names.is_empty() { return }
+    c.write_varint(a.names.len().to_i32())?
+    // The names of these ids go with those of the owners, after the list of files.
+    for n in a.names {
+        c.write_varint(n.id.to_i32())?
+        c.write_varint((n.perms.to_i32() << 2) | (if n.user { 2 } else { 0 }))?
+    }
+}
+
+pub fn AclStore.read(mut s: AclStore, mut c: Conn) -> u64 needs { std.os.Libc } fails { Fault } {
+    let number: i32 = c.read_varint()?
+    if number < 0 || number.to_u64() > s.lists.len() { fail Fault.stream("access list number $number, which wasn't sent") }
+    if number > 0 { return number.to_u64() - 1 }
+    let flags: u8 = c.read_u8()?
+    let a = Acl.empty()
+    if flags & HAS_USER != 0 { a.user = .Some(c.read_u8()? & 7) }
+    if flags & HAS_GROUP != 0 { a.group = .Some(c.read_u8()? & 7) }
+    if flags & HAS_MASK != 0 { a.mask = .Some(c.read_u8()? & 7) }
+    if flags & HAS_OTHER != 0 { a.other = .Some(c.read_u8()? & 7) }
+    if flags & HAS_NAMES != 0 {
+        let count: i32 = c.read_varint()?
+        if count < 0 || count > 10_000 { fail Fault.stream("impossible count in an access list: $count") }
+        for _ in 0..count {
+            let id: u32 = c.read_varint()?.to_u32()
+            let bits: i32 = c.read_varint()?
+            // Only a sender that recurses as it goes puts names here.
+            if bits & 1 != 0 { let len: u64 = c.read_u8()?.to_u64(); let _ = c.take(len)? }
+            a.names.push(AclName { id, user: bits & 2 != 0, perms: ((bits >> 2) & 7).to_u8() })
+        }
+    }
+    s.lists.push(move a)
+    s.sent.push(.None)
+    s.lists.len() - 1
+}
+
+/// The ids of one kind in every list.
+pub fn AclStore.ids(s: AclStore, kind: IdKind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in s.lists { for n in a.names { if n.user == (kind is .User) { out.push(n.id) } } }
+    out
+}
+
+/// Replaces ids of the sender with ours.
+pub fn AclStore.translate(mut s: AclStore, kind: IdKind, here: Map<u32, u32>) {
+    for i in 0..s.lists.len() {
+        for k in 0..s.lists[i].names.len() {
+            if s.lists[i].names[k].user != (kind is .User) { continue }
+            if here.lookup(s.lists[i].names[k].id) is .Some(id) { s.lists[i].names[k].id = id }
+        }
+        s.lists[i].sort()
+    }
+}
+
+pub struct AclStores { pub access: AclStore, pub default: AclStore }
+
+pub fn AclStores.new() -> AclStores { AclStores { access: AclStore.new(), default: AclStore.new() } }
+
+/// Every id of one kind, for the names that go with them.
+pub fn AclStores.ids(s: AclStores, kind: IdKind) -> Vec<u32> {
+    let out: Vec<u32> = s.access.ids(kind)
+    out.append_move(s.default.ids(kind))
+    out
+}

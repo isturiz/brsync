@@ -71,7 +71,7 @@ pub fn read_xattrs(fd: i32) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errn
 
 pub fn starts_with(text: [u8], head: [u8]) -> bool { text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head) }
 
-priv fn get_value(fd: i32, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } {
+pub fn get_value(fd: i32, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } {
     let size: u64 = 256
     loop {
         let value: Vec<u8> = std.Vec.filled(size, 0u8)
@@ -206,6 +206,18 @@ pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, root: bool) needs { Xat
             let name = c_name(local_name(y.name))?
             // A Mac keeps some to itself, and says so in many ways.
             let _ = if std.os.linux() { XattrSys.remove_linux(fd, name)? } else { XattrSys.remove_macos(fd, name, 0) ?? 0 }
+        }
+    }
+}
+
+/// Sets one attribute of an open file, or removes it.
+pub fn set_value(fd: i32, name: [u8], value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = c_name(name)?
+        if value is .Some(v) {
+            let _ = if std.os.linux() { XattrSys.set_linux(fd, c, v, 0)? } else { XattrSys.set_macos(fd, c, v, 0, 0)? }
+        } else {
+            let _ = if std.os.linux() { XattrSys.remove_linux(fd, c)? } else { XattrSys.remove_macos(fd, c, 0)? }
         }
     }
 }

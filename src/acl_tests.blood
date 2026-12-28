@@ -1,0 +1,21 @@
+namespace brsync
+
+test "access lists survive the kernel's form and a mode" {
+    // u::rw-, u:777:--x, g::r--, g:2345:r-x, m::r-x, o::r--, as a file of mode 654 has it.
+    let raw: Vec<u8> = []
+    for word in [0x2u32, 0x0006_0001, 0xffff_ffff, 0x0001_0002, 777, 0x0004_0004, 0xffff_ffff, 0x0005_0008, 2345, 0x0005_0010, 0xffff_ffff, 0x0004_0020, 0xffff_ffff] {
+        for shift in [0u32, 8, 16, 24] { raw.push(((word >> shift) & 0xff).to_u8()) }
+    }
+    let a = Acl.parse(raw)?
+    assert a.names.len() == 2 && a.mask == Option.Some(5u8)
+    a.strip(0o654)
+    assert a.user.is_none() && a.mask.is_none() && a.other.is_none() && a.group == Option.Some(4u8)
+    assert a.for_mode(0o654) is .Some(back) && back == raw
+}
+
+test "a list that only repeats the mode disappears" {
+    let a = Acl { user: .Some(6), group: .Some(4), mask: .None, other: .Some(4), names: [] }
+    a.strip(0o644)
+    assert a.is_empty() && a.for_mode(0o644).is_none()
+    assert (try Acl.parse(b"junk")).is_err()
+}

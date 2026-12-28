@@ -51,10 +51,14 @@ pub fn my_groups() -> Vec<u32> needs { Posix } {
 }
 
 /// Sends the names of the ids in use. Zero is root everywhere and ends the list.
-pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind) needs { std.os.Libc, Accounts } fails { Fault } {
+///
+/// `more` are ids that only appear in access control lists. `owners` is false when nothing but
+/// those counts.
+pub fn send_names(mut c: Conn, list: Vec<Entry>, kind: IdKind, owners: bool, more: Vec<u32>) needs { std.os.Libc, Accounts } fails { Fault } {
     let seen: std.Set<u32> = std.Set.new()
-    for e in list {
-        let id: u32 = if kind is .User { e.uid } else { e.gid }
+    let ids: Vec<u32> = if owners { [if kind is .User { e.uid } else { e.gid } for e in list] } else { Vec.new() }
+    ids.append_copy(more)
+    for id in ids {
         if id == 0 || !seen.insert(id) { continue }
         if Accounts.name_of(kind, id) is .Some(name) {
             if name.is_empty() || name.len() > 255 { continue }
@@ -129,22 +133,34 @@ pub fn mapped_id(rules: Vec<IdRule>, id: u32, name: [u8]) -> Option<u32> {
 
 /// Gives every entry the number its owner or group has here: by the user's map first, then by
 /// name, and by number when neither knows it.
-pub fn settle_ids(mut c: Conn, mut list: Vec<Entry>, kind: IdKind, names: Map<u32, Vec<u8>>, map: str) needs { std.os.Libc, Accounts } fails { Fault } {
+///
+/// `owners` is false when the list keeps its ids and only `more`, the ones in access control
+/// lists, are wanted. Answers what became of each id.
+pub fn settle_ids(
+    mut c: Conn, mut list: Vec<Entry>, kind: IdKind, names: Map<u32, Vec<u8>>, map: str, owners: bool, more: Vec<u32>,
+) -> Map<u32, u32> needs { std.os.Libc, Accounts } fails { Fault } {
     let (rules, unknown) = parse_id_map(kind, map)?
     for u in unknown { warn(mut c, "Unknown ${if kind is .User { "--usermap" } else { "--groupmap" }} name on receiver: $u")? }
-    if rules.is_empty() && names.is_empty() { return }
     let known: Map<u32, u32> = Map.new()
-    for i in 0..list.len() {
-        let id: u32 = if kind is .User { list[i].uid } else { list[i].gid }
-        let here: u32 = known.lookup(id) ?? id
-        if !known.contains(id) {
-            let name: Vec<u8> = names.lookup(id) ?? Vec.new<u8>()
-            // Nobody sends the name of number zero, because it's root everywhere.
-            if id == 0 { name = Accounts.name_of(kind, 0) ?? b"root".to_vec() }
-            if mapped_id(rules, id, name) is .Some(to) { here = to }
-            else if id != 0 && !name.is_empty() { here = Accounts.number_of(kind, name) ?? id }
-            known.insert(id, here)
+    if rules.is_empty() && names.is_empty() { return known }
+    if owners {
+        for i in 0..list.len() {
+            let here: u32 = id_here(mut known, kind, rules, names, if kind is .User { list[i].uid } else { list[i].gid })
+            if kind is .User { list[i].uid = here } else { list[i].gid = here }
         }
-        if kind is .User { list[i].uid = here } else { list[i].gid = here }
     }
+    for id in more { let _ = id_here(mut known, kind, rules, names, id) }
+    known
+}
+
+priv fn id_here(mut known: Map<u32, u32>, kind: IdKind, rules: Vec<IdRule>, names: Map<u32, Vec<u8>>, id: u32) -> u32 needs { Accounts } {
+    if known.lookup(id) is .Some(here) { return here }
+    let here: u32 = id
+    let name: Vec<u8> = names.lookup(id) ?? Vec.new<u8>()
+    // Nobody sends the name of number zero, because it's root everywhere.
+    if id == 0 { name = Accounts.name_of(kind, 0) ?? b"root".to_vec() }
+    if mapped_id(rules, id, name) is .Some(to) { here = to }
+    else if id != 0 && !name.is_empty() { here = Accounts.number_of(kind, name) ?? id }
+    known.insert(id, here)
+    here
 }

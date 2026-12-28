@@ -4,7 +4,7 @@ namespace brsync
 
 pub struct Receiver {
     pub list: Vec<Entry>
-    xattrs: XattrStore
+    extras: Extras
     seeding: Seeding
     tokens: TokenReader
     mask: u32
@@ -83,17 +83,25 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     needs { std.os.Libc, Posix, Accounts, XattrSys, std.sys.Random, std.sys.Clock }
     fails { Fault }
 {
-    if o.xattrs && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs needs protocol 30 or later") }
+    if (o.xattrs || o.acls) && c.protocol < 30 { fail Fault.new(EXIT_PROTOCOL, "--xattrs and --acls need protocol 30 or later") }
     exchange_rules(mut c, mut o, false)?
     if !c.is_server && !o.files_from.is_empty() { send_from_names(mut c, o.from_names)? }
     let f = Fields.of(o, seeding.kind)
     let got: Received = receive_list(mut c, f)?
     c.io_error = c.io_error | got.io_error
     let list: Vec<Entry> = std.mem.take(mut got.list)
-    let users: Map<u32, Vec<u8>> = if f.uid && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
-    let groups: Map<u32, Vec<u8>> = if f.gid && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
-    if f.uid { settle_ids(mut c, mut list, .User, users, o.usermap)? }
-    if f.gid { settle_ids(mut c, mut list, .Group, groups, o.groupmap)? }
+    let users: Map<u32, Vec<u8>> = if (f.uid || f.acls) && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
+    let groups: Map<u32, Vec<u8>> = if (f.gid || f.acls) && f.ids_by_name { receive_names(mut c)? } else { Map.new() }
+    if f.uid || f.acls {
+        let here: Map<u32, u32> = settle_ids(mut c, mut list, .User, users, o.usermap, f.uid, got.extras.acls.ids(.User))?
+        got.extras.acls.access.translate(.User, here)
+        got.extras.acls.default.translate(.User, here)
+    }
+    if f.gid || f.acls {
+        let here: Map<u32, u32> = settle_ids(mut c, mut list, .Group, groups, o.groupmap, f.gid, got.extras.acls.ids(.Group))?
+        got.extras.acls.access.translate(.Group, here)
+        got.extras.acls.default.translate(.Group, here)
+    }
     if !o.server && !o.chmod.is_empty() {
         let mask: u32 = current_umask()
         for i in 0..list.len() { list[i].mode = change_mode(o.chmod, list[i].mode, mask) }
@@ -114,7 +122,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     }
     let count: u64 = list.len()
     let r = Receiver {
-        list, xattrs: std.mem.replace(mut got.xattrs, XattrStore.new()), seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
+        list, extras: std.mem.replace(mut got.extras, Extras.new()), seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
         rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
@@ -335,7 +343,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         }
         let i: u64 = item.ndx.to_u64()
         let with_values: bool = o.xattrs && !o.dry_run && item.flags & ITEM_XATTR != 0
-        if with_values { r.xattrs.read_values(mut c, r.list[i].xattrs ?? 0)? }
+        if with_values { r.extras.xattrs.read_values(mut c, r.list[i].xattrs ?? 0)? }
         if item.flags & ITEM_TRANSFER == 0 {
             log_item(mut c, o, r.list[i], item, '>')?
             // Only now have all the values arrived.
@@ -372,18 +380,39 @@ priv fn Receiver.xattr_change(mut r: Receiver, o: Options, mut tree: Tree, path:
     let mode: u32 = r.list[i].mode
     if !o.xattrs || !(is_reg(mode) || is_dir(mode)) { return .None }
     let there: Vec<Xattr> = if !exists { Vec.new() } else {
-        try { with_file(mut tree, path) { fd => read_xattrs(fd)? }? } catch { std.os.Errno { .. } => Vec.new<Xattr>() }
+        try { with_file(mut tree, path, is_dir(mode)) { fd => read_xattrs(fd)? }? } catch { std.os.Errno { .. } => Vec.new<Xattr>() }
     }
     let at: u64 = r.list[i].xattrs ?? 0
-    r.xattrs.missing(at, there, r.root)
+    r.extras.xattrs.missing(at, there, r.root)
 }
 
-/// Opens the file or directory at `path` for `use`.
-priv fn with_file<R>(mut tree: Tree, path: [u8], use: |i32| -> R from {} fails E) -> R needs { std.os.Libc } fails { std.os.Errno, E } {
-    let here: bool = std.bytes.eq(path, b".")
-    let dir = if here { tree.root_dir() } else { tree.parent(path)? }
-    let leaf: Vec<u8> = if here { b".".to_vec() } else { leaf_of(path).to_vec() }
-    let fd: std.os.Fd = dir.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+/// The lists entry `i` should have.
+priv fn Receiver.wanted_acls(r: Receiver, i: u64) -> AclPair {
+    let (access, default) = r.list[i].acls ?? (0, 0)
+    AclPair { access: r.extras.acls.access.lists[access].clone(), default: if is_dir(r.list[i].mode) { r.extras.acls.default.lists[default].clone() } else { Acl.empty() } }
+}
+
+/// `ITEM_ACL` when what's at `path` has other access lists than entry `i`.
+priv fn Receiver.acl_change(r: Receiver, o: Options, mut tree: Tree, path: [u8], i: u64) -> u32 needs { std.os.Libc, XattrSys } {
+    let mode: u32 = r.list[i].mode
+    if !o.acls || !(is_reg(mode) || is_dir(mode)) { return 0 }
+    let there: AclPair = try { with_file(mut tree, path, is_dir(mode)) { fd => read_acls(fd, Meta.of_open(fd)?.mode)? }? } catch { std.os.Errno { .. } => return 0 }
+    if there == r.wanted_acls(i) { 0 } else { ITEM_ACL }
+}
+
+/// The flags for a file that's there, access lists included. A list that changes speaks for the
+/// permissions too, as in stock rsync's listing.
+priv fn Receiver.all_differences(r: Receiver, o: Options, mut tree: Tree, path: [u8], i: u64, m: Meta) -> u32 needs { std.os.Libc, XattrSys } {
+    let flags: u32 = r.differences(o, r.list[i], m)
+    if r.acl_change(o, mut tree, path, i) == 0 { flags } else { (flags & ~ITEM_PERMS) | ITEM_ACL }
+}
+
+/// Opens the file or directory at `path` for `use`. A directory is reached as one: with -K it may
+/// be a symlink, and it's what the symlink leads to that counts.
+priv fn with_file<R>(mut tree: Tree, path: [u8], dir: bool, use: |i32| -> R from {} fails E) -> R needs { std.os.Libc } fails { std.os.Errno, E } {
+    let within = if dir { tree.dir(path)? } else { tree.parent(path)? }
+    let leaf: Vec<u8> = if dir { b".".to_vec() } else { leaf_of(path).to_vec() }
+    let fd: std.os.Fd = within.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
     defer std.os.close(move fd) ?? ()
     use(fd.borrow().raw_fd())?
 }
@@ -395,12 +424,12 @@ priv fn Receiver.set_xattrs(r: Receiver, mut c: Conn, mut tree: Tree, i: u64) ne
     let trouble: i32 = 0
     for try_with_write in [false, true] {
         trouble = try {
-            with_file(mut tree, path) { fd =>
+            with_file(mut tree, path, is_dir(r.list[i].mode)) { fd =>
                 // Setting them takes write permission, which a read-only file denies its own owner.
                 let m = Meta.of_open(fd)?
                 if try_with_write { set_open_mode(fd, m.mode | 0o200)? }
                 defer if try_with_write { set_open_mode(fd, m.mode) ?? () }
-                r.xattrs.apply(at, fd, r.root)?
+                r.extras.xattrs.apply(at, fd, r.root)?
             }?
             0
         } catch { std.os.Errno { code } => code }
@@ -544,12 +573,15 @@ priv fn confirm(mut c: Conn, o: Options, i: u64) needs { std.os.Libc } fails { F
 priv fn Receiver.settle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta)
     needs { std.os.Libc, Posix, XattrSys } fails { Fault }
 {
-    let flags: u32 = r.differences(o, r.list[i], m)
+    let flags: u32 = r.all_differences(o, mut tree, path, i, m)
     let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
     if flags == 0 && wants.is_none() { return }
     r.announce(mut c, o, i, flags, Vec.new(), wants)?
     if o.dry_run { return }
-    try { r.set_attributes(o, tree.parent(path)?, leaf_of(path), i, flags)? } catch {
+    try {
+        r.set_attributes(o, tree.parent(path)?, leaf_of(path), i, flags)?
+        if flags & ITEM_ACL != 0 { with_file(mut tree, path, false) { fd => set_acls(fd, r.list[i].mode, r.wanted_acls(i))? }? }
+    } catch {
         std.os.Errno { code } => c.complain("can't set attributes on \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
     }
 }
@@ -593,7 +625,7 @@ priv fn Receiver.announce(mut r: Receiver, mut c: Conn, o: Options, i: u64, flag
         if wants is .Some(asked) {
             item.flags = item.flags | ITEM_XATTR
             write_item(mut c, item)?
-            if !o.dry_run { r.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
+            if !o.dry_run { r.extras.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
         } else {
             write_item(mut c, item)?
         }
@@ -613,7 +645,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     let wanted: u32 = r.final_mode(o, e, there)
     let content: bool = e.content
     if there is .Some(m) {
-        let flags: u32 = r.differences(o, e, m)
+        let flags: u32 = r.all_differences(o, mut tree, path, i, m)
         let told: u32 = if r.fresh && e.is_root() { ITEM_LOCAL | ITEM_NEW } else { flags }
         let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
         if told != 0 || wants.is_some() { r.announce(mut c, o, i, told, Vec.new(), wants)? }
@@ -625,6 +657,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
                 let leaf: Vec<u8> = if linked || e.is_root() { b".".to_vec() } else { leaf_of(path).to_vec() }
                 change_owner(dir, leaf, e, flags)?
                 if open_mode != m.mode & 0o7777 { set_mode(dir, leaf, open_mode)? }
+                if flags & ITEM_ACL != 0 { with_file(mut tree, path, true) { fd => set_acls(fd, S_IFDIR | open_mode, r.wanted_acls(i))? }? }
             } catch {
                 std.os.Errno { code } => c.complain("can't set permissions on \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
             }
@@ -640,6 +673,8 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             change_owner(dir, leaf_of(path), e, let_owner(r, o, e))?
             // mkdir obeys the umask; this doesn't. The final mode has to wait until it's full.
             set_mode(dir, leaf_of(path), wanted | 0o700)?
+            // Even when it should have none: it may have inherited some.
+            if o.acls { with_file(mut tree, path, true) { fd => set_acls(fd, S_IFDIR | wanted | 0o700, r.wanted_acls(i))? }? }
         } catch {
             std.os.Errno { code } => {
                 c.complain("can't create directory \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
@@ -741,7 +776,7 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
         r.basis_of.insert(i, .Partial)
         flags = flags | r.differences(o, r.list[i], m)
     } else if there is .Some(m) {
-        flags = flags | r.differences(o, r.list[i], m)
+        flags = flags | r.all_differences(o, mut tree, path, i, m)
         if o.checksum { flags = flags | ITEM_CHANGE }
         if !o.times { flags = flags | ITEM_TIME }
     } else {
@@ -777,7 +812,7 @@ priv fn Receiver.find_elsewhere(
         let found: Option<Meta> = try { others[k].stat(path)? } catch { std.os.Errno { .. } => .None }
         let .Some(m) = found else { continue }
         if !is_reg(m.mode) { continue }
-        let differs: u32 = r.differences(o, r.list[i], m) | (if r.xattr_change(o, mut others[k], path, i, true).is_some() { ITEM_XATTR } else { 0 })
+        let differs: u32 = r.differences(o, r.list[i], m) | (if r.xattr_change(o, mut others[k], path, i, true).is_some() { ITEM_XATTR } else { 0 }) | r.acl_change(o, mut others[k], path, i)
         let current: bool = r.is_current(o, mut others[k], i, path, m)
         if current && differs == 0 { best = .Some((k, 0, true)); break }
         // The first with the right contents, or else the first at all.
@@ -923,7 +958,7 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     if wants.is_some() { item.flags = item.flags | ITEM_XATTR }
     write_item(mut c, item)?
     if o.dry_run { return }
-    if wants is .Some(asked) { r.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
+    if wants is .Some(asked) { r.extras.xattrs.write_wants(mut c, r.list[i].xattrs ?? 0, asked)? }
     if !r.whole_file && (flags & ITEM_NEW == 0 || elsewhere.is_some()) {
         let done: bool = try {
             let fd: std.os.Fd = open_in(mut tree, mut others, r.basis_place(o, i, path))?
@@ -1233,9 +1268,9 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
         std.os.Errno { code } => c.complain("can't change the owner of \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
     }
     // While the mode still lets us.
-    if o.xattrs { r.xattrs.apply(e.xattrs ?? 0, fd, r.root)? }
+    if o.xattrs { r.extras.xattrs.apply(e.xattrs ?? 0, fd, r.root)? }
     // After the owner: changing it can clear bits of the mode.
-    set_open_mode(fd, r.final_mode(o, e, there))?
+    if o.acls { set_acls(fd, S_IFREG | r.final_mode(o, e, there), r.wanted_acls(i))? } else { set_open_mode(fd, r.final_mode(o, e, there))? }
     if keeps_time(o, e.mode) { set_open_mtime(fd, e.mtime, e.nsec)? }
     if o.fsync { let _ = std.os.Libc.fsync(fd)? }
     if o.inplace { return }

@@ -57,14 +57,14 @@ test "a list survives the wire in every protocol" {
         for protocol in [27i32, 28, 29, 30, 31] {
             for digest in [0u64, 8, 16] {
                 let f = Fields {
-                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false,
+                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false, acls: false,
                     digest, ids_by_name: true,
                 }
                 let list = sample(protocol)
                 let out = Conn.new(-1, -1)
                 out.protocol = protocol
                 out.varint_flags = protocol == 31 && digest == 8
-                let store = XattrStore.new()
+                let store = Extras.new()
                 send_list(mut out, list, f, 0, mut store)?
                 let back = Conn.over(out.queued())
                 back.protocol = protocol

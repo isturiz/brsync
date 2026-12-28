@@ -96,7 +96,7 @@ pub struct Walked {
     /// The directories that `Entry.root` numbers.
     pub bases: Vec<Vec<u8>>
     pub io_error: i32
-    pub xattrs: XattrStore
+    pub extras: Extras
 }
 
 /// A symlink whose target leaves the tree it's in.
@@ -135,7 +135,7 @@ pub fn digest_kind(protocol: i32) -> HashKind { if protocol >= 30 { .Md5 } else 
 priv struct Walker {
     list: Vec<Entry>
     io_error: i32
-    xattrs: XattrStore
+    extras: Extras
     /// Which group a (device, inode) pair is.
     groups: Map<(u64, u64), u64>
 }
@@ -180,9 +180,7 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 
 /// Builds the unsorted list for `paths`.
 pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
-    let w = Walker { list: Vec.new(), io_error: 0, xattrs: XattrStore.new(), groups: Map.new() }
-    // Number zero is the empty list, for whatever has none.
-    let _ = w.xattrs.add([])
+    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), groups: Map.new() }
     let bases: Vec<Vec<u8>> = []
     for s in list_sources(o, paths, names) {
         let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
@@ -195,7 +193,7 @@ pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec
             Fault { code, message } => fail Fault { code, message },
         }
     }
-    Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error, xattrs: std.mem.replace(mut w.xattrs, XattrStore.new()) }
+    Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error, extras: std.mem.replace(mut w.extras, Extras.new()) }
 }
 
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno, Fault } {
@@ -340,13 +338,18 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         w.groups.insert(key, group)
         e.hard = .Some(group)
     }
-    if o.xattrs && (is_reg(m.mode) || is_dir(m.mode)) {
+    if (o.xattrs || o.acls) && (is_reg(m.mode) || is_dir(m.mode)) {
         try {
             let dir = if std.bytes.eq(path, b".") { tree.root_dir() } else { tree.parent(path)? }
             let leaf: Vec<u8> = if std.bytes.eq(path, b".") { b".".to_vec() } else { leaf_of(path).to_vec() }
             let fd: std.os.Fd = dir.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
             defer std.os.close(move fd) ?? ()
-            e.xattrs = .Some(w.xattrs.add(read_xattrs(fd.borrow().raw_fd())?))
+            let raw: i32 = fd.borrow().raw_fd()
+            if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(raw)?)) }
+            if o.acls {
+                let AclPair { access, default } = read_acls(raw, m.mode)?
+                e.acls = .Some((w.extras.acls.access.add(move access), w.extras.acls.default.add(move default)))
+            }
         } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL

@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, hashlib, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import argparse, hashlib, os, random, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -321,6 +321,49 @@ def xattrs_dry_run(s, d): tagged(s, d)
 @scenario("-aX --link-dest=../prev", linux=True, xattrs=True, itemize=False)
 def xattrs_link_dest(s, d):
     p = os.path.dirname(d) + "/prev"; tagged(s, d); shutil.copytree(s, p, symlinks=True); settle(p); os.setxattr(f"{p}/small", "user.a", b"other")
+
+def acl(path, *entries, default=False):
+    """Sets an ACL without setfacl: entries are (tag, permissions, id)."""
+    raw = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, p, i) for t, p, i in entries)
+    os.setxattr(path, "system.posix_acl_default" if default else "system.posix_acl_access", raw)
+
+U, USER, G, GROUP, MASK, O, NOID = 1, 2, 4, 8, 16, 32, 0xffffffff
+
+def guarded(s, d):
+    for n in ("a", "same", "plain", "group", "tight"): write(f"{s}/{n}", n)
+    for n in ("a", "same"): acl(f"{s}/{n}", (U, 6, NOID), (USER, 6, 1234), (G, 4, NOID), (MASK, 6, NOID), (O, 4, NOID)); os.utime(f"{s}/{n}", (T0, T0))
+    acl(f"{s}/group", (U, 7, NOID), (USER, 1, 1), (USER, 5, 777), (G, 5, NOID), (GROUP, 4, 1), (GROUP, 6, 2345), (MASK, 5, NOID), (O, 0, NOID))
+    acl(f"{s}/tight", (U, 6, NOID), (USER, 7, 1234), (G, 7, NOID), (MASK, 0, NOID), (O, 0, NOID))
+    os.makedirs(f"{s}/dir/inner"); acl(f"{s}/dir", (U, 7, NOID), (G, 5, NOID), (GROUP, 7, 1), (MASK, 7, NOID), (O, 5, NOID))
+    acl(f"{s}/dir", (U, 7, NOID), (USER, 7, 1234), (G, 5, NOID), (MASK, 7, NOID), (O, 0, NOID), default=True)
+    write(f"{s}/dir/child", "x", mode=0o640); os.removexattr(f"{s}/dir/child", "system.posix_acl_access"); os.chmod(f"{s}/dir/child", 0o640)
+    os.symlink("a", f"{s}/link")
+
+@scenario("-aA", protocols=(30, 31), linux=True, xattrs=True)
+def acls(s, d): guarded(s, d)
+
+@scenario("-rtA", linux=True, xattrs=True)
+def acls_without_owners(s, d): guarded(s, d)
+
+@scenario("-aA --numeric-ids", linux=True, xattrs=True)
+def acls_numeric(s, d): guarded(s, d)
+
+@scenario("-aAXH", protocols=(30, 31), linux=True, xattrs=True, itemize=False)
+def acls_and_xattrs(s, d): guarded(s, d); os.setxattr(f"{s}/a", "user.k", b"v" * 99); os.link(f"{s}/a", f"{s}/z"); os.setxattr(f"{s}/dir", "user.k", b"v")
+
+@scenario("-aA --no-whole-file", protocols=(30, 31), linux=True, xattrs=True)
+def acls_change(s, d):
+    guarded(s, d)
+    for n in ("a", "same", "plain", "group", "tight"): write(f"{d}/{n}", n)
+    acl(f"{d}/same", (U, 6, NOID), (USER, 6, 1234), (G, 4, NOID), (MASK, 6, NOID), (O, 4, NOID)); acl(f"{d}/a", (U, 6, NOID), (USER, 1, 1234), (G, 4, NOID), (MASK, 6, NOID), (O, 4, NOID))
+    acl(f"{d}/plain", (U, 6, NOID), (USER, 7, 9), (G, 4, NOID), (MASK, 7, NOID), (O, 4, NOID)); write(f"{s}/group", "other contents", T0 + 4)
+    write(f"{s}/mode", "m", mode=0o640); write(f"{d}/mode", "m", mode=0o604)
+    for n in (f"{s}/masked", f"{d}/masked"): write(n, "k"); acl(n, (U, 6, NOID), (USER, 6, 9), (G, 4, NOID), (MASK, 6, NOID), (O, 4, NOID))
+    os.chmod(f"{d}/masked", 0o604)
+
+# Without -A a file inherits what its directory hands out.
+@scenario("-a", linux=True, xattrs=True)
+def inherited_acls(s, d): write(f"{s}/f", "f"); os.makedirs(f"{s}/d"); acl(d, (U, 7, NOID), (USER, 7, 55), (G, 5, NOID), (MASK, 7, NOID), (O, 5, NOID), default=True)
 
 @scenario("-a --mkpath --fsync")
 def mkpath(s, d): write(f"{s}/f", "f")
@@ -743,6 +786,14 @@ def other_checks(ours, ctx):
     write(f"{w}/src/f", noise(3_000_000))
     start = time.time(); subprocess.run([ours, "-a", "--bwlimit=1000", f"{w}/src/", f"{w}/slow/"], check=True); took = time.time() - start
     check("bandwidth limit", 2.5 < took < 4.0, f"3 MB at 1000 KiB/s took {took:.1f} s")
+    if sys.platform == "linux":
+        # -K keeps a directory behind a symlink, and its attributes belong to the directory. Stock 3.5.0
+        # tries to set them on the symlink, and fails.
+        write(f"{w}/k/sub/f", "f"); os.setxattr(f"{w}/k/sub", "user.k", b"v"); os.makedirs(f"{w}/kd/real"); os.symlink("real", f"{w}/kd/sub")
+        acl(f"{w}/k/sub", (U, 7, NOID), (USER, 7, 55), (G, 5, NOID), (MASK, 7, NOID), (O, 5, NOID))
+        code = subprocess.run([ours, "-aAXK", f"{w}/k/", f"{w}/kd/"]).returncode
+        same = all(os.getxattr(f"{w}/k/sub", n) == os.getxattr(f"{w}/kd/real", n) for n in ("user.k", "system.posix_acl_access"))
+        check("attributes of a linked directory", code == 0 and os.path.islink(f"{w}/kd/sub") and same, code)
     for sig, keep in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGTERM, True)):
         d = f"{w}/{sig.name}{keep}"
         p = subprocess.Popen([ours, "-a", "--bwlimit=500", *(["--partial"] if keep else []), f"{w}/src/", d], stderr=subprocess.PIPE, start_new_session=True)

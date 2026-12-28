@@ -32,12 +32,12 @@ that brsync doesn't have is an error, never ignored.
   kept at the destination (`-K`)
 - Snapshots with `--link-dest`, and lists of names with `--files-from`
 - Interrupted copies that go on: `--partial-dir`, `--append`
-- Extended attributes (`-X`)
+- Extended attributes (`-X`), and ACLs on Linux (`-A`)
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
-Not there: ACLs (`-A`), incremental recursion (the whole list is built before
-the first file moves), and `-s`. Copies aren't atomic as a set, only file by
+Not there: incremental recursion (the whole list is built before the first file
+moves), and `-s`. Copies aren't atomic as a set, only file by
 file, as in rsync.
 
 ## Compared with rsync
@@ -66,7 +66,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 107 of them |
+| Long options, without the `--no-` forms | 143 | 108 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |
