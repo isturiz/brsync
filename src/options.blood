@@ -13,6 +13,19 @@ pub enum DeleteWhen {
     After,
 }
 
+/// How to treat a file that's shorter here than at the source.
+@derive(Copy, Eq, Show)
+pub enum Append {
+    Off,
+    /// Add the rest, trusting that what's here is the start of it.
+    Trust,
+    /// Add the rest, and check the digest of the whole.
+    Verify,
+}
+
+/// Where `--delay-updates` keeps files unless `--partial-dir` says otherwise.
+pub const DELAY_DIR: str = ".~tmp~"
+
 /// What to do with a file that another directory already has, unchanged.
 @derive(Copy, Eq, Show)
 pub enum AltUse {
@@ -61,6 +74,14 @@ pub struct Options {
     pub sum_choice: Option<HashKind>
     pub fsync: bool
     /// Other directories to look in for files the destination lacks.
+    /// Where interrupted files wait for the next run, relative to each file's directory.
+    pub partial_dir: Vec<u8>
+    pub temp_dir: Vec<u8>
+    /// Finished files wait too, and get their names all at once at the end.
+    pub delay_updates: bool
+    pub append: Append
+    pub fuzzy: bool
+    pub preallocate: bool
     pub alt_dirs: Vec<Vec<u8>>
     pub alt_use: AltUse
     /// A file with the names to copy, or `-`.
@@ -128,7 +149,8 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
-        zip_choice: .None, sum_choice: .None, fsync: false, alt_dirs: Vec.new(), alt_use: .Link,
+        zip_choice: .None, sum_choice: .None, fsync: false, partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
+        fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: Vec.new(), recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
         old_args: false, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
@@ -202,6 +224,12 @@ At the destination
       --suffix=SUFFIX      or with this suffix
       --inplace            write over files instead of replacing them
       --partial            keep partly transferred files
+      --partial-dir=DIR    keep them in DIR, and go on from there next time
+  -T, --temp-dir=DIR       build files in DIR before moving them into place
+      --delay-updates      move all files into place at the end
+      --append             only add what longer files have more
+      --append-verify      and check the whole file afterwards
+      --preallocate        reserve the space of a file before writing it (Linux)
   -S, --sparse             turn runs of zeros into holes
       --mkpath             create the destination's parent directories
       --fsync              write every file to the disk before going on
@@ -214,6 +242,7 @@ How to transfer
       --compress-level=N   from 1 to 9, for zlib and zlibx
       --checksum-choice=X  xxh64, md5 or md4
   -W, --whole-file         don't look for differences inside files
+  -y, --fuzzy              start from a similar file when there's none by that name
   -B, --block-size=SIZE    fix the block size
       --bwlimit=RATE       KiB per second
       --timeout=SECONDS    give up when nothing arrives
@@ -288,7 +317,8 @@ priv fn takes_value(name: str) -> bool {
             | "block-size" | "bwlimit" | "timeout" | "rsh" | "rsync-path"
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
-            | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from" => true,
+            | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
+            | "partial-dir" | "temp-dir" => true,
         _ => false,
     }
 }
@@ -338,6 +368,12 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "old-compress" => { o.compress = on; o.zip_choice = .Some(.Zlib) },
         "new-compress" => { o.compress = on; o.zip_choice = .Some(.Zlibx) },
         "fsync" => o.fsync = on,
+        "delay-updates" => o.delay_updates = on,
+        "fuzzy" => o.fuzzy = on,
+        "preallocate" => o.preallocate = on,
+        // A server gets --append twice when it should verify.
+        "append" => o.append = if !on { .Off } else if o.server && o.append is .Trust { .Verify } else { .Trust },
+        "append-verify" => o.append = if on { .Verify } else { .Off },
         "mkpath" => o.mkpath = on,
         "implied-dirs" => o.implied_dirs = on,
         "old-args" => o.old_args = on,
@@ -378,7 +414,7 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
         match name {
             // "-" is the connection. Anything else would be a file of the daemon's machine.
             "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" =>
+            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -413,6 +449,8 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             o.alt_dirs.push(value.to_vec())
         },
         "files-from" => o.files_from = value.to_vec(),
+        "partial-dir" => { o.partial_dir = value.to_vec(); o.partial = true },
+        "temp-dir" => o.temp_dir = value.to_vec(),
         "modify-window" => o.modify_window = number(name, text)?.to_i64(),
         "compress-choice" | "zc" => {
             o.compress = true
@@ -464,7 +502,7 @@ priv fn long_of(c: u8) -> str {
         'O' => "omit-dir-times", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
-        'B' => "block-size", '@' => "modify-window", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
+        'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
         _ => "",
     }
 }
@@ -541,6 +579,22 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
         o.omit_dir_times = true
         if !o.server && !(o.delete is .Never) && !o.delete_excluded { o.filter.add_rule(join_bytes(b"P *", o.suffix))? }
     }
+    if !(o.append is .Off) {
+        if o.whole_file is .Some(on) && on { fail Fault.new(EXIT_SYNTAX, "--append doesn't work with --whole-file") }
+        o.inplace = true
+        o.whole_file = .Some(false)
+    }
+    if o.delay_updates && o.partial_dir.is_empty() { o.partial_dir = std.bytes.of_str(DELAY_DIR) }
+    if o.inplace && (o.delay_updates || !o.partial_dir.is_empty()) {
+        fail Fault.new(EXIT_SYNTAX, "--inplace doesn't work with --partial-dir or --delay-updates")
+    }
+    // What waits there isn't part of either tree.
+    if !o.partial_dir.is_empty() && o.partial_dir[0] != '/' {
+        let rule = Rule.new(false, o.partial_dir)
+        rule.dir_only = true
+        o.filter.rules.push(move rule)
+    }
+    if o.preallocate && !std.os.linux() { fail Fault.new(EXIT_UNSUPPORTED, "--preallocate only works on Linux") }
     if !o.files_from.is_empty() {
         // The names in the file are paths to keep, and say by themselves what to copy.
         if !o.no_relative { o.relative = true }
@@ -577,6 +631,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.recursive { short.push_byte('r') }
     if o.dirs && !o.recursive { short.push_byte('d') }
     if o.checksum { short.push_byte('c') }
+    if sending && o.fuzzy { short.push_byte('y') }
     if o.ignore_times { short.push_byte('I') }
     if o.relative { short.push_byte('R') }
     if o.one_file_system { short.push_byte('x') }
@@ -591,9 +646,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     for (on, text) in [
         (o.devices && !o.specials, "--devices"), (o.specials && !o.devices, "--specials"),
         (o.numeric_ids, "--numeric-ids"), (o.size_only, "--size-only"),
-        (o.partial, "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
+        (o.partial && o.partial_dir.is_empty(), "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
-        (o.inplace, "--inplace"), (o.safe_links, "--safe-links"),
+        (o.inplace && o.append is .Off, "--inplace"), (!(o.append is .Off), "--append"), (o.append is .Verify, "--append"),
+        (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
         (sending && o.itemize, "--log-format=%i"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
         (!o.implied_dirs, "--no-implied-dirs"),
@@ -613,6 +669,11 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
             out.push(b"--backup-dir".to_vec())
             out.push(o.backup_dir.clone())
         }
+        if !o.partial_dir.is_empty() && !(o.delay_updates && std.bytes.eq(o.partial_dir, DELAY_DIR)) {
+            out.push(b"--partial-dir".to_vec())
+            out.push(o.partial_dir.clone())
+        }
+        if !o.temp_dir.is_empty() { out.push(b"--temp-dir".to_vec()); out.push(o.temp_dir.clone()) }
         for dir in o.alt_dirs {
             out.push(std.bytes.of_str(match o.alt_use { .Link => "--link-dest", .Copy => "--copy-dest", .Skip => "--compare-dest" }))
             out.push(dir.clone())

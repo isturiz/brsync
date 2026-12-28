@@ -108,6 +108,9 @@ pub fn Sums.none() -> Sums {
     Sums { count: 0, block: 0, strong_len: 0, remainder: 0, weak: Vec.new(), strong: Vec.new() }
 }
 
+/// Length of the file that was described.
+pub fn Sums.file_len(s: Sums) -> u64 { if s.count == 0 { 0 } else { (s.count - 1) * s.block + s.block_len(s.count - 1) } }
+
 pub fn Sums.block_len(s: Sums, i: u64) -> u64 {
     if i + 1 == s.count && s.remainder > 0 { s.remainder } else { s.block }
 }
@@ -156,8 +159,10 @@ pub fn read_sum_head(mut c: Conn, digest_len: u64) -> Sums needs { std.os.Libc }
     s
 }
 
-pub fn read_sums(mut c: Conn, digest_len: u64) -> Sums needs { std.os.Libc } fails { Fault } {
+/// With `--append` the receiver only says how much it has, without checksums.
+pub fn read_sums(mut c: Conn, digest_len: u64, bare: bool) -> Sums needs { std.os.Libc } fails { Fault } {
     let s = read_sum_head(mut c, digest_len)?
+    if bare { return s }
     for _ in 0..s.count {
         s.weak.push(c.read_i32()?.to_u32())
         s.strong.push_bytes(c.take(s.strong_len)?)
@@ -253,9 +258,10 @@ priv const LITERAL_HIGH: u64 = 262144
 /// `forward_only` is for a receiver that writes over its old file: blocks before the current
 /// offset are already gone there.
 pub fn send_delta(
-    mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, mut out: TokenWriter, forward_only: bool,
+    mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding, mut out: TokenWriter, forward_only: bool, append: Append,
 ) -> DeltaStats needs { std.os.Libc } fails { Fault } {
     out.begin()
+    if !(append is .Off) { return send_rest(mut c, mut w, s.file_len(), seeding, mut out, append is .Verify)? }
     let hasher = seeding.file_hasher()
     let stats = DeltaStats {}
     let done: u64 = 0
@@ -274,6 +280,31 @@ pub fn send_delta(
     out.finish(mut c)?
     let digest: [u8; 16] = hasher.digest()
     // A digest that can't be right makes the receiver ask again, or report the file.
+    if w.damaged { digest[0] = digest[0] ^ 0xff }
+    c.write(digest[0..seeding.kind.len()])?
+    stats
+}
+
+/// `--append`: only what comes after the `had` bytes the receiver has.
+priv fn send_rest(
+    mut c: Conn, mut w: FileWindow, had: u64, seeding: Seeding, mut out: TokenWriter, verify: bool,
+) -> DeltaStats needs { std.os.Libc } fails { Fault } {
+    let hasher = seeding.file_hasher()
+    let stats = DeltaStats {}
+    let done: u64 = 0
+    while done < w.size {
+        let to: u64 = std.num.min(done + LITERAL_HIGH, w.size)
+        if done < had { to = std.num.min(to, had) }
+        if done >= had || verify {
+            let data: [u8] = w.view(done, to)
+            hasher.update(data)
+            if done >= had { out.literal(mut c, data)?; stats.literal += to - done }
+        }
+        done = to
+        c.show_progress(done, w.size, false)
+    }
+    out.finish(mut c)?
+    let digest: [u8; 16] = hasher.digest()
     if w.damaged { digest[0] = digest[0] ^ 0xff }
     c.write(digest[0..seeding.kind.len()])?
     stats

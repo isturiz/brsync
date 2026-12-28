@@ -26,12 +26,13 @@ that brsync doesn't have is an error, never ignored.
 - `--delete` in all its variants, filters, backups, hard links, sparse files,
   devices, and owners matched by name
 - Snapshots with `--link-dest`, and lists of names with `--files-from`
+- Interrupted copies that go on: `--partial-dir`, `--append`
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
 Not there: ACLs and extended attributes (`-A`, `-X`), incremental recursion
-(the whole list is built before the first file moves), `--partial-dir`,
-per-directory filter files, and `-s`. Copies aren't atomic as a set, only file by file, as in rsync.
+(the whole list is built before the first file moves), per-directory filter
+files, and `-s`. Copies aren't atomic as a set, only file by file, as in rsync.
 
 ## Compared with rsync
 
@@ -59,15 +60,15 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 81 of them |
+| Long options, without the `--no-` forms | 143 | 93 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |
 | Program size, arm64 Linux | 0.7 MB | 1.1 MB |
 | Age | since 1996 | since December 2026 |
 
-Besides the gaps above, brsync has no `--append`, `--fuzzy`, `--chmod`,
-`--chown`, `--temp-dir`, `--delay-updates`, `--iconv` or batch mode. For data
+Besides the gaps above, brsync has no `--chmod`, `--chown`, `--iconv` or batch
+mode. For data
 that matters, use rsync.
 
 ## Install

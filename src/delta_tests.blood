@@ -51,12 +51,12 @@ priv fn rebuild(old: [u8], new: [u8], protocol: i32, zip: Zip, forward: bool) ->
     ask.flush()?
     let request: Vec<u8> = std.sys.Fs.read(wire)?
     let asked = Conn.over(request)
-    let sums = read_sums(mut asked, seeding.kind.len())?
+    let sums = read_sums(mut asked, seeding.kind.len(), false)?
 
     let answer = Conn.new(-1, wire_fd.borrow().raw_fd())
     let writer = TokenWriter.new(zip, 6)
     let source = FileWindow.new(new_fd.borrow().raw_fd(), new.len())
-    let stats = send_delta(mut answer, mut source, sums, seeding, mut writer, forward)?
+    let stats = send_delta(mut answer, mut source, sums, seeding, mut writer, forward, .Off)?
     answer.flush()?
     let reply: Vec<u8> = std.sys.Fs.read(wire)?
     let c = Conn.over(reply[request.len()..reply.len()])

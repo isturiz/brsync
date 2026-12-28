@@ -250,6 +250,51 @@ def files_from_flat(s, d): basic(s); write(f"{s}/#odd", "odd")
 @scenario("-a --files-from=NAMES --delete-excluded --exclude=b", files_from="sub/\n", itemize=False)
 def files_from_excluded(s, d): basic(s); write(f"{d}/sub/b"); write(f"{d}/kept")
 
+# What a run says about a file it started from somewhere else isn't compared: only what it leaves.
+@scenario("-a --no-whole-file --partial-dir=.part", protocols=True, itemize=False)
+def partial_dir(s, d):
+    delta(s, d); write(f"{s}/d/new", text(200_000, 8)); write(f"{d}/d/.part/new", text(200_000, 8)[:90_000]); write(f"{d}/.part/f", text(700_000, 2)[:9000])
+
+@scenario("-a --delete --partial-dir=.part", itemize=False)
+def partial_dir_survives_delete(s, d): basic(s); write(f"{d}/.part/other", "waiting"); write(f"{d}/gone")
+
+# Stock 3.5.0 fails when the directory is given with "..".
+@scenario("-a --no-whole-file --temp-dir=tmp", itemize=False)
+def temp_dir(s, d): delta(s, d); os.makedirs(f"{d}/tmp")
+
+@scenario("-ab --temp-dir=/dev/shm", itemize=False, linux=True)
+def temp_dir_elsewhere(s, d): delta(s, d); write(f"{s}/mode", "x", mode=0o751)
+
+@scenario("-aH --delay-updates --no-whole-file", protocols=True, itemize=False)
+def delay_updates(s, d): delta(s, d); write(f"{s}/d/x", "x"); os.link(f"{s}/d/x", f"{s}/d/y")
+
+@scenario("-ab --delay-updates --delete-after", itemize=False)
+def delay_updates_with_backup(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 9); write(f"{d}/extra")
+
+def grown(s, d):
+    whole = text(400_000, 12)
+    for n, had in (("half", whole[:200_000]), ("damaged", b"!" + whole[1:150_000]), ("same", whole), ("longer", whole + b"x"), ("empty", b""), ("tiny", whole[:10])):
+        write(f"{s}/{n}", whole, T0 + 5); write(f"{d}/{n}", had)
+    write(f"{s}/new", whole)
+
+@scenario("-a --append", protocols=True, itemize=False)
+def append(s, d): grown(s, d)
+
+@scenario("-a --append-verify", protocols=True, itemize=False)
+def append_verify(s, d): grown(s, d)
+
+@scenario("-az --append-verify", itemize=False)
+def append_verify_compressed(s, d): grown(s, d)
+
+# Stock refuses it before protocol 29, although only the receiver is concerned.
+@scenario("-a --fuzzy --no-whole-file", protocols=(29, 30, 31), itemize=False)
+def fuzzy(s, d):
+    write(f"{s}/report-2.txt", text(300_000, 20) + b"more", T0 + 1); write(f"{d}/report-1.txt", text(300_000, 20))
+    write(f"{s}/sub/renamed", text(50_000, 21)); write(f"{d}/sub/original", text(50_000, 21)); write(f"{s}/lonely", "x")
+
+@scenario("-a --preallocate", itemize=False, linux=True)
+def preallocate(s, d): basic(s); write(f"{d}/a.txt", "a longer old version", T0 - 1)
+
 @scenario("-a --mkpath --fsync")
 def mkpath(s, d): write(f"{s}/f", "f")
 mkpath.sources = lambda s: [f"{s}/f"]
@@ -561,6 +606,10 @@ def differences(want, got, itemize):
 
 # What openrsync does its own way, or fails at with stock rsync too.
 OPENRSYNC_DIFFERS = {
+    **dict.fromkeys(("partial_dir", "partial_dir_survives_delete", "temp_dir", "delay_updates", "delay_updates_with_backup",
+                     "append", "append_verify", "append_verify_compressed", "fuzzy"), "not checked: its versions of these differ or are missing"),
+    "link_dest": "links files whose mode differs", "link_dest_over_files": "the same", "link_dest_twice": "aborts",
+    "compare_dest": "copies links that are the same",
     "files_from": "reads names its own way", "files_from_recursive": "the same", "files_from_flat": "the same", "files_from_excluded": "the same",
     "relative_without_implied": "has no /./", "mkpath": "has no such option", "modify_window": "has no such option",
     "chosen_zlib_md5": "doesn't negotiate", "chosen_zlibx_xxh64": "doesn't negotiate", "chosen_zstd_md4": "doesn't negotiate",
@@ -583,8 +632,10 @@ def main():
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
+        if sc.get("linux") and sys.platform != "linux": continue
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
-        for protocol in [int(p) for p in ctx.protocols.split(",")] if sc["protocols"] and stock else [None]:
+        asked = [int(p) for p in ctx.protocols.split(",")]
+        for protocol in [p for p in asked if sc["protocols"] is True or p in sc["protocols"]] if sc["protocols"] and stock else [None]:
             for direction in ("push", "pull"):
                 # Before protocol 29 the two ends list different things, and openrsync always does.
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29

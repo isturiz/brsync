@@ -60,7 +60,9 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             totals.sent_size += e.size
             continue
         }
-        let sums: Sums = read_sums(mut c, seeding.kind.len())?
+        // Files asked for again are sent the ordinary way.
+        let append: Append = if phase > 0 { .Off } else if o.append is .Trust && c.protocol < 30 { .Verify } else { o.append }
+        let sums: Sums = read_sums(mut c, seeding.kind.len(), !(append is .Off))?
         let trouble: i32 = try {
             let dir = trees[e.root].parent(e.name)?
             let nofollow: i32 = if o.copy_links { 0 } else { std.os.o_nofollow() }
@@ -72,7 +74,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             write_item(mut c, item)?
             write_sum_head(mut c, sums)?
             let source = FileWindow.new(fd.borrow().raw_fd(), m.size.to_u64())
-            let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace)?
+            let stats = send_delta(mut c, mut source, sums, seeding, mut out, o.inplace, append)?
             if source.damaged {
                 c.io_error = c.io_error | IOERR_GENERAL
                 c.complain("read errors in \"${shown(e.name)}\"")?
