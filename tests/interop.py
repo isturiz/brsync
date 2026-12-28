@@ -703,6 +703,53 @@ def files_from_there_flat(s, d): basic(s); write(f"{s}/../names", "a.txt\0#x\0su
 @scenario("-a -s --files-from=:{W}/names", remote=True, itemize=False)
 def files_from_there_secluded(s, d): files_from_there(s, d)
 
+def privileged(s, d):
+    """Things that take root's powers to have. A user makes do with what they can."""
+    for n, mode in (("reg", 0o644), ("suid", 0o4755), ("own", 0o640), ("closed", 0o044), ("d/f", 0o600), ("shared/f", 0o644), ("tight/f", 0o644)): write(f"{s}/{n}", n, mode=mode)
+    os.chmod(f"{s}/shared", 0o1777); os.chmod(f"{s}/tight", 0o500 if os.geteuid() == 0 else 0o755); os.symlink("target/of link", f"{s}/link"); os.mkfifo(f"{s}/pipe")
+    if os.geteuid() != 0: os.chmod(f"{s}/closed", 0o444); return
+    os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3)); os.mknod(f"{s}/loop", 0o640 | stat.S_IFBLK, os.makedev(7, 300))
+    for n, u, g in (("own", 123, 45), ("suid", 5, 6), ("shared", 7, 8), ("link", 9, 9), ("null", 1, 2)): os.chown(f"{s}/{n}", u, g, follow_symlinks=False)
+    for n in ("null", "loop", "pipe"): os.utime(f"{s}/{n}", (T0, T0))
+    os.chmod(f"{s}/suid", 0o4755)
+
+@scenario("-a -M--fake-super", protocols=(29, 31), linux=True, xattrs=True)
+def fake_super_there(s, d): privileged(s, d)
+
+@scenario("-aH -M--fake-super --chown=77:88", linux=True, xattrs=True, itemize=False)
+def fake_super_owners(s, d): privileged(s, d); os.link(f"{s}/reg", f"{s}/z")
+
+# Without -o and -g, stock 3.5.0 writes down owners out of memory nobody has set.
+@scenario("-rltog -M--fake-super", linux=True, xattrs=True)
+def fake_super_without_modes(s, d): privileged(s, d)
+
+@scenario("-a --fake-super -M--fake-super", linux=True, xattrs=True)
+def fake_super_from_fake(s, d):
+    privileged(s, d); subprocess.run([shutil.which("rsync"), "-a", "-M--fake-super", f"{s}/", f"{s}/kept/"], check=True); settle(f"{s}/kept")
+    for n in ("reg", "link", "own"): os.setxattr(f"{d}/{n}", "user.rsync.%stat", b"100600 0,0 4:4") if write(f"{d}/{n}", "old") else None
+fake_super_from_fake.sources = lambda s: [f"{s}/kept/"]
+
+@scenario("-a --fake-super", linux=True, xattrs=True)
+def fake_super_restored(s, d): fake_super_from_fake(s, d)
+fake_super_restored.sources = lambda s: [f"{s}/kept/"]
+
+@scenario("-a -M--fake-super --delete", linux=True, xattrs=True)
+def fake_super_changes(s, d):
+    privileged(s, d); subprocess.run([shutil.which("rsync"), "-a", "-M--fake-super", f"{s}/", f"{d}/"], check=True)
+    os.chmod(f"{s}/reg", 0o600); os.chmod(f"{s}/suid", 0o755); os.unlink(f"{s}/link"); os.symlink("elsewhere", f"{s}/link"); os.unlink(f"{s}/pipe"); write(f"{s}/pipe", "a file"); os.unlink(f"{s}/own"); os.mkfifo(f"{s}/own"); shutil.rmtree(f"{s}/d"); write(f"{s}/d", "x")
+    if os.geteuid() == 0: os.chown(f"{s}/reg", 50, 51); os.unlink(f"{s}/null"); os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 5)); os.utime(f"{s}/null", (T0, T0))
+
+@scenario("-aX -M--fake-super", protocols=(30, 31), linux=True, xattrs=True)
+def fake_super_xattrs(s, d):
+    privileged(s, d); os.setxattr(f"{s}/reg", "user.k", b"v" * 99); os.setxattr(f"{s}/reg", "user.rsync.odd", b"4")
+
+@scenario("-aXX", linux=True, xattrs=True, itemize=False)
+def fake_super_copied_whole(s, d): fake_super_from_fake(s, d)
+fake_super_copied_whole.sources = lambda s: [f"{s}/kept/"]
+
+@scenario("-aA -M--fake-super", protocols=(30, 31), linux=True, xattrs=True)
+def fake_super_acls(s, d): guarded(s, d)
+
 def foreign_names(s, d, charset="utf-8"):
     """Names that sort differently, or don't exist, in another character set."""
     n = lambda x: os.fsencode(s) + b"/" + x.encode(charset)
@@ -973,10 +1020,11 @@ def told_rules(s, d): screened(s, d)
 @told(DEBUG_FILTER + ["--filter=S *.txt", "--filter=R *.o", "--filter=: .r", "--filter=-! */"])
 def told_rules_per_directory(s, d): screened(s, d)
 
-@told(DEBUG_FILTER + ["-C"])
+# In a local copy, the receiving half of a stock rsync knows where its rules came from.
+@told(DEBUG_FILTER + ["-C"], no_local=True)
 def told_rules_of_cvs(s, d): screened(s, d)
 
-@told(DEBUG_FILTER + ["--exclude-from=NAMES"], files_from="*.o\n# a comment\n/d/k\nd/obj/***\n")
+@told(DEBUG_FILTER + ["--exclude-from=NAMES"], no_local=True, files_from="*.o\n# a comment\n/d/k\nd/obj/***\n")
 def told_rules_from_file(s, d): screened(s, d)
 
 @told("-avv --delete --exclude=*.o --exclude=**/obj")
@@ -1117,7 +1165,7 @@ def snapshot(root, opts):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
                 if st.st_nlink > 1: rec.append(("links", inodes.setdefault(st.st_ino, os.path.relpath(p, os.fsencode(root)))))
-            if opts.get("xattrs") and not stat.S_ISLNK(st.st_mode): rec.append(tuple((n, hashlib.md5(os.getxattr(p, n)).hexdigest()) for n in sorted(os.listxattr(p))))
+            if opts.get("xattrs") and not stat.S_ISLNK(st.st_mode): rec.append(tuple((n, os.getxattr(p, n)) if n.startswith("user.rsync.%") else (n, hashlib.md5(os.getxattr(p, n)).hexdigest()) for n in sorted(os.listxattr(p))))
             if stat.S_ISLNK(st.st_mode): rec.append(os.readlink(p))
             if kind in (stat.S_IFCHR, stat.S_IFBLK): rec.append(st.st_rdev)
             out[os.path.relpath(p, os.fsencode(root))] = tuple(rec)
@@ -1150,7 +1198,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     elif direction == "push": target = "h:" + target
     elif direction == "pull": sources = ["h:" + x for x in sources]
     else: remote = [f"--rsync-path={server}"] if server != client else []
-    if direction == "push" and getattr(fn, "local", None): sources = [p for x in sources for p in sorted(glob.glob(x))]
+    if direction != "pull" and getattr(fn, "local", None): sources = [p for x in sources for p in sorted(glob.glob(x))]
     if "files_from" in sc:
         with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
     argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize and not sc.get("told") else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
@@ -1196,6 +1244,10 @@ read only = no
 path = {work}
 read only = no
 charset = iso-8859-1
+[faked]
+path = {work}
+read only = no
+fake super = yes
 [munged]
 path = {work}
 read only = no
@@ -1323,6 +1375,12 @@ def daemon_checks(ours, ref, ctx):
             check(f"munged module {program} {server}", codes == (0, 0) and links == ["/rsyncd-munged/a.txt", "a.txt"], (codes, links))
         shutil.rmtree(w); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
         if sys.platform == "linux":
+            privileged(f"{w}/own", None); seen = {}
+            for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                shutil.rmtree(f"{w}/there", ignore_errors=True); subprocess.run(["chmod", "-R", "u+rwx", f"{w}/here"], stderr=subprocess.DEVNULL); shutil.rmtree(f"{w}/here", ignore_errors=True); url = f"rsync://127.0.0.1:{ports[server]}/faked/there/"
+                codes = go(program, "-a", f"{w}/own/", url)[0], go(program, "-a", url, f"{w}/here/")[0]
+                seen[program, server] = codes, snapshot(f"{w}/there", dict(check_times=False, xattrs=True)), snapshot(f"{w}/here", dict(check_times=False))
+            for who, what in seen.items(): check(f"module that fakes root {who}", what == seen[ref, ref] and len(what[2]) > 9, f"{what}, not {seen[ref, ref]}")
             foreign_names(f"{w}/names", None); seen = {}
             for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
                 shutil.rmtree(f"{w}/there", ignore_errors=True); shutil.rmtree(f"{w}/here", ignore_errors=True); url = f"rsync://127.0.0.1:{ports[server]}"
@@ -1413,12 +1471,14 @@ def main():
                 itemize = sc["itemize"] and stock and (protocol or 31) >= 29
                 want = run(sc, ref, ref, direction, protocol, ctx, itemize)
                 pairs = [("ours->stock", ours, ref), ("stock->ours", ref, ours)] + ([("ours->ours", ours, ours)] if direction == "push" or sc.get("remote") else [])
+                if direction == "push" and protocol in (None, 31) and not sc.get("remote") and not sc.get("no_local"): pairs.append(("local", ours, ours))
                 for label, client, server in pairs:
-                    got = run(sc, client, server, direction, protocol, ctx, itemize)
+                    if label == "local": want = run(sc, ref, ref, "local", protocol, ctx, itemize)
+                    got = run(sc, client, server, "local" if label == "local" else direction, protocol, ctx, itemize)
                     bad = differences(want, got, itemize)
                     if not bad: passed += 1; continue
                     failed += 1
-                    print(f"FAIL {sc['name']} {direction} {label} protocol={protocol or 'newest'}")
+                    print(f"FAIL {sc["name"]} {direction} {label} protocol={protocol or 'newest'}")
                     for b in bad[:6]: print("   ", b)
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))

@@ -1,0 +1,28 @@
+namespace brsync
+
+test "a plain file stands for what only root could make" {
+    provide { std.sys.Host, std.os.Libc, Posix, XattrSys } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text(tmp.join("plain")?, "x")?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        let blank = Meta { mode: 0, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 }
+        make_stand_in(t.root_dir(), b"link", Meta { mode: S_IFLNK | 0o777, uid: 9, gid: 8, ..blank }, b"some/where")?
+        make_stand_in(t.root_dir(), b"disk", Meta { mode: S_IFBLK | 0o4640, rdev: make_dev(7, 200), ..blank }, b"")?
+        assert t.stat(b"link")? is .Some(real) && is_reg(real.mode)
+        assert t.stat_as(b"link", true)? is .Some(l) && l.mode == S_IFLNK | 0o777 && l.uid == 9 && l.gid == 8
+        assert read_link_as(t.root_dir(), b"link", true)? == b"some/where".to_vec()
+        assert t.stat_as(b"disk", true)? is .Some(d) && d.mode == S_IFBLK | 0o4640 && dev_major(d.rdev) == 7 && dev_minor(d.rdev) == 200
+
+        change_apparent(t.root_dir(), b"plain", .Some(0o4050), .Some(1234), .None)?
+        assert t.stat(b"plain")? is .Some(p) && p.mode == S_IFREG | 0o650 && p.uid != 1234
+        assert t.stat_as(b"plain", true)? is .Some(q) && q.mode == S_IFREG | 0o4050 && q.uid == 1234
+        // Once there's nothing to pretend, nothing is written.
+        let there: Meta = t.stat(b"plain")? ?? blank
+        change_apparent(t.root_dir(), b"plain", .Some(0o640), .Some(there.uid), .Some(there.gid))?
+        let fd: std.os.Fd = t.root_dir().open_at_bytes(b"plain", O_RDONLY, 0)?
+        defer std.os.close(move fd) ?? ()
+        for x in read_xattrs(fd.borrow().raw_fd(), Reach { root: true, all: true })? { assert !starts_with(x.name, b"user.rsync.") }
+    }
+}

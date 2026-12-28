@@ -22,10 +22,10 @@ test "the server's command line parses back" {
     provide { std.os.Libc, Posix } {
         let o = parsed("-aHnz --delete --size-only --max-size=1K a b")?
         let args = o.server_args(true)
-        assert joined(args) == "--server -nlHogDtprze.LfxCv --size-only --delete --max-size=1024"
+        assert joined(args) == "--server -nlHogDtprze.LsfxCv --size-only --delete --max-size=1024"
         let s = Options.parse(args)?
         assert s.server && !s.sender && s.hard_links && s.dry_run && s.compress && s.delete is .Default
-        assert s.client_info == b".LfxCv".to_vec()
+        assert s.client_info == b".LsfxCv".to_vec()
         assert joined(o.server_args(false)).starts_with("--server --sender ")
     }
 }
@@ -51,7 +51,7 @@ test "the other side hears what it has to tell" {
         let pull = joined(parsed("-a --info=skip2,remove h:a b")?.server_args(false))
         assert pull.contains("--info=REMOVE") && !pull.contains("SKIP")
         assert joined(parsed("-a --info=name a h:b")?.server_args(true)).contains("--log-format=X --info=NAME")
-        assert joined(parsed("-av a h:b")?.server_args(true)) == "--server -vlogDtpre.LfxCv"
+        assert joined(parsed("-av a h:b")?.server_args(true)) == "--server -vlogDtpre.LsfxCv"
         assert joined(parsed("-aii a h:b")?.server_args(true)).contains("--log-format=%i%I")
     }
 }

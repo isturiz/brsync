@@ -1,0 +1,108 @@
+/// `--fake-super`: what only root may give a file is written down in an attribute of it instead.
+/// Symlinks, devices, pipes and sockets are kept as plain files that say what they stand for.
+namespace brsync
+
+/// Where stock rsync keeps it too. A Mac has no `user.` before its attributes.
+priv fn stat_name() -> str { if std.os.linux() { "user.rsync.%stat" } else { "rsync.%stat" } }
+
+/// The mode a file gets for real. Its owner can always use it, and nothing in it is privileged.
+pub fn real_mode(mode: u32) -> u32 {
+    if is_dir(mode) { S_IFDIR | (mode & 0o777) | 0o700 } else { S_IFREG | (mode & 0o777) | 0o600 }
+}
+
+/// What the open file `fd`, really `m`, stands for.
+pub fn apparent(fd: i32, m: Meta) -> Meta needs { XattrSys } {
+    let text: Vec<u8> = try { get_value(fd, stat_name())? } catch { std.os.Errno { .. } => return m }
+    // "100644 0,0 1234:55": the mode in octal, major and minor, owner and group.
+    let n: Vec<u64> = []
+    let digits: bool = false
+    for i in 0..text.len() {
+        if text[i] < '0' || text[i] > '9' { digits = false; continue }
+        if !digits { n.push(0); digits = true }
+        n[n.len() - 1] = n[n.len() - 1].wrapping_mul(if n.len() == 1 { 8 } else { 10 }).wrapping_add((text[i] - '0').to_u64())
+    }
+    if n.len() != 5 || n.find_index({ x => x > 0xffff_ffff }).is_some() { return m }
+    let out: Meta = m
+    // Only what is really a directory can stand for one.
+    if is_dir(n[0].to_u32()) != is_dir(m.mode) { return m }
+    out.mode = n[0].to_u32()
+    out.rdev = make_dev(n[1].to_u32(), n[2].to_u32())
+    out.uid = n[3].to_u32()
+    out.gid = n[4].to_u32()
+    out
+}
+
+/// Makes the open file `fd` stand for `wanted`. When it really is that, there's nothing to write.
+pub fn set_apparent(fd: i32, wanted: Meta) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
+    let m = Meta.of_open(fd)?
+    let mode: u32 = real_mode(wanted.mode)
+    if m.mode != mode { set_open_mode(fd, mode)? }
+    let numbered: bool = is_device(wanted.mode)
+    if wanted.mode == mode && wanted.uid == m.uid && wanted.gid == m.gid {
+        // It may not have been there.
+        return set_value(fd, stat_name(), .None) ?? ()
+    }
+    let (major, minor) = if numbered { (dev_major(wanted.rdev), dev_minor(wanted.rdev)) } else { (0u32, 0u32) }
+    set_value(fd, stat_name(), .Some(std.bytes.of_str("${octal(wanted.mode)} $major,$minor ${wanted.uid}:${wanted.gid}")))?
+}
+
+priv fn octal(x: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let shift: u32 = 30
+    loop {
+        let digit: u32 = (x >> shift) & 7
+        if digit != 0 || out.len() > 0 || shift == 0 { out.push_byte(48 + digit.to_u8()) }
+        if shift == 0 { break }
+        shift -= 3
+    }
+    out.to_str() ?? ""
+}
+
+/// Opens what's at `path` to look at its attributes.
+priv fn open_to_look(mut tree: Tree, path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let at_root: bool = std.bytes.eq(path, b".")
+    let dir = if at_root { tree.root_dir() } else { tree.parent(path)? }
+    dir.open_at_bytes(if at_root { b".".to_vec() } else { leaf_of(path).to_vec() }, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+}
+
+/// What is at `path`, or with `fake` what it stands for.
+pub fn Tree.stat_as(mut t: Tree, path: [u8], fake: bool) -> Option<Meta> needs { std.os.Libc, XattrSys } fails { std.os.Errno } {
+    let found: Option<Meta> = t.stat(path)?
+    if !fake { return found }
+    let .Some(m) = found else { return .None }
+    if !is_reg(m.mode) && !is_dir(m.mode) { return found }
+    let fd: std.os.Fd = try { open_to_look(mut t, path)? } catch { std.os.Errno { .. } => return found }
+    defer std.os.close(move fd) ?? ()
+    .Some(apparent(fd.borrow().raw_fd(), m))
+}
+
+/// Where the symlink `name` leads, or with `fake` the file that stands for one.
+pub fn read_link_as(dir: std.os.BorrowedDirFd, name: [u8], fake: bool) -> Vec<u8> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if fake && is_reg(Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?).mode) {
+        let fd: std.os.Fd = dir.open_at_bytes(name, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+        defer std.os.close(move fd) ?? ()
+        let out: Vec<u8> = std.Vec.filled(4096, 0u8)
+        out.truncate(fd.read(mut out)?)
+        return out
+    }
+    read_link(dir, name)?
+}
+
+/// Makes a file that stands for a symlink, device, pipe or socket.
+pub fn make_stand_in(dir: std.os.BorrowedDirFd, name: [u8], wanted: Meta, target: [u8]) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
+    let fd: std.os.Fd = dir.open_at_bytes(name, O_WRONLY | create_new_flags() | cloexec_flag() | std.os.o_nofollow(), 0o600)?
+    defer std.os.close(move fd) ?? ()
+    let done: u64 = 0
+    while done < target.len() { done += fd.pwrite(target[done..target.len()], done)? }
+    set_apparent(fd.borrow().raw_fd(), wanted)?
+}
+
+/// Changes parts of what the file `name` stands for.
+pub fn change_apparent(dir: std.os.BorrowedDirFd, name: [u8], mode: Option<u32>, uid: Option<u32>, gid: Option<u32>) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
+    let fd: std.os.Fd = dir.open_at_bytes(name, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+    defer std.os.close(move fd) ?? ()
+    let raw: i32 = fd.borrow().raw_fd()
+    let m: Meta = apparent(raw, Meta.of_open(raw)?)
+    if mode is .Some(bits) { m.mode = (m.mode & S_IFMT) | (bits & 0o7777) }
+    set_apparent(raw, Meta { uid: uid ?? m.uid, gid: gid ?? m.gid, ..m })?
+}

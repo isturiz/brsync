@@ -343,7 +343,8 @@ pub fn log_item(mut c: Conn, o: Options, e: Entry, item: Item, arrow: u8) needs 
     // A dry run only imagines its transfers: there's nothing to keep a record of.
     let kept: bool = c.log.file_fd >= 0 && (if o.itemize { real } else { notable }) && !(o.dry_run && item.flags & ITEM_TRANSFER != 0)
     if !wanted && !kept { return }
-    let code: str = item_code(e, item.flags, o, arrow)
+    // Files leave, unless they stay here.
+    let code: str = item_code(e, item.flags, o, if o.local { '>' } else { arrow })
     let op: str = if arrow == '<' { "send" } else { "recv" }
     let other: Vec<u8> = if item.flags & ITEM_NAME_FOLLOWS != 0 { item.other_name.clone() } else { Vec.new() }
     if wanted {

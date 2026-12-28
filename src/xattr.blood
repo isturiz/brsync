@@ -23,6 +23,21 @@ priv const SHORT: u64 = 32
 priv const VALUE_MAX: u64 = 16777216
 priv const LIST_MAX: u64 = 65536
 
+/// Which attributes a process handles.
+@derive(Copy)
+pub struct Reach {
+    /// The ones only root can set, too.
+    pub root: bool
+    /// Those are kept under other names, for `--fake-super`.
+    pub fake: bool = false
+    /// `-XX`: the ones where rsync writes things down for itself, too.
+    pub all: bool = false
+}
+
+/// What rsync's own attributes start with, and what goes before the names that `fake` replaces.
+priv const OWN: str = "user.rsync.%"
+priv const REPLACED: str = "user.rsync."
+
 pub struct Xattr {
     pub name: Vec<u8>
     pub len: u64
@@ -45,7 +60,7 @@ pub struct XattrStore {
 pub fn XattrStore.new() -> XattrStore { XattrStore { lists: Vec.new(), known: Map.new(), sent: Map.new() } }
 
 /// Files up here the list of attributes of an open file. Sorted by name, as the wire has it.
-pub fn read_xattrs(fd: i32) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errno } {
+pub fn read_xattrs(fd: i32, reach: Reach) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errno } {
     let names: Vec<u8> = std.Vec.filled(LIST_MAX, 0u8)
     let len: i64 = try {
         if std.os.linux() { XattrSys.list_linux(fd, mut names)? } else { XattrSys.list_macos(fd, mut names, 0)? }
@@ -61,7 +76,11 @@ pub fn read_xattrs(fd: i32) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errn
         at = end + 1
         let name: Vec<u8> = if std.os.linux() { local.clone() } else { join_bytes(b"user.", local) }
         // Those are the system's own, such as ACLs.
-        if starts_with(name, b"system.") { continue }
+        if starts_with(name, b"system.") || (starts_with(name, OWN) && (reach.fake || !reach.all)) { continue }
+        if reach.fake {
+            if !starts_with(name, b"user.") { continue }
+            if starts_with(name, REPLACED) { name = name[REPLACED.len()..name.len()].to_vec() }
+        }
         let value: Vec<u8> = get_value(fd, local)?
         out.push(Xattr { name, len: value.len(), value, full: true })
     }
@@ -147,19 +166,20 @@ pub fn XattrStore.read(mut s: XattrStore, mut c: Conn) -> u64 needs { std.os.Lib
 
 /// Whether this process may have attribute `name` on its files. Only root can set the ones
 /// outside `user.`.
-priv fn is_ours(name: [u8], root: bool) -> bool {
+priv fn is_ours(name: [u8], reach: Reach) -> bool {
+    if starts_with(name, OWN) { return reach.all && !reach.fake }
     if starts_with(name, b"user.") { return true }
-    std.os.linux() && root && !starts_with(name, b"system.")
+    (std.os.linux() || reach.fake) && reach.root && !starts_with(name, b"system.")
 }
 
 /// What `there` lacks of list `at`. `.None` when nothing differs, or else the numbers of the long
 /// values to ask for, counting from one.
-pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, root: bool) -> Option<Vec<u64>> {
+pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, reach: Reach) -> Option<Vec<u64>> {
     let ask: Vec<u64> = []
     let differs: bool = false
     let matched: u64 = 0
     for i in 0..s.lists[at].len() {
-        if !is_ours(s.lists[at][i].name, root) { continue }
+        if !is_ours(s.lists[at][i].name, reach) { continue }
         let same: bool = false
         for y in there {
             if y.name != s.lists[at][i].name { continue }
@@ -179,15 +199,16 @@ pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, root: b
         }
     }
     let ours: u64 = 0
-    for y in there { if is_ours(y.name, root) { ours += 1 } }
+    for y in there { if is_ours(y.name, reach) { ours += 1 } }
     if differs || matched != ours { .Some(ask) } else { .None }
 }
 
-/// Makes the attributes of an open file those of list `at`.
-pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, root: bool) needs { XattrSys } fails { std.os.Errno } {
-    let there: Vec<Xattr> = read_xattrs(fd)?
+/// Makes the attributes of an open file those of list `at`. Fails at the end if some couldn't be.
+pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, reach: Reach) needs { XattrSys } fails { std.os.Errno } {
+    let there: Vec<Xattr> = read_xattrs(fd, reach)?
+    let trouble: i32 = 0
     for x in s.lists[at] {
-        if !is_ours(x.name, root) { continue }
+        if !is_ours(x.name, reach) { continue }
         let same: bool = false
         for y in there {
             if y.name == x.name && y.len == x.len { same = if x.full { y.value == x.value } else { std.bytes.eq(digest_of(.Md5, y.value), x.value) } }
@@ -195,19 +216,20 @@ pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, root: bool) needs { Xat
         if same { continue }
         // A long value that was asked for and never came.
         if !x.full { fail std.os.Errno { code: std.os.EIO } }
-        provide { std.mem.Arena } {
-            let name = c_name(local_name(x.name))?
-            let _ = if std.os.linux() { XattrSys.set_linux(fd, name, x.value, 0)? } else { XattrSys.set_macos(fd, name, x.value, 0, 0)? }
+        try { set_value(fd, local_name(x.name, reach.fake), .Some(x.value.clone()))? } catch {
+            // Without the right to it, the file has to be opened up first, and then all of this repeated.
+            std.os.Errno { code } => { if code == std.os.EACCES { fail std.os.Errno { code } }; trouble = code },
         }
     }
     for y in there {
-        if !is_ours(y.name, root) || s.lists[at].find_index({ x => x.name == y.name }).is_some() { continue }
+        if !is_ours(y.name, reach) || s.lists[at].find_index({ x => x.name == y.name }).is_some() { continue }
         provide { std.mem.Arena } {
-            let name = c_name(local_name(y.name))?
+            let name = c_name(local_name(y.name, reach.fake))?
             // A Mac keeps some to itself, and says so in many ways.
             let _ = if std.os.linux() { XattrSys.remove_linux(fd, name)? } else { XattrSys.remove_macos(fd, name, 0) ?? 0 }
         }
     }
+    if trouble != 0 { fail std.os.Errno { code: trouble } }
 }
 
 /// Sets one attribute of an open file, or removes it.
@@ -222,7 +244,24 @@ pub fn set_value(fd: i32, name: [u8], value: Option<Vec<u8>>) needs { XattrSys }
     }
 }
 
-priv fn local_name(name: [u8]) -> [u8] { if std.os.linux() { name } else { name[5..name.len()] } }
+priv fn local_name(name: [u8], fake: bool) -> Vec<u8> {
+    let here: Vec<u8> = if fake && !starts_with(name, b"user.") { join_bytes(REPLACED, name) } else { name.to_vec() }
+    if std.os.linux() { here } else { here[5..here.len()].to_vec() }
+}
+
+/// Copies every attribute of one open file to another. The ones that can't be copied are left out:
+/// the file systems may not allow the same.
+pub fn copy_attributes(from: i32, to: i32) needs { XattrSys } {
+    let names: Vec<u8> = std.Vec.filled(LIST_MAX, 0u8)
+    let len: i64 = try { if std.os.linux() { XattrSys.list_linux(from, mut names)? } else { XattrSys.list_macos(from, mut names, 0)? } } catch { std.os.Errno { .. } => return }
+    let at: u64 = 0
+    while at < len.to_u64() {
+        let end: u64 = std.bytes.find_byte(names, at, len.to_u64(), 0)
+        let name: Vec<u8> = names[at..end].to_vec()
+        at = end + 1
+        try { set_value(to, name, .Some(get_value(from, name)?))? } catch { std.os.Errno { .. } => {} }
+    }
+}
 
 /// The numbers of the values a receiver asks for, each as the distance from the one before.
 pub fn XattrStore.write_wants(mut s: XattrStore, mut c: Conn, at: u64, wants: Vec<u64>) needs { std.os.Libc } fails { Fault } {

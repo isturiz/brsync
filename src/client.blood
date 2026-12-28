@@ -234,12 +234,19 @@ pub fn run_client(mut o: Options) -> u8
         if sending { far_paths.push(path.clone()) } else { far_paths = paths.clone() }
     } else {
         // Both ends are here: the other one is another copy of this program.
+        o.local = true
         let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
         argv.push(if o.remote_path.is_empty() { std.bytes.of_str(me) } else { o.remote_path.clone() })
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
         if dest is .Local { path } { far_paths.push(path.clone()) }
     }
     let args: Vec<Vec<u8>> = o.server_args(sending)
+    if !(far is .Shell) {
+        // Before the ones meant for the other side alone, which have the last word.
+        args.truncate(args.len() - o.remote_args.len())
+        args.append_move(o.local_args())
+        for a in o.remote_args { args.push(a.clone()) }
+    }
     // --debug is for this side alone, and here this side is both.
     if !(far is .Shell) && !o.debug_words.is_empty() { args.push(std.bytes.of_str("--debug=${std.text.join(o.debug_words, ",")}")) }
     let hidden: Vec<Vec<u8>> = if o.secluded ?? false { split_secluded(mut args) } else { Vec.new() }

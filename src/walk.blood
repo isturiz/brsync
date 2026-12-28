@@ -263,7 +263,12 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
             let above: Vec<u8> = s.name[0..at].to_vec()
-            let m: Meta = try { Meta.from_stat(tree.dir(above)?.fstatat_bytes(b".", 0)?) } catch { std.os.Errno { .. } => continue }
+            let m: Meta = try {
+                let fd: std.os.Fd = tree.dir(above)?.open_at_bytes(b".", O_RDONLY | cloexec_flag(), 0)?
+                defer std.os.close(move fd) ?? ()
+                let found = Meta.from_stat(fd.fstat()?)
+                if o.fakes() { apparent(fd.borrow().raw_fd(), found) } else { found }
+            } catch { std.os.Errno { .. } => continue }
             let e = Entry.new(move above, m)
             e.root = index
             e.implied = true
@@ -340,14 +345,14 @@ priv fn most_links() -> u32 { if std.os.macos() { 32 } else { 40 } }
 /// What is at `path`, or behind it if it's a symlink the options say to follow. `links` counts
 /// the ones followed, so it grows when `.None` means a symlink that leads nowhere.
 priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path: [u8], mut links: u32) -> Option<Meta>
-    needs { std.os.Libc, Posix } fails { std.os.Errno, Fault }
+    needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno, Fault }
 {
     let _ = w.io_error
-    let .Some(m) = tree.stat(path)? else { return .None }
+    let .Some(m) = tree.stat_as(path, o.fakes())? else { return .None }
     if !is_link(m.mode) || !o.follows_links() { return .Some(if o.copy_devices { as_file(mut tree, path, m) } else { m }) }
     let follow: bool = o.copy_links
     if !follow && o.copy_unsafe_links {
-        let target: Vec<u8> = read_link(tree.parent(path)?, leaf_of(path))?
+        let target: Vec<u8> = read_link_as(tree.parent(path)?, leaf_of(path), o.fakes())?
         follow = is_unsafe_link(path, target)
         if follow && o.info.symsafe > 0 { c.inform("copying unsafe symlink \"${shown(path)}\" -> \"${shown(target)}\"")? }
     }
@@ -391,7 +396,7 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
     // What the options leave out is listed all the same: the receiver skips it and says so.
     if is_link(m.mode) && o.links {
         try {
-            e.target = read_link(tree.parent(path)?, leaf_of(path))?
+            e.target = read_link_as(tree.parent(path)?, leaf_of(path), o.fakes())?
             if o.munge_links && e.target.len() > MUNGED.len() && std.bytes.eq(e.target[0..MUNGED.len()], MUNGED) { e.target = e.target[MUNGED.len()..e.target.len()].to_vec() }
         } catch {
             std.os.Errno { code } => {
@@ -409,16 +414,18 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         w.groups.insert(key, group)
         e.hard = .Some(group)
     }
-    if (o.xattrs || o.acls) && (is_reg(m.mode) || is_dir(m.mode)) {
+    // With --fake-super anything may be a plain file underneath.
+    let plain: bool = is_reg(m.mode) || is_dir(m.mode) || (o.fakes() && (tree.stat(path) ?? .None) is .Some(real) && is_reg(real.mode))
+    if (o.xattrs || o.acls) && plain {
         try {
             let dir = if std.bytes.eq(path, b".") { tree.root_dir() } else { tree.parent(path)? }
             let leaf: Vec<u8> = if std.bytes.eq(path, b".") { b".".to_vec() } else { leaf_of(path).to_vec() }
             let fd: std.os.Fd = dir.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
             defer std.os.close(move fd) ?? ()
             let raw: i32 = fd.borrow().raw_fd()
-            if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(raw)?)) }
+            if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(raw, o.reach(Posix.geteuid() == 0))?)) }
             if o.acls {
-                let AclPair { access, default } = read_acls(raw, m.mode)?
+                let AclPair { access, default } = read_acls(raw, m.mode, o.fakes())?
                 e.acls = .Some((w.extras.acls.access.add(move access), w.extras.acls.default.add(move default)))
             }
         } catch {

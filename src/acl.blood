@@ -109,7 +109,12 @@ priv const NO_DATA: i32 = 61
 @derive(Eq)
 pub struct AclPair { pub access: Acl, pub default: Acl }
 
-pub fn read_acls(fd: i32, mode: u32) -> AclPair needs { XattrSys } fails { std.os.Errno } {
+pub fn read_acls(fd: i32, mode: u32, fake: bool) -> AclPair needs { XattrSys } fails { std.os.Errno } {
+    if fake {
+        let access: Acl = read_noted(fd, "%aacl")
+        access.strip(mode)
+        return AclPair { access, default: if is_dir(mode) { read_noted(fd, "%dacl") } else { Acl.empty() } }
+    }
     let access: Acl = read_one(fd, ACCESS)?
     access.strip(mode)
     AclPair { access, default: if is_dir(mode) { read_one(fd, DEFAULT)? } else { Acl.empty() } }
@@ -139,6 +144,58 @@ pub fn set_acls(fd: i32, mode: u32, pair: AclPair) needs { Posix, XattrSys } fai
 priv fn set_one(fd: i32, name: str, value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
     try { set_value(fd, name, value)? } catch {
         std.os.Errno { code } => if value.is_some() || (code != NO_DATA && code != std.os.ENOTSUP) { fail std.os.Errno { code } },
+    }
+}
+
+/// Where `--fake-super` writes lists down, and what it writes for permissions a list doesn't have.
+priv fn noted_name(which: str) -> str { if std.os.linux() { "user.rsync.$which" } else { "rsync.$which" } }
+priv const NOTED_NONE: u32 = 0x80
+priv const NOTED_USER: u32 = 0x8000_0000
+
+/// Four words with the permissions of the owner, the group, the mask and others. Then an id and
+/// the permissions for each name.
+priv fn read_noted(fd: i32, which: str) -> Acl needs { XattrSys } {
+    let a = Acl.empty()
+    let raw: Vec<u8> = get_value(fd, noted_name(which)) ?? return a
+    if raw.len() < 16 || raw.len() % 8 != 0 { return a }
+    a.user = noted_perms(raw, 0)
+    a.group = noted_perms(raw, 4)
+    a.mask = noted_perms(raw, 8)
+    a.other = noted_perms(raw, 12)
+    for k in 2..raw.len() / 8 {
+        let word: u32 = std.bytes.load_u32_le(raw, k * 8 + 4)
+        a.names.push(AclName { id: std.bytes.load_u32_le(raw, k * 8), user: word & NOTED_USER != 0, perms: (word & 7).to_u8() })
+    }
+    a.sort()
+    a
+}
+
+priv fn noted_perms(raw: [u8], at: u64) -> Option<u8> {
+    let word: u32 = std.bytes.load_u32_le(raw, at)
+    if word > 7 { .None } else { .Some(word.to_u8()) }
+}
+
+priv fn write_noted(fd: i32, which: str, user: Option<u8>, group: Option<u8>, mask: Option<u8>, other: Option<u8>, names: Vec<AclName>) needs { XattrSys } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for p in [user, group, mask, other] { out.push_u32_le(if p is .Some(bits) { bits.to_u32() } else { NOTED_NONE }) }
+    for n in names {
+        out.push_u32_le(n.id)
+        out.push_u32_le(n.perms.to_u32() | (if n.user { NOTED_USER } else { 0 }))
+    }
+    set_value(fd, noted_name(which), .Some(out.into_vec()))?
+}
+
+/// The counterpart of [[set_acls]] for `--fake-super`. The mode isn't set here.
+pub fn note_acls(fd: i32, mode: u32, pair: AclPair) needs { XattrSys } fails { std.os.Errno } {
+    let a: Acl = pair.access
+    let group: u8 = ((mode >> 3) & 7).to_u8()
+    if a.names.is_empty() && a.mask.is_none() { set_value(fd, noted_name("%aacl"), .None) ?? () } else {
+        write_noted(fd, "%aacl", .None, a.group, .Some(a.mask ?? group), .None, a.names)?
+    }
+    if !is_dir(mode) { return }
+    let d: Acl = pair.default
+    if d.is_empty() { set_value(fd, noted_name("%dacl"), .None) ?? () } else {
+        write_noted(fd, "%dacl", .Some(d.user ?? 7), .Some(d.group ?? 0), d.mask, .Some(d.other ?? 0), d.names)?
     }
 }
 

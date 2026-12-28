@@ -43,6 +43,8 @@ that brsync doesn't have is an error, never ignored.
 - Arguments that the remote shell never sees (`-s`)
 - Paths on the command line that nobody else can redirect: symlinks of other
   users aren't followed there, as in rsync 3.5
+- Backups that keep owners, devices and ACLs without being root
+  (`--fake-super`), written down as rsync does
 - Copying as another user, on this side only (`--copy-as`)
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
@@ -76,7 +78,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 137 of them |
+| Long options, without the `--no-` forms | 143 | 138 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |

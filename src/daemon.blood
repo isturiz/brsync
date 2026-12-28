@@ -207,6 +207,8 @@ pub struct Module {
     pub chroot: Option<bool>
     /// The character set of the names here. Without one there's no `--iconv`.
     pub charset: Vec<u8>
+    /// Write down what only root may give, as with `--fake-super`.
+    pub fake_super: bool
 }
 
 pub struct DaemonConfig {
@@ -225,7 +227,7 @@ pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
     let defaults = Module {
         name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
         users: Vec.new(), secrets: Vec.new(), rules: Filter.new(),
-        user: "nobody", group: "", munge: .None, chroot: .None, charset: Vec.new(),
+        user: "nobody", group: "", munge: .None, chroot: .None, charset: Vec.new(), fake_super: false,
     }
     let number: u64 = 0
     for raw in text.lines() {
@@ -276,6 +278,7 @@ priv fn set_module(mut m: Module, key: str, value: str) -> bool {
         "gid" => m.group = value.clone(),
         "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
         "charset" => m.charset = std.bytes.of_str(value),
+        "fakesuper" => m.fake_super = yes(value),
         "mungesymlinks" => m.munge = .Some(yes(value)),
         // It never leaves the module's directory anyway, whatever symlinks there are.
         "usechroot" => m.chroot = if value == "unset" { .None } else { .Some(yes(value)) },
@@ -415,6 +418,7 @@ priv fn serve_connection(config: DaemonConfig) -> u8
     }
     o.server = true
     o.munge_links = munge
+    if module.fake_super { o.fake_super = true }
     if munge { try { check_munging()? } catch { Fault { message, .. } => { refusal = message } } }
     if refusal == "" {
         if o.sender && module.write_only { refusal = "module ${module.name} is write only" }
