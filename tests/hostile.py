@@ -142,7 +142,7 @@ class Prey:
     def __init__(self, ours, tmp):
         self.top = f"{tmp}/d"; self.ours = ours; shutil.rmtree(self.top, ignore_errors=True); self.fill()
         with socket.create_server(("127.0.0.1", 0)) as s: self.port = s.getsockname()[1]
-        with open(f"{self.top}/conf", "w") as f: f.write(f"port = {self.port}\naddress = 127.0.0.1\nuse chroot = no\nmunge symlinks = no\nlog file = {self.top}/log\ntimeout = 10\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {self.top}/mod\nread only = no\n")
+        with open(f"{self.top}/conf", "w") as f: f.write(f"port = {self.port}\naddress = 127.0.0.1\nuse chroot = no\nmunge symlinks = no\nlog file = {self.top}/log\ntimeout = 10\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {self.top}/mod\nread only = no\n[mro]\npath = {self.top}/mod\n")
         self.said = open(f"{self.top}/said", "wb"); self.p = subprocess.Popen([ours, "--daemon", "--no-detach", f"--config={self.top}/conf"], stdin=subprocess.DEVNULL, stdout=self.said, stderr=self.said)
         for _ in range(100):
             try: socket.create_connection(("127.0.0.1", self.port), 1).close(); break
@@ -154,6 +154,8 @@ class Prey:
             os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True); open(f"{t}/{f}", "w").write(text)
         for name, target in (("out", "../secret"), ("absolute", f"{t}/secret"), ("file", "../secret/s"), ("sub/up", "../../secret"), ("twice", "out/deep")): os.symlink(target, f"{t}/mod/{name}")
         os.makedirs(f"{t}/dst")
+
+    def shape(self, part): return sorted((os.path.join(d, f), os.lstat(os.path.join(d, f)).st_mode, os.lstat(os.path.join(d, f)).st_size) for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds)
 
     def around(self): return {os.path.join(d, f): open(os.path.join(d, f)).read() if os.path.isfile(os.path.join(d, f)) else "" for part in ("secret", ) for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds} | {n: "" for n in os.listdir(self.top) if n not in ("log", "said", "conf")}
 
@@ -194,6 +196,11 @@ def trespassing(ours, tmp):
         # What was lent by --link-dest or --copy-dest would be inside by now.
         inside = [f"{d}/{f}" for d, _, fs in os.walk(f"{prey.top}/mod") for f in fs if not os.path.islink(f"{d}/{f}") and "SECRET" in open(f"{d}/{f}", errors="replace").read()]
         if code == "HANG" or prey.around() != before or prey.leaked() or inside: bad += 1; print(f"FAIL {' '.join(args)}: exit {code}, {prey.leaked() or inside or 'changed something outside'}")
+    # A module that can only be read stays as it is, whatever they ask for.
+    for how in ([], ["--remove-source-files"], ["--remove-sent-files"], ["-M--remove-source-files"], ["-M--remove-sent-files"], ["--remove-source-files", "-s"], ["--remove-source-files", "--protocol=29"], ["--delete", "-M--delete"], ["-M--backup", "-M--backup-dir=/new"], ["-M--write-devices"], ["-M--log-file=/new"], ["-M--fake-super", "--remove-source-files"]):
+        for ends in (["{r}/", "{t}/dst/"], ["{t}/src/", "{r}/"]):
+            prey.fill(); before = prey.shape("mod"); tried += 1; code = prey.run("-a", *how, *(e.replace("{r}", "{m}ro") for e in ends))
+            if code == "HANG" or prey.shape("mod") != before or (ends[0] == "{r}/" and not how and code != 0): bad += 1; print(f"FAIL read-only module: {how} {ends}: exit {code}")
     ok = prey.calm() and prey.end(); bad += not ok
     print(f"clients of a daemon that go too far: {tried - bad} of {tried} stay in the module" + ("" if ok else ", and the daemon or a session didn't end well"))
     return bad

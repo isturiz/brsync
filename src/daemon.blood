@@ -727,6 +727,8 @@ priv fn Guest.refusal(v: Guest, o: Options, converts: bool) -> Option<Fault> {
     let name: str = v.module.name.clone()
     if o.sender && v.write_only { return .Some(Fault.new(EXIT_SYNTAX, "module $name is write only")) }
     if !o.sender && v.read_only { return .Some(Fault.new(EXIT_SYNTAX, "module $name is read only")) }
+    // It's the only thing that a sender does to the files.
+    if o.remove_source && v.read_only { return .Some(Fault.new(EXIT_SYNTAX, "--remove-source-files doesn't work with a read-only module")) }
     if o.daemon { return .Some(Fault.new(EXIT_SYNTAX, "a daemon doesn't start another")) }
     if converts && v.module.charset == "" { return .Some(Fault.new(EXIT_UNSUPPORTED, "The server is configured to refuse --iconv: module $name has no charset")) }
     if o.refused_by(v.module.refuse, converts) is .Some(option) { return .Some(Fault.new(EXIT_UNSUPPORTED, "The server is configured to refuse $option")) }
