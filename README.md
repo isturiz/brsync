@@ -33,6 +33,7 @@ that brsync doesn't have is an error, never ignored.
   devices, and owners matched by name
 - Symlinks copied, followed (`-L`, `-k`, `--copy-unsafe-links`), left out or
   kept at the destination (`-K`)
+- Files on their way while the rest of the tree is still being read
 - Snapshots with `--link-dest`, and lists of names with `--files-from`
 - Interrupted copies that go on: `--partial-dir`, `--append`
 - Batches to repeat an update elsewhere (`--write-batch`, `--read-batch`), in
@@ -52,28 +53,28 @@ that brsync doesn't have is an error, never ignored.
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
-Not there: incremental recursion (the whole list is built before the first file
-moves). Copies aren't atomic as a set, only file by file, as in rsync.
+Copies aren't atomic as a set, only file by file, as in rsync.
 
 ## Compared with rsync
 
-brsync does most of what people use rsync for, a little slower. Median of 7
+brsync does what people use rsync for, at about the same speed. Median of 7
 runs of each, copying between two directories of one machine:
 
 | | rsync 3.5.0 | brsync | brsync takes |
 |---|---|---|---|
-| New 500 MB file | 0.24 s | 0.26 s | 1.09x |
-| 20,000 new small files (82 MB) | 0.59 s | 0.69 s | 1.17x |
-| 20,000 files, nothing to do | 0.13 s | 0.08 s | 0.63x |
-| 20,000 files, compared by checksum (`-c`) | 0.25 s | 0.27 s | 1.11x |
-| 200 MB file with 41 edits, delta | 0.15 s | 0.17 s | 1.13x |
-| 200 MB of text, compressed (`-z`) | 0.94 s | 1.00 s | 1.07x |
+| New 500 MB file | 0.28 s | 0.26 s | 0.90x |
+| 20,000 new small files (82 MB) | 0.50 s | 0.60 s | 1.22x |
+| 20,000 files, nothing to do | 0.11 s | 0.07 s | 0.61x |
+| 20,000 files, compared by checksum (`-c`) | 0.23 s | 0.25 s | 1.07x |
+| 200 MB file with 41 edits, delta | 0.13 s | 0.15 s | 1.18x |
+| 200 MB of text, compressed (`-z`) | 0.75 s | 0.69 s | 0.93x |
 
 Both send about the same: 0.7 MB for the delta, and 71.4 MB (rsync) against
 70.5 MB (brsync) for the compressed text. The largest process peaked at 7 to
-11 MiB of memory in rsync and 6 to 11 MiB in brsync.
+11 MiB of memory in rsync and 7 to 15 MiB in brsync. The gap grows with the
+number of files: with 200,000 of them it was 12 MiB against 82.
 
-Measured at commit 6422183 on an Apple M5 Pro, in an arm64 Debian container,
+Measured at commit 6935b24 on an Apple M5 Pro, in an arm64 Debian container,
 with the defaults of each program: XXH128 and zstd in rsync, XXH64 and zstd in
 brsync. The machine had other work, so runs alternated between the two. No
 network was involved, and over one it usually sets the pace.
@@ -81,11 +82,11 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 141 of them |
+| Long options, without the `--no-` forms | 143 | 142 of them |
 | Newest protocol | 32 | 31 |
-| Starts copying | while it still reads the tree | once it has read it all |
-| Memory for the file list | in pieces | all of it at once |
-| Program size, arm64 Linux | 0.7 MB | 1.1 MB |
+| Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
+| Memory for the file list | freed as it goes | mostly kept until the end |
+| Program size, arm64 Linux | 0.7 MB | 1.5 MB |
 | Age | since 1996 | since December 2026 |
 
 For data that matters, use rsync.
