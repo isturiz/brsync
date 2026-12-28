@@ -1,0 +1,279 @@
+/// The system calls `std` doesn't offer for raw byte names, and [[Tree]], which reaches files
+/// below a root without ever following a symlink on the way.
+namespace brsync
+
+pub shareable extern service Posix {
+    fn readlinkat(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn symlinkat(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat";
+    fn utimensat(dir: i32, name: std.ffi.CStr, times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
+    fn mknodat(dir: i32, name: std.ffi.CStr, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
+    fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
+    fn umask(mode: u32) -> u32 = "umask";
+    fn geteuid() -> u32 = "geteuid";
+    fn getegid() -> u32 = "getegid";
+}
+
+pub const S_IFMT: u32 = 0o170000
+pub const S_IFDIR: u32 = 0o040000
+pub const S_IFREG: u32 = 0o100000
+pub const S_IFLNK: u32 = 0o120000
+pub const S_IFIFO: u32 = 0o010000
+pub const S_IFSOCK: u32 = 0o140000
+pub const S_IFCHR: u32 = 0o020000
+pub const S_IFBLK: u32 = 0o060000
+
+pub fn is_dir(mode: u32) -> bool { mode & S_IFMT == S_IFDIR }
+pub fn is_reg(mode: u32) -> bool { mode & S_IFMT == S_IFREG }
+pub fn is_link(mode: u32) -> bool { mode & S_IFMT == S_IFLNK }
+pub fn is_device(mode: u32) -> bool { mode & S_IFMT == S_IFCHR || mode & S_IFMT == S_IFBLK }
+pub fn is_special(mode: u32) -> bool { mode & S_IFMT == S_IFIFO || mode & S_IFMT == S_IFSOCK }
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+
+/// `O_CREAT | O_EXCL`, which each system numbers its own way.
+pub fn create_new_flags() -> i32 { if std.os.macos() { 0x0a00 } else { 0o300 } }
+pub fn nonblock_flag() -> i32 { if std.os.macos() { 4 } else { 0o4000 } }
+pub fn cloexec_flag() -> i32 { if std.os.macos() { 0x100_0000 } else { 0o200_0000 } }
+
+pub fn dev_major(dev: u64) -> u32 {
+    if std.os.macos() { return ((dev >> 24) & 0xff).to_u32() }
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)).to_u32()
+}
+
+pub fn dev_minor(dev: u64) -> u32 {
+    if std.os.macos() { return (dev & 0xff_ffff).to_u32() }
+    ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)).to_u32()
+}
+
+pub fn make_dev(major: u32, minor: u32) -> u64 {
+    if std.os.macos() { return ((major.to_u64() & 0xff) << 24) | (minor.to_u64() & 0xff_ffff) }
+    std.os.linux_makedev(major, minor)
+}
+
+/// What brsync wants to know about a file on this side.
+@derive(Copy)
+pub struct Meta {
+    pub mode: u32
+    pub size: i64
+    pub mtime: i64
+    pub nsec: u32
+    pub uid: u32
+    pub gid: u32
+    pub rdev: u64
+    pub dev: u64
+    pub ino: u64
+    pub nlink: u64
+}
+
+pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
+    let when: std.os.Timespec = std.sys.stat_mtime(st)
+    Meta {
+        mode: std.sys.stat_mode(st).to_u32(),
+        size: std.sys.stat_size(st),
+        mtime: when.sec,
+        nsec: when.nsec.to_u32(),
+        uid: std.sys.stat_uid(st),
+        gid: std.sys.stat_gid(st),
+        rdev: std.sys.stat_rdev(st),
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        nlink: std.sys.stat_nlink(st),
+    }
+}
+
+priv fn c_name(name: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_bytes(name)? } catch {
+        std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+pub fn read_link(dir: std.os.BorrowedDirFd, name: [u8]) -> Vec<u8> needs { Posix } fails { std.os.Errno } {
+    let buf: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let len: i64 = provide { std.mem.Arena } { Posix.readlinkat(dir.raw_fd(), c_name(name)?, mut buf)? }
+    buf.truncate(len.to_u64())
+    buf
+}
+
+pub fn make_link(dir: std.os.BorrowedDirFd, name: [u8], target: [u8]) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.symlinkat(c_name(target)?, dir.raw_fd(), c_name(name)?)? }
+}
+
+/// Sets the modification time, leaving the access time alone. Never follows a symlink.
+pub fn set_mtime(dir: std.os.BorrowedDirFd, name: [u8], sec: i64, nsec: u32) needs { Posix } fails { std.os.Errno } {
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
+        modified: std.os.Timespec { sec, nsec: nsec.to_i64() },
+    }
+    provide { std.mem.Arena } {
+        let _ = Posix.utimensat(dir.raw_fd(), c_name(name)?, times, std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+}
+
+/// Not for symlinks: Linux can't change their mode.
+pub fn set_mode(dir: std.os.BorrowedDirFd, name: [u8], mode: u32) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.fchmodat(dir.raw_fd(), c_name(name)?, mode & 0o7777, 0)? }
+}
+
+/// `std.u32.MAX` keeps the owner or group there is.
+pub fn set_owner(dir: std.os.BorrowedDirFd, name: [u8], uid: u32, gid: u32) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Posix.fchownat(dir.raw_fd(), c_name(name)?, uid, gid, std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+}
+
+pub fn make_node(dir: std.os.BorrowedDirFd, name: [u8], mode: u32, rdev: u64) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        if mode & S_IFMT == S_IFIFO {
+            let _ = Posix.mkfifoat(dir.raw_fd(), c_name(name)?, mode & 0o7777)?
+        } else {
+            let _ = Posix.mknodat(dir.raw_fd(), c_name(name)?, mode, rdev)?
+        }
+    }
+}
+
+/// The process's umask. Reading it means setting it, so this runs once, at the start.
+pub fn current_umask() -> u32 needs { Posix } {
+    let mask: u32 = Posix.umask(0)
+    let _ = Posix.umask(mask)
+    mask
+}
+
+// ---- paths
+
+/// Where the last component starts.
+pub fn leaf_start(path: [u8]) -> u64 {
+    let at: u64 = path.len()
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    at
+}
+
+pub fn leaf_of(path: [u8]) -> [u8] { path[leaf_start(path)..path.len()] }
+
+/// The directory part, without its slash. Empty for a bare name.
+pub fn parent_of(path: [u8]) -> [u8] {
+    let at: u64 = leaf_start(path)
+    path[0..if at == 0 { 0 } else { at - 1 }]
+}
+
+pub fn join_path(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dir.len() + name.len() + 1)
+    if !std.bytes.eq(dir, b".") {
+        out.push_bytes(dir)
+        if dir.len() > 0 && dir[dir.len() - 1] != '/' { out.push('/') }
+    }
+    out.push_bytes(name)
+    out
+}
+
+/// Names are bytes; terminals want text.
+pub fn shown(name: [u8]) -> str { std.text.from_utf8_lossy(name) }
+
+/// A directory and the chain of open descriptors down to the last place visited.
+///
+/// Each step is one `openat` with `O_NOFOLLOW`, so a symlink planted in the middle of a path
+/// stops the walk instead of leading it out of the tree.
+pub linear struct Tree {
+    priv root: std.os.DirFd
+    priv names: Vec<Vec<u8>>
+    priv dirs: Vec<std.os.DirFd>
+}
+
+/// Opens `path`, which may itself be a symlink to a directory.
+pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+    let here: [u8] = b"."
+    let root: std.os.DirFd = std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>() }
+}
+
+pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
+    let Tree { root, names: _, dirs } = move t
+    std.os.DirFd.close_quiet(move root)
+    std.Vec.drain_with(move dirs) { move d => std.os.DirFd.close_quiet(move d) }
+}
+
+pub fn Tree.root_dir(t: Tree) -> std.os.BorrowedDirFd from { t } { t.root.borrow_dir() }
+
+/// Opens the directory `path` (relative, `.` for the root) and lends it.
+pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < path.len() {
+        let end: u64 = std.bytes.find_byte(path, at, path.len(), '/')
+        let part: [u8] = path[at..end]
+        at = end + 1
+        if part.is_empty() || std.bytes.eq(part, b".") { continue }
+        if std.bytes.eq(part, b"..") { fail std.os.Errno { code: std.os.EINVAL } }
+        if depth < t.names.len() && std.bytes.eq(t.names[depth], part) {
+            depth += 1
+            continue
+        }
+        t.keep(depth)
+        let next: std.os.DirFd = if depth == 0 {
+            t.root.open_dir_at_nofollow_bytes(part)?
+        } else {
+            t.dirs[depth - 1].open_dir_at_nofollow_bytes(part)?
+        }
+        t.names.push(part.to_vec())
+        t.dirs.push_linear(move next)
+        depth += 1
+    }
+    if depth == 0 { t.root.borrow_dir() } else { t.dirs[depth - 1].borrow_dir() }
+}
+
+/// Forgets open directories past `depth`.
+priv fn Tree.keep(mut t: Tree, depth: u64) needs { std.os.Libc } {
+    while t.names.len() > depth {
+        let _ = t.names.pop() ?? Vec.new()
+        try { std.os.DirFd.close_quiet(t.dirs.pop_linear()?) } catch { NotFound { .. } => return }
+    }
+}
+
+/// Call after removing or replacing the directory at `path`.
+pub fn Tree.forget(mut t: Tree) needs { std.os.Libc } { t.keep(0) }
+
+/// The directory that holds `path`.
+pub fn Tree.parent(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } needs { std.os.Libc } fails { std.os.Errno } {
+    t.dir(parent_of(path))?
+}
+
+/// What is at `path`, without following it if it's a symlink. `.None` when nothing is.
+pub fn Tree.stat(mut t: Tree, path: [u8]) -> Option<Meta> needs { std.os.Libc } fails { std.os.Errno } {
+    let st: std.sys.CStat = try {
+        if std.bytes.eq(path, b".") {
+            t.root.fstatat_bytes(b".", 0)?
+        } else {
+            let dir = t.parent(path)?
+            dir.fstatat_bytes(leaf_of(path), std.os.AT_SYMLINK_NOFOLLOW)?
+        }
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(Meta.from_stat(st))
+}
+
+pub struct DirItem { pub name: Vec<u8>, pub kind: u8 }
+
+/// The names in `dir`, unsorted, without `.` and `..`.
+pub fn list_names(dir: std.os.BorrowedDirFd) -> Vec<DirItem> needs { std.os.Libc } fails { std.os.Errno } {
+    // A descriptor of its own: reading moves the cursor of the one it uses.
+    let own: std.os.DirFd = dir.open_dir_at_bytes(b".")?
+    let out: Vec<DirItem> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let trouble: i32 = try {
+        while cursor.next(own, mut buf, 65536)? is .Some(d) {
+            out.push(DirItem { name: buf.view_range(d.name_off, d.name_off + d.name_len).to_vec(), kind: d.dtype })
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    std.os.DirFd.close_quiet(move own)
+    if trouble != 0 { fail std.os.Errno { code: trouble } }
+    out
+}

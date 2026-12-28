@@ -1,0 +1,41 @@
+namespace brsync
+
+test "paths split and join" {
+    assert std.bytes.eq(leaf_of(b"a/b/c"), b"c")
+    assert std.bytes.eq(parent_of(b"a/b/c"), b"a/b")
+    assert std.bytes.eq(parent_of(b"a"), b"")
+    assert join_path(b".", b"x") == b"x".to_vec()
+    assert join_path(b"a", b"x") == b"a/x".to_vec()
+    assert join_path(b"a/", b"x") == b"a/x".to_vec()
+}
+
+test "a tree refuses to walk through a symlink" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("real/in"))?
+        std.sys.write_text(tmp.join("real/in/f"), "x")?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        make_link(t.root_dir(), b"alias", b"real")?
+        assert t.stat(b"real/in/f")?.is_some()
+        assert t.stat(b"alias/in/f")?.is_none()
+        assert t.stat(b"alias")? is .Some(m) && is_link(m.mode)
+        assert (try t.dir(b"real/../real")).is_err()
+        assert read_link(t.root_dir(), b"alias")? == b"real".to_vec()
+    }
+}
+
+test "names that are not UTF-8 are listed" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        // APFS refuses such names, so there they can't exist.
+        if std.os.macos() { return }
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        make_node(t.root_dir(), [0xffu8, 0x41u8], S_IFIFO | 0o600, 0)?
+        let names = list_names(t.root_dir())?
+        assert names.len() == 1 && names[0].name == [0xffu8, 0x41u8]
+    }
+}
