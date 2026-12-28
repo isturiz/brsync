@@ -97,6 +97,14 @@ network was involved, and over one it usually sets the pace.
 | Program size, arm64 Linux | 0.7 MB | 1.7 MB |
 | Age | since 1996 | since December 2026 |
 
+A few things differ on purpose, besides those of [the daemon](#a-daemon):
+
+- Directories get their exact time. rsync leaves one that is less than a second
+  off.
+- `--fuzzy` has its own idea of how alike two names are.
+- When names of a `--files-from` list share directories, `--stats` counts those
+  more often than rsync, which sends some of them only once.
+
 For data that matters, use rsync.
 
 ## Install
@@ -147,6 +155,10 @@ Clients get two things from it that rsync's daemon doesn't give them:
 - `--backup-dir=../kept` is beside the destination, as in a copy without a
   daemon. rsync drops the `..`. Neither lets it out of the module.
 - `-M--fake-super` works. rsync's daemon ignores it without a word.
+
+What a module excludes, brsync doesn't write either as a backup or as a partial
+file. With `exclude = *~`, a client that replaces a file with `--backup` is told
+that the daemon refuses, and the old version stays.
 
 Like every rsync daemon, it sends data unencrypted.
 

@@ -862,7 +862,7 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     needs { std.os.Libc, Posix, XattrSys, std.sys.Clock } fails { Fault }
 {
     r.handle(mut c, o, mut tree, mut others, i)?
-    if r.list[i].hard is .Some(group) && r.leaders.lookup(group) == Option.Some(i) && !r.asked[i] && !r.ready.contains(group) { let _ = r.lost.insert(group) }
+    if r.list[i].hard is .Some(group) && r.leaders.lookup(group) == Option.Some(i) && !r.asked[i] && !r.just_delayed(i) && !r.ready.contains(group) { let _ = r.lost.insert(group) }
 }
 
 /// Does what can be done here for entry `i`, and asks for what can't.
@@ -1433,7 +1433,9 @@ priv fn Receiver.announce_found(mut r: Receiver, mut c: Conn, o: Options, mut ot
     let flags: u32 = f.differs & ~ITEM_XATTR
     let mode: u32 = r.list[i].mode
     if is_dir(mode) && o.times && o.omit_dir_times && !same_mtime(o, r.list[i], f.meta) { flags = flags | ITEM_TIME }
-    if !is_reg(mode) && flags != 0 && is_timeless(o, mode) { flags = flags | ITEM_TIME }
+    // Permissions that nobody asked for aren't a difference to tell the time for.
+    let unsaid: bool = flags == ITEM_UNSAID | ITEM_PERMS
+    if !is_reg(mode) && flags != 0 && !unsaid && is_timeless(o, mode) { flags = flags | ITEM_TIME }
     if flags != 0 || how & ITEM_CHANGE != 0 || wants.is_some() || o.itemize_all || o.info.name > 1 { r.announce(mut c, o, i, how | flags, Vec.new(), wants)? }
 }
 
@@ -1475,6 +1477,8 @@ priv fn Receiver.copy_from_elsewhere(mut r: Receiver, mut c: Conn, o: Options, m
             return
         }
     }
+    // With --delay-updates it waits for the others, and what goes with it as well.
+    if r.just_delayed(i) { return }
     confirm(mut c, o, i)?
     r.mark_ready(i)
 }
@@ -1955,6 +1959,9 @@ priv fn Receiver.forget_partial(r: Receiver, o: Options, mut tree: Tree, mut oth
 priv fn remove_if_empty(mut tree: Tree, dir: [u8]) needs { std.os.Libc, Posix } {
     try { tree.parent(dir)?.unlink_at_bytes(leaf_of(dir), std.os.AT_REMOVEDIR)?; tree.forget() } catch { std.os.Errno { .. } => {} }
 }
+
+/// Whether `--delay-updates` holds back entry `i`, the one at hand.
+priv fn Receiver.just_delayed(r: Receiver, i: u64) -> bool { !r.delayed.is_empty() && r.delayed[r.delayed.len() - 1] == i }
 
 /// `--delay-updates`: gives every file that waited its name.
 priv fn Receiver.release_delayed(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>) needs { std.os.Libc, Posix } fails { Fault } {

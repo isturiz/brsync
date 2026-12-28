@@ -1423,7 +1423,8 @@ def memory_unlimited(s, d): basic(s)
 def memory_limit_too_low(s, d): basic(s)
 
 # On a Mac the side that gives up may be gone before its reason is read, in stock rsync too.
-@scenario("-a --no-whole-file -B 64 --max-alloc=1M", linux=True)
+# There, too, it may be gone too soon to say with which status.
+@scenario("-a --no-whole-file -B 64 --max-alloc=1M", linux=True, any_failure=True)
 def memory_limit_reached(s, d): write(f"{s}/f", noise(12_000_000)); write(f"{d}/f", noise(12_000_000, 2), T0 - 9)
 
 @told("-av --outbuf=B")
@@ -1740,6 +1741,23 @@ def dotted_path(s, d): write(f"{s}/a/f"); write(f"{s}/b"); settle(s); os.makedir
 for number, tail in enumerate(("./a", "././a", "./././a", "././a/f", "./a/", "a/././f", "././", "a/./f")):
     for name, options in (("", "-aR"), ("_ruled", "-aR --exclude=*"), ("_some", "-aR --include=a/ --include=f --exclude=*")):
         setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s, tail=tail: [f"{s}/{tail}"]; setup.__name__ = f"dotted_path{name}_{number}"; scenario(options, push_only=name != "")(setup)
+
+for number, tail in enumerate(("./a", "././a", "./b")):
+    setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s, tail=tail: [f"{s}/{tail}"]; setup.__name__ = f"dotted_path_unimplied_{number}"; scenario("-aR --no-implied-dirs", protocols=(28, 29, 31))(setup)
+
+# The rules of a directory that's skipped don't matter.
+def ruled_badly(s, d): write(f"{s}/.rules", "nonsense\n"); write(f"{s}/f")
+for number, options in enumerate(("-v", "-t", "-vR", "-r")):
+    setup = lambda s, d: ruled_badly(s, d); setup.__name__ = f"ruled_badly_{number}"; told(["--filter=: .rules", options], any_failure=True)(setup)
+
+def delayed_from_elsewhere(s, d):
+    p = os.path.dirname(d) + "/prev"; write(f"{s}/c", noise(4000)); write(f"{s}/z", noise(4000, 2)); os.makedirs(f"{s}/a"); os.link(f"{s}/c", f"{s}/a/x"); write(f"{s}/b", "b"); os.link(f"{s}/b", f"{s}/y")
+    for n in ("c", "z", "b"): os.makedirs(p, exist_ok=True); shutil.copy2(f"{s}/{n}", f"{p}/{n}")
+    write(f"{p}/a/x", "other", T0 - 9); write(f"{p}/y", "other", T0 - 9)
+for number, options in enumerate(("-rH", "-aH", "-a", "-aH --no-i-r", "-a --remove-source-files", "-aH -b")):
+    for kind in ("copy", "compare", "link"):
+        if kind == "compare" and "H" in options and "no-i-r" not in options: continue
+        setup = lambda s, d: delayed_from_elsewhere(s, d); setup.compare_source = "remove" in options; setup.__name__ = f"delayed_from_elsewhere_{number}_{kind}"; scenario(f"{options} --delay-updates --{kind}-dest=../prev", itemize=kind != "compare")(setup)
 
 def several_tops(s, d): write(f"{s}/a/f"); write(f"{s}/b/c/f"); write(f"{d}/a/gone"); write(f"{d}/b/c/gone"); write(f"{d}/b/gone")
 for when in ("during", "before", "after", "delay"):

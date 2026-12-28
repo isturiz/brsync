@@ -324,7 +324,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     }
     if s.dotted && !std.bytes.eq(s.name, b".") {
         if !o.recursive && !o.dirs { c.inform("skipping directory .")? }
-        else if o.implied_dirs && !c.filtered(o.filter, b".", true, .Sending)? && tree.stat_as(b".", o.fakes())? is .Some(m) {
+        else if !c.filtered(o.filter, b".", true, .Sending)? && tree.stat_as(b".", o.fakes())? is .Some(m) {
             let e = Entry.new(b".".to_vec(), m)
             e.root = index
             e.implied = true
@@ -352,9 +352,11 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     }
     let root: bool = std.bytes.eq(s.name, b".")
     if o.filter.needs_root() { o.filter.start(absolute_path(s.base, o.confined)?, root, o.confined) }
+    let skips: bool = is_dir(meta.mode) && !o.recursive && !o.dirs
+    if skips && root { c.inform("skipping directory .")?; return }
     o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
     if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
-    if is_dir(meta.mode) && !o.recursive && !o.dirs {
+    if skips {
         c.inform("skipping directory ${if o.relative && std.bytes.eq(s.base, b"/") { "/" } else { "" }}${shown(s.name)}")?
         return
     }
