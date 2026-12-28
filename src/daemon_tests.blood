@@ -26,6 +26,12 @@ test "arguments survive a remote shell" {
     assert split_command(b"ssh -p 22 -i 'my key'") == [b"ssh".to_vec(), b"-p".to_vec(), b"22".to_vec(), b"-i".to_vec(), b"my key".to_vec()]
 }
 
+test "arguments survive a daemon without a shell" {
+    for a in ["--suffix=~ $", "--backup-dir=a\\b", "\\\\", ""] { assert unescaped(escaped(std.bytes.of_str(a))) == std.bytes.of_str(a) }
+    assert as_text(unescaped(b"--usermap=0:odd\\ one,\\*:b\\\\in")) == "--usermap=0:odd one,*:b\\in"
+    assert as_text(unescaped(b"x\\")) == "x\\"
+}
+
 test "a daemon's hooks take no shell syntax from a client" {
     provide { std.sys.Host } {
         assert hook_command("log %RSYNC_USER_NAME%", [("RSYNC_USER_NAME", "ann")])? == "log ann"

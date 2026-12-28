@@ -1979,6 +1979,22 @@ def daemon_checks(ours, ref, ctx):
                 seen[program, server] = code, snapshot(got, dict(check_times=False)) if os.path.isdir(got) else None
             for who, what in seen.items(): check(f"path {path} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
         # Where several places match, stock rsync picks one, and ours refuses.
+        # There's no shell on the way to take away what protects these from one.
+        for args in (["--suffix=~ $a*\\x", "--backup-dir=old *fi[l]es\\y"], ["--suffix=\\\\", "--exclude=su[b]"], ["--protocol=29", "--suffix='\\"], ["-s", "--suffix=~ *\\x"], ["--old-args", "--suffix=~ *\\x"], ["--usermap=0:no such,*:bin", "--groupmap=*:7"]):
+            seen = {}
+            for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                shutil.rmtree(w, ignore_errors=True); basic(f"{w}/s"); basic(f"{w}/open"); write(f"{w}/open/a.txt", "older", T0 - 9); write(f"{w}/open/sub/b", "older", T0 - 9); settle(w)
+                code, out = go(program, "-ab", *args, f"{w}/s/", f"rsync://127.0.0.1:{ports[server]}/open/open/"); seen[program, server] = code, snapshot(f"{w}/open", dict(check_times=False))
+            for who, what in seen.items(): check(f"options as they are {args} {who}", what == seen[ref, ref], f"{what}\n    not {seen[ref, ref]}")
+        # Lists of names that are in the module. Stock 3.5.0 only manages with a chroot.
+        if os.geteuid() == 0:
+            shutil.rmtree(w); basic(f"{w}/m"); write(f"{w}/list", "a.txt\n# not this\nsub/b\n"); write(f"{w}/m/list", "script\n"); write(f"{w}/nul", "big\0sub/b\0"); os.symlink("list", f"{w}/linked"); os.symlink("../../secret", f"{w}/out"); write(f"{ctx.tmp}/secret", "a.txt\n")
+            for args in (["--files-from=:/list", "m/"], ["--files-from=:list", "m/"], ["--files-from=:m/list", "m/"], ["-r0", "--files-from=:/nul", "m/"], ["--files-from=:/missing", "m/"], ["--files-from=:/../../list", "m/"], ["--files-from=:/m", "m/"]):
+                seen = {}
+                for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                    got = f"{ctx.tmp}/got6"; shutil.rmtree(got, ignore_errors=True); code, out = go(program, *args[:-1], f"rsync://127.0.0.1:{ports[server]}/jailed/{args[-1]}", f"{got}/")
+                    seen[program, server] = code == 0, snapshot(got, dict(check_times=False)) if os.path.isdir(got) and code == 0 else None
+                for who, what in seen.items(): check(f"names from the module {args} {who}", what == seen[ref, ref], f"{what} not {seen[ref, ref]}: {out[:200]}")
         # Followed symlinks lead anywhere in the module, and nowhere else.
         shutil.rmtree(w); basic(f"{w}/m"); os.unlink(f"{w}/m/dangling"); write(f"{w}/aside/o", "aside"); write(f"{w}/aside/d/e", "deep"); write(f"{w}/secret/s", "secret")
         for n, t in (("in", "sub"), ("aside", "../aside"), ("file", "../aside/o"), ("out", "../../out"), ("file-out", "../../out/secret"), ("absolute", "/aside"), ("loop", "loop"), ("twice", "in/deep")): os.symlink(t, f"{w}/m/{n}")

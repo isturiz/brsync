@@ -67,6 +67,25 @@ priv fn answer_to(challenge: str, password: [u8], sum: str) -> str {
     std.enc.base64_str(digest, .StandardNoPad)
 }
 
+/// Options reach a daemon as they would a remote shell, which takes backslashes away. There's no
+/// shell, so the daemon does it. Paths go as they are.
+pub fn escaped(arg: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in arg { if b == '\\' { out.push('\\') }; out.push(b) }
+    out
+}
+
+pub fn unescaped(arg: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < arg.len() {
+        if arg[i] == '\\' && i + 1 < arg.len() { i += 1 }
+        out.push(arg[i])
+        i += 1
+    }
+    out
+}
+
 // ---- client
 
 @derive(Copy, Eq, Show)
@@ -275,6 +294,7 @@ priv fn talk_to_daemon(
     o.in_pieces = o.may_recurse_in_pieces() && (!sending || o.sends_in_pieces([Source.parse(p, o.relative) for p in local]))
     let args: Vec<Vec<u8>> = o.server_args(sending)
     let hidden: Vec<Vec<u8>> = if o.secluded ?? false { split_secluded(mut args) } else { Vec.new() }
+    args = [escaped(a) for a in args]
     let there: Vec<Vec<u8>> = [b".".to_vec()]
     for p in far_paths { there.push(p.clone()) }
     if hidden.is_empty() { args.append_move(move there) } else { hidden.append_move(move there) }
@@ -622,11 +642,13 @@ priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<
     c.flush()?
     let stop: u8 = if c.protocol >= 30 { 0 } else { '\n' }
     let args: Vec<Vec<u8>> = []
+    let paths: bool = false
     loop {
         let arg: Vec<u8> = c.read_until(stop)?
         if arg.is_empty() { break }
         if args.len() >= 10_000 { fail Fault.stream("too many arguments") }
-        args.push(move arg)
+        if std.bytes.eq(arg, b".") { paths = true }
+        args.push(if paths { move arg } else { unescaped(arg) })
     }
     let refusal: Option<Fault> = .None
     let o: Options = try { Options.parse_from(args, true)? } catch { e => { refusal = .Some(e); Options.new() } }
