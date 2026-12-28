@@ -155,6 +155,8 @@ def pick(r, root):
     if {"-L", "-k", "--copy-unsafe-links"} & set(words): options = [o for o in options if o != "--remove-source-files"]
     # A similar file that's written in place can change while it's still read.
     if {"-y", "-yy"} & set(words): options = [o for o in options if "--inplace" not in o]
+    # With some names of a file in --compare-dest and others not, stock rsync waits forever or leaves the file out.
+    if any("--compare-dest" in o for o in options): options = [o for o in options if o != "-H"]
     # Whether a directory of a list counts as named or as being on the way isn't clear then.
     if any(o.startswith("--files-from") for o in options): options = [o.replace("-R --no-implied-dirs", "-R") for o in options]
     # The rules of a directory stay on for the next names of the list, in some orders.
@@ -209,8 +211,6 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if any(s.startswith(("exclude", "include", "filter")) for s in settings): result["hides"] = True
     # What the other names of a file are compared with, when only some are elsewhere, is a matter of taste too.
     if "-H" in flat and result.get("copies"): result["out"] = [l for l in result["out"] if not l.startswith(b"hf")]
-    # And whether one of them is asked for again when --compare-dest has another.
-    if "-H" in flat and any("--compare-dest" in o for o in options): result["out"] = [l for l in result["out"] if l[:2] not in (b"cf", b">f", b"<f")]
     # So is which name starts from something similar.
     if "-H" in flat and {"-y", "-yy"} & set(flat): result["out"] = [l for l in result["out"] if l[:2] not in (b"hf", b">f", b"<f")]
     # Before protocol 29 the two sides list different things, and which of a group of links a dry run names is a matter of taste.
@@ -253,6 +253,8 @@ def differences(want, got):
     # Without chroot, a stock daemon with "fake super" finds nothing behind a symlink.
     if b"file has vanished" in want["err"] and "fake super" in want["said"]: return out
     if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"unexpected tag", b"Unknown filter rule", b"rule has trailing characters", b"over-long filter", b"rejecting excluded file-list name")): return out
+    # In a dry run it can't look at the attributes of what isn't there.
+    if b"gen_entry_copy_xattrs" in want["err"] and got["status"] == 0: return out
     # It refuses some options with old protocols that brsync has no trouble with.
     if b"requires protocol" in want["err"] and got["status"] == 0: return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
@@ -279,6 +281,8 @@ def attempt(case, ctx):
         # A stock daemon without chroot loses the files that a list names.
         if direction == "pull": options = [o for o in options if "--files-from" not in o]
         options += ["@" + r.choice(group) for group in r.sample(SETTINGS, r.choice([0, 0, 1, 1, 2, 3]))]
+        # Where a module excludes something, old protocols and files with several names go their own way in stock rsync.
+        if any(o.startswith(("@exclude", "@include", "@filter")) for o in options): options = [o for o in options if o not in ("-H", "--protocol=28")]
     client, server = (ctx.brsync if far != "server" or direction == "local" else ctx.rsync), (ctx.brsync if far != "client" else ctx.rsync)
     def compare(options):
         want = run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx); return want, differences(want, run(client, server, direction, options, f"{work}/w", case_seed, ctx))

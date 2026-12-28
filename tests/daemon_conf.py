@@ -93,7 +93,7 @@ case("incoming chmod", RW + "incoming chmod = Dg+s,ug+w,Fo-r", PUSH, "-rlt {W}/s
 def private_copy(w):
     for f in ("a.txt", "sub/e.txt"): write(f"{w}/m/alt/{f}", "x", mtime=T0 - 9)
     os.chmod(f"{w}/m/alt/sub", 0o700)
-for kind in ("link", "copy", "compare"): case(f"incoming chmod and --{kind}-dest", RW + "incoming chmod = F600,D755", f"-ri --{kind}-dest=/alt {{W}}/s/ {{U}}/m/fresh/", f"-rti --{kind}-dest=/alt {{W}}/s/ {{U}}/m/newer/", before=private_copy, shows=True)
+for kind in ("link", "copy", "compare"): case(f"incoming chmod and --{kind}-dest", RW + "incoming chmod = F600,D755", f"-ri --exclude=away --{kind}-dest=/alt {{W}}/s/ {{U}}/m/fresh/", f"-rti --exclude=away --{kind}-dest=/alt {{W}}/s/ {{U}}/m/newer/", before=private_copy, shows=True)
 case("outgoing chmod", "outgoing chmod = a+rwX,go-w", PULL, "-rlt {U}/m/ {W}/o/again/")
 case("ignore nonreadable", "ignore nonreadable = yes", PULL, before=lambda w: os.chmod(f"{w}/m/a.txt", 0), root=False)
 case("nonreadable", "", PULL, before=lambda w: os.chmod(f"{w}/m/a.txt", 0), root=False)

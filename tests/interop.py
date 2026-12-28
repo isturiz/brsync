@@ -1755,6 +1755,9 @@ for number, options in enumerate(("-v", "-rv", "-dv", "-nv", "-anv", "-av --mkpa
             setup = lambda s, d: plainly(s, d); setup.sources = lambda s, sources=sources: [f"{s}/{x}" for x in sources]; setup.target = lambda d, target=target: f"{d}/{target}"
             setup.__name__ = f"plainly_{number}_{what}_{where}"; told(options, push_only=what in ("files", "mixed") or number > 2, any_failure=True)(setup)
 
+for number, options in enumerate(("--max-size=0", "--existing", "--exclude=f", "-n", "-t")):
+    setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s: [f"{s}/./a/f"]; setup.__name__ = f"unimplied_{number}"; scenario("-R --no-implied-dirs " + options, no_dir_times=True)(setup)
+
 # The rules of a directory that's skipped don't matter.
 def ruled_badly(s, d): write(f"{s}/.rules", "nonsense\n"); write(f"{s}/f")
 for number, options in enumerate(("-v", "-t", "-vR", "-r")):
@@ -2012,6 +2015,23 @@ def list_checks(ours, ref, ctx):
     for program in (ref, ours):
         want = go(program, ["-r", "--list-only", f"--rsync-path={ref}", "-e", ctx.rsh, "s/", f"h:{w}/x/"]); results.append(want[0] == 0 and b"a.txt" in b"".join(want[1]) and not os.listdir(f"{w}/x"))
         results[-1] or print(f"FAIL list to another place with {program}: {want}")
+    return results
+
+
+def crowded_checks(ours, ctx):
+    """Files with several names and no room for one of them. Stock rsync waits forever, or leaves out the others."""
+    results = []; w = f"{ctx.tmp}/w"
+    for taken in ("a", "b", "c", "ab", "bc", "ac", "abc"):
+        for options in ("", "--no-i-r", "--delay-updates", "--no-i-r --delay-updates", "--copy-dest=../prev", "--no-i-r --link-dest=../prev", "--no-i-r --compare-dest=../nothing", "--protocol=29"):
+            for far in (False, True):
+                subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True); write(f"{w}/s/a/f", "same"); write(f"{w}/prev/b/f", "same"); os.makedirs(f"{w}/d"); os.makedirs(f"{w}/nothing")
+                for n in "bc": os.makedirs(f"{w}/s/{n}"); os.link(f"{w}/s/a/f", f"{w}/s/{n}/f")
+                for n in taken: write(f"{w}/d/{n}/f/in")
+                there = [f"--rsync-path={ours}", "-e", ctx.rsh, f"{w}/s/", f"h:{w}/d/"] if far else [f"{w}/s/", f"{w}/d/"]
+                try: code = subprocess.run([ours, "-aH", *options.split(), *there], stderr=subprocess.DEVNULL, timeout=20).returncode
+                except subprocess.TimeoutExpired: code = "HANG"
+                made = [n for n in "abc" if os.path.isfile(f"{w}/d/{n}/f")]; inodes = {os.stat(f"{w}/d/{n}/f").st_ino for n in made}
+                results.append(code == 23 and made == [n for n in "abc" if n not in taken] and len(inodes) <= 1); results[-1] or print(f"FAIL no room for {taken} {options} {far}: status {code}, made {made}, {len(inodes)} files")
     return results
 
 
@@ -2538,6 +2558,10 @@ def daemon_checks(ours, ref, ctx):
                 fill_kept(); go(program, "-r", "--no-whole-file", *options, f"{w}/x/", f"{url}/{place}")
                 seen = {n: open(f"{w}/k/{n}", errors="replace").read(6) if os.path.exists(f"{w}/k/{n}") else None for n in (*kept, "up/f", "shut/new")}
                 check(f"what the module {module} keeps, with {options} in {place}", all(seen[n] == "hidden" for n in kept) and seen["up/f"] in ("old", "client", None) and seen["shut/new"] is None, seen)
+            # A symlink to something hidden isn't hidden itself. Without chroot its target is changed on arrival.
+            if module == "kept-jailed":
+                fill_kept(); os.symlink("../shut", f"{w}/x/ln"); os.makedirs(f"{w}/k/alt"); os.symlink("../shut", f"{w}/k/alt/ln"); got = go(program, "-rl", "--compare-dest=/k/alt", f"{w}/x/", f"{url}/up/")
+                check(f"a symlink that the module {module} has elsewhere", not os.path.lexists(f"{w}/k/up/ln") and b"ln" not in got[1], got)
             # A name that's refused doesn't take the file's other names with it.
             fill_kept(); write(f"{w}/x/ok"); os.makedirs(f"{w}/x/shut"); os.link(f"{w}/x/ok", f"{w}/x/shut/z"); got = go(program, "-rH", "--no-i-r", f"{w}/x/", f"{url}/")
             check(f"the other name of a file that the module {module} refuses", os.path.exists(f"{w}/k/ok") and not os.path.exists(f"{w}/k/shut/z"), got)
@@ -2695,7 +2719,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "plainly_", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "unimplied_", "delayed_from_elsewhere", "plainly_", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
@@ -2754,6 +2778,7 @@ def main():
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))
     if ctx.k in "other": results = other_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if ctx.k in "crowded names": results = crowded_checks(ours, ctx); passed += sum(results); failed += results.count(False)
     if ctx.k in "appended elsewhere": results = append_checks(ours, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "mounts": results = mount_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "lists":

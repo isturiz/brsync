@@ -361,36 +361,43 @@ priv fn Receiver.hides_option(r: Receiver, dest: [u8], path: [u8], relative: boo
 
 /// The same for a path from the module's root, whatever is or isn't there.
 priv fn Receiver.hides_inside(r: Receiver, inside: [u8]) -> bool needs { std.os.Libc, Posix } {
+    r.hides_as(inside, false) || r.hides_as(inside, true)
+}
+
+/// The same for something that is a directory or isn't. Only a directory can be reached through a
+/// symlink of its name; the others are replaced, not followed.
+priv fn Receiver.hides_as(r: Receiver, inside: [u8], dir: bool) -> bool needs { std.os.Libc, Posix } {
     if r.filter.hidden.is_empty() { return false }
-    let names: Vec<Vec<u8>> = [inside.to_vec()]
-    // It may have another name, through a symlink on the way or at the end.
+    if r.filter.hides_in_module(inside, dir) { return true }
+    let names: Vec<Vec<u8>> = Vec.new()
     try {
+        // Without rules: where something hidden is, is what this has to find out.
         let t: Tree = Tree.open_module(b".", r.filter.own_root, Vec.new())?
         defer Tree.close(move t)
-        try { names.push(t.resolve(inside)?) } catch { std.os.Errno { .. } => {} }
+        if dir { try { names.push(t.resolve(inside)?) } catch { std.os.Errno { .. } => {} } }
         try { names.push(join_path(t.resolve(parent_of(inside))?, leaf_of(inside))) } catch { std.os.Errno { .. } => {} }
     } catch { std.os.Errno { .. } => return true }
-    names.any({ n => r.filter.hides_in_module(n, false) || r.filter.hides_in_module(n, true) })
+    names.any({ n => r.filter.hides_in_module(n, dir) })
 }
 
 /// Whether the daemon keeps to itself what would be at `path` in the directory of `--partial-dir`.
 priv fn Receiver.hides_partial(r: Receiver, o: Options, path: [u8]) -> bool needs { std.os.Libc, Posix } {
     if r.filter.hidden.is_empty() || o.partial_dir.is_empty() { return false }
     let (_, place) = r.partial_place(o, path)
-    r.hides_inside(join_path(if is_absolute(o.partial_dir) { path_in_module(o.partial_dir, "", false) } else { r.filter.scopes.root.clone() }, place))
+    r.hides_as(join_path(if is_absolute(o.partial_dir) { path_in_module(o.partial_dir, "", false) } else { r.filter.scopes.root.clone() }, place), false)
 }
 
 /// The same for the backup of `path`.
 priv fn Receiver.hides_backup(r: Receiver, o: Options, path: [u8]) -> bool needs { std.os.Libc, Posix } {
     if r.filter.hidden.is_empty() { return false }
-    r.hides_inside(join_bytes(join_path(if r.backup_root.is_empty() { r.filter.scopes.root.clone() } else { r.backup_root.clone() }, path), o.suffix))
+    r.hides_as(join_bytes(join_path(if r.backup_root.is_empty() { r.filter.scopes.root.clone() } else { r.backup_root.clone() }, path), o.suffix), false)
 }
 
 /// What directory `k` of `--link-dest` and its relatives has at `path`. What the daemon keeps to
 /// itself isn't there.
 priv fn Receiver.look_elsewhere(r: Receiver, mut others: Vec<Tree>, k: u64, path: Vec<u8>) -> Option<Meta> needs { std.os.Libc, Posix, XattrSys } {
     let there: Option<Meta> = try { others[k].stat_as(path, r.fake)? } catch { std.os.Errno { .. } => .None }
-    if there.is_some() && r.hides_inside(join_path(r.alternative_roots[k], path)) { .None } else { there }
+    if there is .Some(m) && r.hides_as(join_path(r.alternative_roots[k], path), is_dir(m.mode)) { .None } else { there }
 }
 
 /// How many directories `path` lacks, itself included.
@@ -900,7 +907,18 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     needs { std.os.Libc, Posix, XattrSys, std.sys.Clock } fails { Fault }
 {
     r.handle(mut c, o, mut tree, mut others, i)?
-    if r.list[i].hard is .Some(group) && r.leaders.lookup(group) == Option.Some(i) && !r.asked[i] && !r.just_delayed(i) && !r.ready.contains(group) { let _ = r.lost.insert(group) }
+    let .Some(group) = r.list[i].hard else { return }
+    if o.dry_run || r.leaders.lookup(group) != Option.Some(i) || r.asked[i] || r.just_delayed(i) || r.ready.contains(group) { return }
+    // This one couldn't have the file. Another of its names may: one that waited, or the next to come.
+    let _ = r.leaders.remove(group)
+    let _ = r.updating.remove(group)
+    if r.late_links.find_index({ k => r.list[k].hard == Option.Some(group) }) is .Some(at) {
+        let next: u64 = r.late_links[at]
+        r.late_links = [k for k in r.late_links if k != next]
+        r.settled(next)
+        r.leaders.insert(group, next)
+        r.generate(mut c, o, mut tree, mut others, next)?
+    }
 }
 
 /// Does what can be done here for entry `i`, and asks for what can't.
@@ -925,7 +943,7 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     }
     for b in r.blocked { if path.len() > b.len() && path[b.len()] == '/' && std.bytes.eq(path[0..b.len()], b) { return } }
     // With --keep-dirlinks the way may be through a symlink.
-    if r.filter.hides(path, is_dir(mode)) || o.keep_dirlinks && r.hides_inside(join_path(r.filter.scopes.root, path)) {
+    if r.filter.hides(path, is_dir(mode)) || o.keep_dirlinks && r.hides_as(join_path(r.filter.scopes.root, path), is_dir(mode)) {
         c.complain("this daemon refuses to receive ${if is_dir(mode) { "directory" } else { "file" }} \"${shown(r.list[i].name)}\"")?
         if is_dir(mode) { r.blocked.push(path) }
         return
@@ -936,6 +954,10 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         // Nothing below it is going to exist either.
         if is_dir(mode) { r.blocked.push(path) }
         return
+    }
+    if o.relative && !o.implied_dirs && !o.dry_run && there.is_none() && !parent_of(path).is_empty() {
+        // Nobody listed the directories on the way. They're made even if this isn't copied in the end.
+        let _ = make_dirs(mut tree, parent_of(path), r.mask) ?? 0
     }
     if o.ignore_existing && there is .Some(m) && !(is_dir(mode) && (is_dir(m.mode) || is_link(m.mode))) {
         if o.info.skip > 0 {
