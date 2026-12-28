@@ -1,0 +1,45 @@
+namespace brsync
+
+priv fn parsed(line: str) -> Options needs { std.os.Libc } fails { Fault } {
+    let args: Vec<Vec<u8>> = [std.bytes.of_str(w) for w in line.split(" ")]
+    Options.parse(args)?
+}
+
+priv fn joined(args: Vec<Vec<u8>>) -> str { std.text.join([shown(a) for a in args], " ") }
+
+test "clustered, long and negated options" {
+    provide { std.os.Libc } {
+        let o = parsed("-avz --no-perms --exclude=*.o --exclude tmp/ -e ssh -B700 src host:dst")?
+        assert o.recursive && o.links && o.times && o.specials && o.compress && !o.perms
+        assert o.verbose == 1 && o.block_size == 700 && o.filter.rules.len() == 2
+        assert o.shell == b"ssh".to_vec() && o.paths.len() == 2
+        assert (try parsed("--nonsense a b")).is_err()
+        assert (try parsed("--delete a b")).is_err()
+    }
+}
+
+test "the server's command line parses back" {
+    provide { std.os.Libc } {
+        let o = parsed("-aHnz --delete --size-only --max-size=1K a b")?
+        let args = o.server_args(true)
+        assert joined(args) == "--server -nlHogDtprze.LfxC --size-only --delete-during --max-size=1024"
+        let s = Options.parse(args)?
+        assert s.server && !s.sender && s.hard_links && s.dry_run && s.compress && s.delete is .During
+        assert s.client_info == b".LfxC".to_vec()
+        assert joined(o.server_args(false)).starts_with("--server --sender ")
+    }
+}
+
+test "the command line of a real client parses" {
+    provide { std.os.Libc } {
+        let o = parsed("--server --sender -vlogDtpre.iLsfxCIvu . /src/")?
+        assert o.server && o.sender && o.recursive && o.client_info == b".iLsfxCIvu".to_vec()
+        assert o.paths.len() == 2
+    }
+}
+
+test "sizes" {
+    assert parse_size("700")? == 700 && parse_size("10K")? == 10240
+    assert parse_size("1.5m")? == 1572864 && parse_size("2KB")? == 2000
+    assert (try parse_size("ten")).is_err()
+}

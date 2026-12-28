@@ -1,0 +1,509 @@
+/// The command line, both the one people type and the one a client sends its server.
+namespace brsync
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq, Show)
+pub enum DeleteWhen { Never, Before, During, After }
+
+pub struct Options {
+    pub verbose: u32
+    pub quiet: bool
+    pub recursive: bool
+    pub dirs: bool
+    pub relative: bool
+    pub links: bool
+    pub copy_links: bool
+    pub safe_links: bool
+    pub hard_links: bool
+    pub perms: bool
+    pub times: bool
+    pub omit_dir_times: bool
+    pub owner: bool
+    pub group: bool
+    pub devices: bool
+    pub specials: bool
+    pub numeric_ids: bool
+    pub dry_run: bool
+    pub checksum: bool
+    pub ignore_times: bool
+    pub size_only: bool
+    pub update: bool
+    pub existing: bool
+    pub ignore_existing: bool
+    pub whole_file: Option<bool>
+    pub inplace: bool
+    pub partial: bool
+    pub sparse: bool
+    pub one_file_system: bool
+    pub compress: bool
+    pub compress_level: u8
+    pub delete: DeleteWhen
+    pub delete_excluded: bool
+    pub max_delete: Option<u64>
+    pub ignore_errors: bool
+    pub force: bool
+    pub backup: bool
+    pub backup_dir: Vec<u8>
+    pub suffix: Vec<u8>
+    pub max_size: Option<u64>
+    pub min_size: Option<u64>
+    pub block_size: u64
+    pub bwlimit: u64
+    pub itemize: bool
+    pub stats: bool
+    pub progress: bool
+    pub human: bool
+    pub list_only: bool
+    pub remove_source: bool
+    pub server: bool
+    pub sender: bool
+    pub daemon: bool
+    pub no_detach: bool
+    pub config: Vec<u8>
+    pub address: str
+    pub port: u16
+    pub password_file: Vec<u8>
+    pub protocol: i32
+    pub checksum_seed: i32
+    pub timeout: u64
+    pub shell: Vec<u8>
+    pub remote_path: Vec<u8>
+    pub remote_args: Vec<Vec<u8>>
+    /// What the client's `-e.` says it can do.
+    pub client_info: Vec<u8>
+    pub filter: Filter
+    pub paths: Vec<Vec<u8>>
+    pub help: bool
+    pub version: bool
+}
+
+pub fn Options.new() -> Options {
+    Options {
+        verbose: 0, quiet: false, recursive: false, dirs: false, relative: false, links: false,
+        copy_links: false, safe_links: false, hard_links: false, perms: false, times: false,
+        omit_dir_times: false, owner: false, group: false, devices: false, specials: false,
+        numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
+        update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
+        partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
+        delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
+        force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
+        min_size: .None, block_size: 0, bwlimit: 0, itemize: false, stats: false, progress: false,
+        human: false, list_only: false, remove_source: false, server: false, sender: false,
+        daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
+        password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
+        shell: Vec.new(), remote_path: Vec.new(), remote_args: Vec.new(), client_info: Vec.new(),
+        filter: Filter.new(), paths: Vec.new(), help: false, version: false,
+    }
+}
+
+pub const HELP: str = """
+brsync, a file synchronizer that speaks the rsync protocol
+
+usage: brsync [OPTION]... SRC... DEST
+       brsync [OPTION]... SRC... [USER@]HOST:DEST
+       brsync [OPTION]... [USER@]HOST:SRC... DEST
+       brsync [OPTION]... rsync://[USER@]HOST[:PORT]/MODULE/SRC... DEST
+       brsync --daemon --config=FILE
+
+What to copy
+  -a, --archive            same as -rlptgoD
+  -r, --recursive          descend into directories
+  -d, --dirs               copy directories without descending
+  -R, --relative           keep the whole source path
+  -l, --links              copy symlinks as symlinks
+  -L, --copy-links         copy what symlinks point to
+      --safe-links         skip symlinks that point outside the tree
+  -H, --hard-links         keep hard links
+  -p, --perms              keep permissions
+  -t, --times              keep modification times
+  -O, --omit-dir-times     but not those of directories
+  -o, --owner              keep the owner (needs root)
+  -g, --group              keep the group
+  -D                       same as --devices --specials
+      --numeric-ids        don't match users and groups by name
+  -x, --one-file-system    stay on one file system
+      --exclude=PATTERN    skip matching files
+      --include=PATTERN    don't skip matching files
+      --exclude-from=FILE  read exclude patterns from FILE
+      --include-from=FILE  read include patterns from FILE
+  -f, --filter=RULE        add a filter rule
+      --max-size=SIZE      skip bigger files
+      --min-size=SIZE      skip smaller files
+
+What counts as changed
+  -c, --checksum           compare checksums, not size and time
+  -I, --ignore-times       don't skip files with the same size and time
+      --size-only          skip files with the same size
+  -u, --update             skip files that are newer at the destination
+      --existing           don't create files
+      --ignore-existing    don't update files
+
+At the destination
+      --delete             delete files the source doesn't have
+      --delete-before, --delete-during, --delete-after, --delete-excluded
+      --max-delete=N       delete at most N files
+      --ignore-errors      delete even after read errors
+      --force              replace directories that aren't empty
+  -b, --backup             keep replaced files, with a ~ after the name
+      --backup-dir=DIR     or in this directory
+      --suffix=SUFFIX      or with this suffix
+      --inplace            write over files instead of replacing them
+      --partial            keep partly transferred files
+  -S, --sparse             turn runs of zeros into holes
+      --remove-source-files  delete the source of each file that arrived
+  -n, --dry-run            only say what would happen
+
+How to transfer
+  -z, --compress           compress file data
+      --compress-level=N   from 1 to 9
+  -W, --whole-file         don't look for differences inside files
+  -B, --block-size=SIZE    fix the block size
+      --bwlimit=RATE       KiB per second
+      --timeout=SECONDS    give up when nothing arrives
+  -e, --rsh=COMMAND        remote shell
+      --rsync-path=PROGRAM rsync to run on the other side
+      --protocol=N         speak an older protocol (27 to 31)
+      --port=PORT          daemon port
+      --password-file=FILE read the daemon password from FILE
+
+Output
+  -v, --verbose            list files
+  -q, --quiet              only errors
+  -i, --itemize-changes    say what changed in each file
+  -h, --human-readable     sizes with units
+  -P                       same as --partial --progress
+      --progress           show progress
+      --stats              show totals
+      --list-only          list instead of copying
+      --help, --version
+"""
+
+/// A size such as `700`, `10K`, `1.5m` or `2GB`.
+pub fn parse_size(text: str) -> u64 fails { Fault } {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() && ((b[at] >= '0' && b[at] <= '9') || b[at] == '.') { at += 1 }
+    let bad = Fault.new(EXIT_SYNTAX, "invalid size: $text")
+    let number: f64 = try { std.num.parse_f64(text[0..at])? } catch { std.Malformed { .. } => fail bad }
+    let base: f64 = if at + 1 < b.len() && (b[b.len() - 1] == 'B' || b[b.len() - 1] == 'b') { 1000.0 } else { 1024.0 }
+    let scale: f64 = if at == b.len() { 1.0 } else {
+        match b[at] {
+            'b' | 'B' => 1.0,
+            'k' | 'K' => base,
+            'm' | 'M' => base * base,
+            'g' | 'G' => base * base * base,
+            't' | 'T' => base * base * base * base,
+            _ => fail bad,
+        }
+    }
+    (number * scale).to_u64()
+}
+
+priv fn number(name: str, value: str) -> u64 fails { Fault } {
+    try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Fault.new(EXIT_SYNTAX, "--$name needs a number, not \"$value\""),
+    }
+}
+
+priv fn read_patterns(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    let data = std.bytes.Bytes.new()
+    try {
+        let fd: i32 = if std.bytes.eq(path, b"-") { 0 } else { std.os.into_raw(std.os.open_bytes(path, O_RDONLY, 0)?) }
+        let chunk: Vec<u8> = std.Vec.filled(65536, 0u8)
+        loop {
+            let got: i64 = std.os.Libc.read(fd, mut chunk)?
+            if got <= 0 { break }
+            data.push_bytes(chunk[0..got.to_u64()])
+        }
+        if fd != 0 { std.os.close(std.os.from_raw(fd))? }
+    } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
+    data.into_vec()
+}
+
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "exclude" | "include" | "exclude-from" | "include-from" | "filter" | "max-size"
+            | "min-size" | "max-delete" | "backup-dir" | "suffix" | "compress-level" | "zl"
+            | "block-size" | "bwlimit" | "timeout" | "contimeout" | "rsh" | "rsync-path"
+            | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
+            | "checksum-seed" | "log-format" | "out-format" => true,
+        _ => false,
+    }
+}
+
+/// Sets the switch `name`. `false` when there's no such switch.
+priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
+    match name {
+        "verbose" => o.verbose = if on { o.verbose + 1 } else { 0 },
+        "quiet" => o.quiet = on,
+        "archive" => {
+            for part in ["recursive", "links", "perms", "times", "group", "owner", "D"] {
+                let _ = o.set_flag(part, on)
+            }
+        },
+        "recursive" => o.recursive = on,
+        "dirs" | "old-dirs" => o.dirs = on,
+        "relative" => o.relative = on,
+        "links" => o.links = on,
+        "copy-links" => o.copy_links = on,
+        "safe-links" => o.safe_links = on,
+        "hard-links" => o.hard_links = on,
+        "perms" => o.perms = on,
+        "times" => o.times = on,
+        "omit-dir-times" => o.omit_dir_times = on,
+        "owner" => o.owner = on,
+        "group" => o.group = on,
+        "D" => { o.devices = on; o.specials = on },
+        "devices" => o.devices = on,
+        "specials" => o.specials = on,
+        "numeric-ids" => o.numeric_ids = on,
+        "dry-run" => o.dry_run = on,
+        "checksum" => o.checksum = on,
+        "ignore-times" => o.ignore_times = on,
+        "size-only" => o.size_only = on,
+        "update" => o.update = on,
+        "existing" | "ignore-non-existing" => o.existing = on,
+        "ignore-existing" => o.ignore_existing = on,
+        "whole-file" => o.whole_file = .Some(on),
+        "inplace" => o.inplace = on,
+        "partial" => o.partial = on,
+        "sparse" => o.sparse = on,
+        "one-file-system" => o.one_file_system = on,
+        "compress" | "old-compress" => o.compress = on,
+        "delete" | "del" | "delete-during" => o.delete = if on { .During } else { .Never },
+        "delete-before" => o.delete = if on { .Before } else { .Never },
+        "delete-after" | "delete-delay" => o.delete = if on { .After } else { .Never },
+        "delete-excluded" => {
+            o.delete_excluded = on
+            if on && o.delete is .Never { o.delete = .During }
+        },
+        "ignore-errors" => o.ignore_errors = on,
+        "force" => o.force = on,
+        "backup" => o.backup = on,
+        "itemize-changes" => o.itemize = on,
+        "stats" => o.stats = on,
+        "progress" => o.progress = on,
+        "human-readable" => o.human = on,
+        "list-only" => o.list_only = on,
+        "remove-source-files" | "remove-sent-files" => o.remove_source = on,
+        "server" => o.server = on,
+        "sender" => o.sender = on,
+        "daemon" => o.daemon = on,
+        "detach" => o.no_detach = !on,
+        "help" => o.help = on,
+        "version" => o.version = on,
+        // Defaults of ours, or hints that change nothing on the wire.
+        "implied-dirs" | "inc-recursive" | "i-r" | "motd" | "blocking-io" | "old-args"
+            | "secluded-args" | "protect-args" | "fsync" | "msgs2stderr" => {},
+        _ => return false,
+    }
+    true
+}
+
+priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os.Libc } fails { Fault } {
+    let text: str = shown(value)
+    match name {
+        "exclude" => o.filter.add_pattern(false, value),
+        "include" => o.filter.add_pattern(true, value),
+        "exclude-from" => o.filter.add_lines(false, read_patterns(value)?),
+        "include-from" => o.filter.add_lines(true, read_patterns(value)?),
+        "filter" => o.filter.add_rule(value)?,
+        "max-size" => o.max_size = .Some(parse_size(text)?),
+        "min-size" => o.min_size = .Some(parse_size(text)?),
+        "max-delete" => o.max_delete = .Some(number(name, text)?),
+        "backup-dir" => { o.backup_dir = value.to_vec(); o.backup = true },
+        "suffix" => o.suffix = value.to_vec(),
+        "compress-level" | "zl" => {
+            o.compress_level = std.num.min(number(name, text)?, 9).to_u8()
+            o.compress = o.compress_level > 0
+        },
+        "block-size" => o.block_size = parse_size(text)?,
+        "bwlimit" => o.bwlimit = if text == "0" { 0 } else {
+            let plain: bool = value.len() > 0 && value[value.len() - 1] >= '0' && value[value.len() - 1] <= '9'
+            std.num.max(parse_size(if plain { "${text}K" } else { text })?, 512)
+        },
+        "timeout" | "contimeout" => if name == "timeout" { o.timeout = number(name, text)? },
+        "rsh" => o.shell = value.to_vec(),
+        "rsync-path" => o.remote_path = value.to_vec(),
+        "remote-option" => o.remote_args.push(value.to_vec()),
+        "protocol" => {
+            let p: u64 = number(name, text)?
+            if p < PROTOCOL_MIN.to_u64() || p > PROTOCOL_MAX.to_u64() {
+                fail Fault.new(EXIT_PROTOCOL, "--protocol must be from $PROTOCOL_MIN to $PROTOCOL_MAX")
+            }
+            o.protocol = p.to_i32()
+        },
+        "port" => o.port = number(name, text)?.to_u16(),
+        "password-file" => o.password_file = value.to_vec(),
+        "config" => o.config = value.to_vec(),
+        "address" => o.address = text,
+        "checksum-seed" => o.checksum_seed = number(name, text)?.to_i32(),
+        // A server learns from the format whether its client wants itemized changes.
+        "log-format" | "out-format" => {
+            if std.bytes.find(value, 0, value.len(), b"%i") < value.len() { o.itemize = true }
+        },
+        _ => {},
+    }
+}
+
+priv fn long_of(c: u8) -> str {
+    match c {
+        'v' => "verbose", 'q' => "quiet", 'c' => "checksum", 'a' => "archive", 'r' => "recursive",
+        'd' => "dirs", 'R' => "relative", 'b' => "backup", 'u' => "update", 'l' => "links",
+        'L' => "copy-links", 'H' => "hard-links", 'p' => "perms", 't' => "times",
+        'O' => "omit-dir-times", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
+        'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
+        'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
+        'B' => "block-size", 'T' => "temp-dir", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
+        _ => "",
+    }
+}
+
+/// Reads the arguments after the program's name.
+pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc } fails { Fault } {
+    let o = Options.new()
+    let i: u64 = 0
+    let only_paths: bool = false
+    while i < args.len() {
+        let arg: Vec<u8> = args[i].clone()
+        i += 1
+        if only_paths || arg.len() < 2 || arg[0] != '-' {
+            o.paths.push(move arg)
+            continue
+        }
+        if std.bytes.eq(arg, b"--") { only_paths = true; continue }
+        if arg[1] == '-' {
+            let eq: u64 = std.bytes.find_byte(arg, 0, arg.len(), '=')
+            let name: str = shown(arg[2..eq])
+            if takes_value(name) {
+                let value: Vec<u8> = []
+                if eq < arg.len() {
+                    value.push_bytes(arg[eq + 1..arg.len()])
+                } else if i < args.len() {
+                    value.push_bytes(args[i])
+                    i += 1
+                } else {
+                    fail Fault.new(EXIT_SYNTAX, "--$name needs a value")
+                }
+                o.set_value(name, value)?
+                continue
+            }
+            let plain: str = if name.starts_with("no-") { name[3..name.len()].clone() } else { name.clone() }
+            let known: bool = eq == arg.len() && o.set_flag(
+                if plain.len() == 1 && plain != "D" { long_of(plain.byte(0)) } else { plain },
+                !name.starts_with("no-"),
+            )
+            if !known { fail Fault.new(EXIT_SYNTAX, "unknown option: ${shown(arg)}") }
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len() {
+            let c: u8 = arg[at]
+            at += 1
+            if c == 'P' { o.partial = true; o.progress = true; continue }
+            if c == '4' || c == '6' || c == 's' { continue }
+            let name: str = long_of(c)
+            if name == "" { fail Fault.new(EXIT_SYNTAX, "unknown option: -${shown([c])}") }
+            if !takes_value(name) { let _ = o.set_flag(name, true); continue }
+            // On a server, `-e.` lists what its client can do, and swallows the rest.
+            if c == 'e' && o.server { o.client_info = arg[at..arg.len()].to_vec(); break }
+            if at < arg.len() {
+                if arg[at] == '=' { at += 1 }
+                o.set_value(name, arg[at..arg.len()])?
+            } else if i < args.len() {
+                o.set_value(name, args[i])?
+                i += 1
+            } else {
+                fail Fault.new(EXIT_SYNTAX, "-${shown([c])} needs a value")
+            }
+            break
+        }
+    }
+    if o.suffix.is_empty() && o.backup_dir.is_empty() { o.suffix = b"~".to_vec() }
+    if o.quiet && !o.server { o.verbose = 0 }
+    if !(o.delete is .Never) && !o.recursive && !o.dirs {
+        fail Fault.new(EXIT_SYNTAX, "--delete needs --recursive (-r) or --dirs (-d)")
+    }
+    o
+}
+
+/// The command that starts the other side, after the program's name.
+pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [b"--server".to_vec()]
+    if !sending { out.push(b"--sender".to_vec()) }
+    let short = std.bytes.Bytes.new()
+    short.push_byte('-')
+    for _ in 0..o.verbose { short.push_byte('v') }
+    if o.quiet { short.push_byte('q') }
+    if o.update { short.push_byte('u') }
+    if o.dry_run { short.push_byte('n') }
+    if o.links { short.push_byte('l') }
+    if o.copy_links { short.push_byte('L') }
+    if o.whole_file is .Some(on) && on { short.push_byte('W') }
+    if o.hard_links { short.push_byte('H') }
+    if o.owner { short.push_byte('o') }
+    if o.group { short.push_byte('g') }
+    if o.devices && o.specials { short.push_byte('D') }
+    if o.times { short.push_byte('t') }
+    if o.omit_dir_times { short.push_byte('O') }
+    if o.perms { short.push_byte('p') }
+    if o.recursive { short.push_byte('r') }
+    if o.dirs && !o.recursive { short.push_byte('d') }
+    if o.checksum { short.push_byte('c') }
+    if o.ignore_times { short.push_byte('I') }
+    if o.relative { short.push_byte('R') }
+    if o.one_file_system { short.push_byte('x') }
+    if o.sparse { short.push_byte('S') }
+    if o.backup { short.push_byte('b') }
+    if o.compress { short.push_byte('z') }
+    // L: symlinks can take times. f: read errors travel in the file list. C: the seed goes
+    // before the data in block checksums. Nothing here asks for incremental recursion.
+    if o.protocol >= 30 { short.push_str("e.LfxC") }
+    if short.len() > 1 { out.push(short.into_vec()) }
+    for (on, text) in [
+        (o.devices && !o.specials, "--devices"), (o.specials && !o.devices, "--specials"),
+        (o.numeric_ids, "--numeric-ids"), (o.size_only, "--size-only"),
+        (o.partial, "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
+        (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
+        (sending && o.inplace, "--inplace"), (o.safe_links, "--safe-links"),
+        (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
+        (sending && o.itemize, "--log-format=%i"),
+    ] {
+        if on { out.push(std.bytes.of_str(text)) }
+    }
+    if sending {
+        match o.delete {
+            .Before => out.push(b"--delete-before".to_vec()),
+            .During => out.push(b"--delete-during".to_vec()),
+            .After => out.push(b"--delete-after".to_vec()),
+            .Never => {},
+        }
+        if o.max_delete is .Some(n) { out.push(std.bytes.of_str("--max-delete=$n")) }
+        if !o.backup_dir.is_empty() {
+            out.push(b"--backup-dir".to_vec())
+            out.push(o.backup_dir.clone())
+        }
+    } else if !(o.delete is .Never) {
+        out.push(b"--delete".to_vec())
+    }
+    if o.max_size is .Some(n) { out.push(std.bytes.of_str("--max-size=$n")) }
+    if o.min_size is .Some(n) { out.push(std.bytes.of_str("--min-size=$n")) }
+    if o.backup && !o.suffix.is_empty() && !std.bytes.eq(o.suffix, b"~") {
+        out.push(join_bytes(b"--suffix=", o.suffix))
+    }
+    if o.block_size > 0 { out.push(std.bytes.of_str("-B${o.block_size}")) }
+    if o.timeout > 0 { out.push(std.bytes.of_str("--timeout=${o.timeout}")) }
+    if o.bwlimit > 0 { out.push(std.bytes.of_str("--bwlimit=${o.bwlimit / 1024}")) }
+    if o.compress && o.compress_level != 6 { out.push(std.bytes.of_str("--compress-level=${o.compress_level}")) }
+    if o.checksum_seed != 0 { out.push(std.bytes.of_str("--checksum-seed=${o.checksum_seed}")) }
+    for extra in o.remote_args { out.push(extra.clone()) }
+    out
+}
+
+pub fn join_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
