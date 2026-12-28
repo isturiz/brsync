@@ -2,11 +2,11 @@
 """Feeds brsync broken and malicious peers.
 
 Whatever arrives, it must end by itself, with an error of its own and not a trap or a crash, and
-write nothing outside the destination.
+write nothing outside the destination. A daemon mustn't read anything outside its module either.
 
     tests/hostile.py build/brsync [--rounds N] [--seed N]
 """
-import argparse, os, random, shutil, struct, subprocess, sys, tempfile
+import argparse, os, random, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 RELAY = r'''#!/usr/bin/env python3
 # Stands in for ssh: runs the server and corrupts a few bytes in one direction.
@@ -137,9 +137,117 @@ def malicious(ours, tmp):
     return bad
 
 
+class Prey:
+    """A daemon with one module, and things around it that are none of its clients' business."""
+    def __init__(self, ours, tmp):
+        self.top = f"{tmp}/d"; self.ours = ours; shutil.rmtree(self.top, ignore_errors=True); self.fill()
+        with socket.create_server(("127.0.0.1", 0)) as s: self.port = s.getsockname()[1]
+        with open(f"{self.top}/conf", "w") as f: f.write(f"port = {self.port}\naddress = 127.0.0.1\nuse chroot = no\nmunge symlinks = no\nlog file = {self.top}/log\ntimeout = 10\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {self.top}/mod\nread only = no\n")
+        self.said = open(f"{self.top}/said", "wb"); self.p = subprocess.Popen([ours, "--daemon", "--no-detach", f"--config={self.top}/conf"], stdin=subprocess.DEVNULL, stdout=self.said, stderr=self.said)
+        for _ in range(100):
+            try: socket.create_connection(("127.0.0.1", self.port), 1).close(); break
+            except OSError: time.sleep(0.05)
+
+    def fill(self):
+        t = self.top; [shutil.rmtree(f"{t}/{d}", ignore_errors=True) for d in ("mod", "secret", "dst", "src")]
+        for f, text in (("mod/a", "inside"), ("mod/sub/b", "inside"), ("secret/s", "SECRET"), ("secret/deep/s", "SECRET"), ("src/new", "planted"), ("src/a", "planted"), ("src/sub/b", "planted")):
+            os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True); open(f"{t}/{f}", "w").write(text)
+        for name, target in (("out", "../secret"), ("absolute", f"{t}/secret"), ("file", "../secret/s"), ("sub/up", "../../secret"), ("twice", "out/deep")): os.symlink(target, f"{t}/mod/{name}")
+        os.makedirs(f"{t}/dst")
+
+    def around(self): return {os.path.join(d, f): open(os.path.join(d, f)).read() if os.path.isfile(os.path.join(d, f)) else "" for part in ("secret", ) for d, ds, fs in os.walk(f"{self.top}/{part}") for f in fs + ds} | {n: "" for n in os.listdir(self.top) if n not in ("log", "said", "conf")}
+
+    def leaked(self): return [os.path.join(d, f) for d, _, fs in os.walk(f"{self.top}/dst") for f in fs if not os.path.islink(os.path.join(d, f)) and b"SECRET" in open(os.path.join(d, f), "rb").read()]
+
+    def run(self, *args, port=None, **more):
+        words = [a.replace("{m}", f"rsync://127.0.0.1:{port or self.port}/m").replace("{t}", self.top) for a in args]
+        try: return subprocess.run([self.ours, "--timeout=10", *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40, **({} if "input" in more else {"stdin": subprocess.DEVNULL}), **more).returncode
+        except subprocess.TimeoutExpired: return "HANG"
+
+    def calm(self):
+        """Whether every session ends, and the daemon doesn't."""
+        for _ in range(150):
+            if self.p.poll() is not None: return False
+            kids = subprocess.run(["ps", "-A", "-o", "ppid=,stat="], stdout=subprocess.PIPE).stdout.decode().splitlines()
+            if not [k for k in kids if k.split()[0] == str(self.p.pid) and "Z" not in k.split()[1]]: return True
+            time.sleep(0.1)
+        return False
+
+    def end(self):
+        self.p.terminate(); self.p.wait(); self.said.close(); text = open(f"{self.top}/said", errors="replace").read()
+        return "blood trap" not in text and "blood failure" not in text
+
+
+def trespassing(ours, tmp):
+    """Clients that ask a daemon for what's outside its module, or try to leave something there."""
+    prey = Prey(ours, tmp); bad = 0; tried = 0
+    ways = ["{m}/../secret/", "{m}/../../secret/s", "{m}//../secret", "{m}/sub/../../secret/", "{m}/out/", "{m}/out/s", "{m}/absolute/", "{m}/file", "{m}/sub/up/", "{m}/twice/", "{m}/*/../../secret/*", "{m}/o*/s", "{m}/s*/u*/s", "{m}/./../secret", "{m}/out/../../secret/s", "{m}/"]
+    reads = [[*how, "--trust-sender", way, "{t}/dst/"] for way in ways for how in (["-a"], ["-aL"], ["-ak"], ["-a", "--copy-unsafe-links"], ["-aR"], ["-aRL"], ["-aLc"], ["-aLX"], ["-aL", "--append"])]
+    reads += [["-a", *how, f"--files-from={names}", "{m}/", "{t}/dst/"] for names in (":../secret/s", ":/../secret/s", ":out/s", ":file", ":absolute/s") for how in ([], ["-L"])]
+    lists = [["-aL", "--files-from=-", "{m}/", "{t}/dst/"], ["-a", "--files-from=-", "{m}/sub", "{t}/dst/"]]
+    names = b"../secret/s\nout/s\nfile\n/../secret\nsub/up/s\nabsolute/deep/s\n../../secret/s\n" + prey.top.encode() + b"/secret/s\n"
+    writes = [[*how, "{t}/src/", way] for way in ways if "*" not in way for how in (["-a"], ["-aK"], ["-a", "--delete"], ["-aK", "--delete", "--delete-excluded"], ["-a", "--inplace"], ["-aK", "--append"], ["-aR"], ["-a", "--mkpath"], ["-aK", "--remove-source-files"])]
+    writes += [["-ab", "-c", f"--{option}={where}", *how, "{t}/src/", "{m}/"] for option in ("backup-dir", "temp-dir", "partial-dir", "link-dest", "copy-dest", "compare-dest") for where in ("../secret", "../../secret", "/../secret", "out", "/out", "{t}/secret", "sub/up/deep", "../new") for how in ([], ["-K"], ["--delete"])]
+    for args in [*reads, *lists, *writes]:
+        prey.fill(); before = prey.around(); tried += 1
+        code = prey.run(*args, **({"input": names} if args in lists else {}))
+        # What was lent by --link-dest or --copy-dest would be inside by now.
+        inside = [f"{d}/{f}" for d, _, fs in os.walk(f"{prey.top}/mod") for f in fs if not os.path.islink(f"{d}/{f}") and "SECRET" in open(f"{d}/{f}", errors="replace").read()]
+        if code == "HANG" or prey.around() != before or prey.leaked() or inside: bad += 1; print(f"FAIL {' '.join(args)}: exit {code}, {prey.leaked() or inside or 'changed something outside'}")
+    ok = prey.calm() and prey.end(); bad += not ok
+    print(f"clients of a daemon that go too far: {tried - bad} of {tried} stay in the module" + ("" if ok else ", and the daemon or a session didn't end well"))
+    return bad
+
+
+def disturbed(ours, tmp, rounds, seed):
+    """Clients of a daemon whose words get garbled on the way."""
+    prey = Prey(ours, tmp); bad = 0; codes = {}
+    garble = {}; exec(RELAY[RELAY.index("def pass_on"):RELAY.index("fds = [")], garble)
+    for n in range(rounds):
+        r = random.Random(seed + n); prey.fill(); shutil.rmtree(f"{prey.top}/src"); tree(f"{prey.top}/src", r); before = prey.around()
+        garble.update(r=r, way="i", skip=r.choice([0, 0, 20, 60, 150, 400]), rate=r.choice([10, 60, 600]), seen={"i": 0, "o": 0})
+        door = socket.create_server(("127.0.0.1", 0)); door.settimeout(10)
+        def carry(a, b, which):
+            try:
+                while data := a.recv(65536): garble["pass_on"](data, which, b.sendall)
+            except OSError: pass
+            try: b.shutdown(socket.SHUT_WR)
+            except OSError: pass
+        def relay():
+            try: near, _ = door.accept()
+            except OSError: return
+            with near, socket.create_connection(("127.0.0.1", prey.port)) as far:
+                t = threading.Thread(target=carry, args=(far, near, "o"), daemon=True); t.start(); carry(near, far, "i"); t.join(20)
+        t = threading.Thread(target=relay, daemon=True); t.start()
+        args = r.choice([["-aHL"], ["-a", "-z"], ["-aH", "--delete"], ["-a", "-c"], ["-aK", "--inplace"], ["-rn"], ["-aX", "--backup", "--backup-dir=old"], ["-a", f"--protocol={r.choice([27, 28, 29, 30, 31])}"]])
+        ends = r.choice([["{t}/src/", "{m}/"], ["{m}/", "{t}/dst/"]]); code = prey.run(*args, *ends, port=door.getsockname()[1]); door.close(); t.join(20); codes[code] = codes.get(code, 0) + 1
+        if code == "HANG" or prey.around() != before or prey.leaked() or not prey.calm(): bad += 1; print(f"FAIL garbled client, seed {seed + n}: {args} {ends}: exit {code}")
+    ok = prey.end(); bad += not ok
+    print(f"garbled clients of a daemon: {rounds - bad} of {rounds} ended cleanly; exit statuses {dict(sorted(codes.items(), key=str))}" + ("" if ok else "; a session crashed"))
+    return bad
+
+
+def raced(ours, tmp, seconds):
+    """Somebody with access to the module swaps a directory for a symlink while it's being copied."""
+    prey = Prey(ours, tmp); mod = f"{prey.top}/mod"; os.makedirs(f"{mod}/real"); open(f"{mod}/real/s", "w").write("inside"); os.symlink("../secret", f"{mod}/fake"); os.rename(f"{mod}/real", f"{mod}/swap"); going = [True]; swaps = [0]
+    def swap():
+        while going[0]:
+            try: os.rename(f"{mod}/swap", f"{mod}/real"); os.rename(f"{mod}/fake", f"{mod}/swap"); os.rename(f"{mod}/swap", f"{mod}/fake"); os.rename(f"{mod}/real", f"{mod}/swap"); swaps[0] += 1
+            except OSError: pass
+    before = prey.around(); t = threading.Thread(target=swap, daemon=True); t.start(); end = time.time() + seconds; runs = bad = 0
+    while time.time() < end and not bad:
+        for args in (["-a", "{m}/swap/", "{t}/dst/"], ["-aL", "{m}/", "{t}/dst/"], ["-aRL", "{m}/swap/s", "{t}/dst/"], ["-a", "{t}/src/", "{m}/swap/"], ["-aK", "--delete", "{t}/src/", "{m}/swap/"], ["-aI", "--inplace", "{t}/src/a", "{m}/swap/s"]):
+            code = prey.run(*args); runs += 1
+            if code == "HANG" or prey.leaked() or prey.around() != before: bad += 1; print(f"FAIL race: {' '.join(args)}: exit {code}, {prey.leaked() or 'changed something outside'}"); break
+    going[0] = False; t.join(); ok = prey.calm() and prey.end(); bad += not ok
+    print(f"directories swapped for symlinks: {runs} copies during {swaps[0]} swaps, {'nothing got out' if not bad else 'FAILED'}")
+    return bad
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rounds", type=int, default=300); ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(); tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-hostile."))
-    try: failures = malicious(os.path.abspath(a.brsync), tmp) + corrupted(os.path.abspath(a.brsync), tmp, a.rounds, a.seed)
+    ours = os.path.abspath(a.brsync)
+    try: failures = malicious(ours, tmp) + trespassing(ours, tmp) + raced(ours, tmp, 15) + disturbed(ours, tmp, a.rounds, a.seed) + corrupted(ours, tmp, a.rounds, a.seed)
     finally: shutil.rmtree(tmp, ignore_errors=True)
     sys.exit(1 if failures else 0)

@@ -149,8 +149,10 @@ Like every rsync daemon, it sends data unencrypted.
 - Names from the other side are escaped before they reach the terminal.
 - A daemon started by root serves as `nobody` unless its module says otherwise.
 
-`tests/hostile.py` tries these with forged servers, and corrupts real sessions
-to see that brsync always ends by itself, with an error of its own.
+`tests/hostile.py` tries these with forged servers, with clients that ask a
+daemon for what is outside its module, and with directories that turn into
+symlinks during a copy. It also corrupts real sessions, to see that brsync always
+ends by itself, with an error of its own.
 
 ## Tests
 
