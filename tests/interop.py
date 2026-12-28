@@ -236,6 +236,17 @@ def compare_dest(s, d): snapshots(s, d)
 @scenario("-a --link-dest=../prev --delete", itemize=False)
 def link_dest_over_files(s, d): snapshots(s, d); write(f"{d}/a.txt", "old"); write(f"{d}/extra"); write(f"{d}/sub/b", "bee\n", T0 + 5, 0o600)
 
+def outdated(s, d): snapshots(s, d); write(f"{d}/script", "old", T0 - 9); write(f"{d}/sub/b", "old", T0 - 9); write(f"{d}/sub/deep/c", "old", T0 - 9); write(f"{d}/big", "old", T0 - 9)
+
+@scenario("-a --link-dest=../prev", itemize=False)
+def link_dest_replaces(s, d): outdated(s, d)
+
+@scenario("-a --compare-dest=../prev", itemize=False)
+def compare_dest_removes(s, d): outdated(s, d)
+
+@scenario("-a --copy-dest=../prev", itemize=False)
+def copy_dest_replaces(s, d): outdated(s, d)
+
 NAMES = "a.txt\n# comment\n; another\n\nsub/deep/c\n/sub.x\nsub-dash/\n../../climb\nabsent\n"
 
 @scenario("-a --files-from=NAMES", files_from=NAMES)
@@ -608,6 +619,114 @@ def cvs_rules(s, d): cvs_exclude(s, d)
 @scenario(["-a", "--filter=: .r"], itemize=False, only_status_and_count=True, push_only=True)
 def bad_filter_file(s, d): write(f"{s}/f"); write(f"{s}/.r", "nonsense\n")
 
+def seen(s, d):
+    """Files last read long ago, some of them copied before."""
+    basic(s); os.mkfifo(f"{s}/pipe"); write(f"{d}/a.txt", "hello\n"); write(f"{d}/sub/b", "old", T0 - 9)
+    for b, _, fs in os.walk(s):
+        for f in fs: os.utime(f"{b}/{f}", (T0 - 5000, os.lstat(f"{b}/{f}").st_mtime), follow_symlinks=False)
+    os.utime(f"{d}/a.txt", (T0 - 7000, T0))
+
+# Protocol 27 has no room for the flag, and stock rsync fails.
+@scenario("-aU", protocols=(28, 29, 30, 31), atimes=True)
+def atimes(s, d): seen(s, d)
+
+@scenario("-aUU --no-whole-file", atimes=True, linux=True)
+def atimes_untouched(s, d): seen(s, d)
+
+@scenario("-rlU --size-only", atimes=True, check_times=False)
+def atimes_alone(s, d): seen(s, d)
+
+@scenario("-ac --open-noatime", linux=True, source_atimes=True)
+def open_noatime(s, d): seen(s, d)
+
+def munged(s, d): write(f"{s}/f"); os.symlink("f", f"{s}/plain"); os.symlink("/rsyncd-munged/../x", f"{s}/munged"); os.symlink("/rsyncd-munged/", f"{s}/nothing"); os.symlink("old", f"{d}/plain")
+
+@scenario("-a --munge-links", protocols=(29, 31))
+def munge_links(s, d): munged(s, d)
+
+@scenario("-a -M--munge-links", protocols=(29, 31))
+def munge_links_there(s, d): munged(s, d)
+
+@scenario("-av --safe-links --munge-links", itemize=False)
+def munge_safe_links(s, d): munged(s, d)
+
+@scenario("-a --no-super")
+def without_powers(s, d): owners(s, d) if os.geteuid() == 0 else basic(s)
+
+@scenario("-a", linux=True)
+def device_file(s, d): pass
+device_file.sources = lambda s: ["/dev/null"]
+
+@scenario("-a --super", linux=True, itemize=False)
+def device_file_super(s, d): write(f"{s}/f")
+device_file_super.sources = lambda s: ["/dev/null", f"{s}/f"]
+
+@scenario("-rt --copy-devices", linux=True, check_times=False)
+def copy_devices(s, d): write(f"{s}/f")
+copy_devices.sources = lambda s: ["/dev/null", f"{s}/f"]
+
+@scenario("-a --write-devices", linux=True, root=True)
+def write_devices(s, d):
+    for n in ("null", "other"): write(f"{s}/{n}", text(300_000))
+    os.mknod(f"{d}/null", 0o600 | stat.S_IFCHR, os.makedev(1, 3)); write(f"{d}/other", "x")
+
+@scenario("-a --copy-as=nobody", linux=True, root=True)
+def copy_as(s, d): basic(s); os.chmod(d, 0o777); write(f"{s}/secret", "s", mode=0o600)
+
+@scenario("-a --copy-as=nobody:daemon", linux=True, root=True, push_only=True)
+def copy_as_group(s, d): basic(s); os.chmod(d, 0o777); write(f"{s}/daemons", "s", mode=0o640); os.chown(f"{s}/daemons", 0, 1)
+
+@scenario("-a --trust-sender")
+def trust_sender(s, d): basic(s)
+
+def through_links(s, d):
+    """Sources reached through symlinks, in and out of the tree."""
+    basic(s); write(f"{s}/../out/o", "o"); write(f"{s}/../out/d/e", "e"); os.symlink("sub", f"{s}/in"); os.symlink("../out", f"{s}/away"); os.symlink("in", f"{s}/twice")
+
+@scenario("-aR", protocols=(29, 31))
+def relative_through_links(s, d): through_links(s, d)
+relative_through_links.sources = lambda s: [f"{s}/./in/b", f"{s}/./in/deep", f"{s}/./twice/b", f"{s}/./link"]
+
+# A stock daemon lists these files and then can't open them.
+@scenario("-aR")
+def relative_through_links_outside(s, d): through_links(s, d)
+relative_through_links_outside.sources = lambda s: [f"{s}/./away/d"]
+
+@scenario("-a --files-from=NAMES", files_from="in/b\naway/o\ntwice/deep/c\nin\nlink\n", itemize=False)
+def files_from_through_links(s, d): through_links(s, d)
+
+@scenario("-a --no-R --files-from=NAMES", files_from="in/b\naway/d/e\n", itemize=False)
+def files_from_flat_through_links(s, d): through_links(s, d)
+
+# Names of the running user's own symlinks are followed in every path that an option gives.
+@scenario("-a --backup-dir={W}/way/kept --temp-dir={W}/way/tmp --exclude-from={W}/way/ex --link-dest={W}/way/prev", itemize=False)
+def options_through_links(s, d):
+    basic(s); write(f"{d}/a.txt", "old", T0 - 9); w = os.path.dirname(s); os.makedirs(f"{w}/real/tmp"); write(f"{w}/real/ex", "dangling\n"); os.symlink("real", f"{w}/way"); shutil.copytree(s, f"{w}/real/prev", symlinks=True); settle(f"{w}/real/prev")
+
+def foreign(s, d):
+    """evil/ is somebody else's symlink to a directory with the destination and a list of patterns."""
+    basic(s); w = os.path.dirname(s); write(f"{w}/ex", "link\n"); write(f"{d}/a.txt", "old", T0 - 9); os.symlink(".", f"{w}/evil"); os.chown(f"{w}/evil", 1234, 1234, follow_symlinks=False)
+
+@scenario("-a", linux=True, root=True)
+def foreign_link_to_destination(s, d): foreign(s, d)
+foreign_link_to_destination.target = lambda d: f"{os.path.dirname(d)}/evil/dst/"
+
+@scenario("-a --exclude-from={W}/evil/ex", linux=True, root=True)
+def foreign_link_to_patterns(s, d): foreign(s, d)
+
+@scenario("-a --backup-dir={W}/evil/kept", linux=True, root=True, itemize=False, only="a.txt")
+def foreign_link_to_backups(s, d): foreign(s, d)
+
+@scenario("-a --insecure-links -M--insecure-links --exclude-from={W}/evil/ex --backup-dir={W}/evil/kept", linux=True, root=True)
+def insecure_links(s, d): foreign(s, d)
+insecure_links.target = foreign_link_to_destination.target
+
+@scenario("-a --confine-root={W}/dst -M--confine-root={W}/dst --backup-dir={W}/kept", itemize=False, only="a.txt")
+def confine_backups(s, d): basic(s); write(f"{d}/a.txt", "old", T0 - 9)
+
+@scenario("-a --confine-root={W}/src --files-from={W}/src/names")
+def confine_root(s, d): through_links(s, d); write(f"{s}/names", "in/b\naway/o\na.txt\n")
+
 
 # ---- symlinks followed or kept, empty directories, sources that aren't there
 
@@ -923,6 +1042,7 @@ def snapshot(root, opts):
             rec = [oct(st.st_mode), st.st_uid, st.st_gid]
             times = opts.get("check_times", True) and not (stat.S_ISDIR(st.st_mode) and opts.get("no_dir_times")) and not (stat.S_ISLNK(st.st_mode) and opts.get("no_link_times"))
             if times and not (sys.platform == "darwin" and stat.S_ISFIFO(st.st_mode)): rec.append(int(st.st_mtime) if st.st_mtime < T0 + 10_000_000 else "now")
+            if opts.get("atimes") and not stat.S_ISDIR(st.st_mode): rec.append(int(st.st_atime) if st.st_atime < T0 + 10_000_000 else "now")
             if stat.S_ISREG(st.st_mode):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
@@ -982,18 +1102,29 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
         # Which files share their inode with the earlier copy.
         result["shared"] = sorted(os.path.relpath(f"{b}/{f}", d) for b, _, fs in os.walk(d) for f in fs
                                   if os.path.isfile(p := f"{prev}/{os.path.relpath(f'{b}/{f}', d)}") and not os.path.islink(p) and os.path.samefile(p, f"{b}/{f}"))
+    if sc.get("source_atimes"): result["source"] = snapshot(s, dict(opts, atimes=True))
     if getattr(fn, "compare_source", False): result["source"] = snapshot(s, dict(opts, check_times=False))
+    if "only" in sc: result["files"] = {k: v for k, v in result["files"].items() if k == sc["only"].encode()}
     if sc.get("only_status_and_count"): result["files"] = len(result["files"])
     return result
 
 
 CONF = """port = {port}
 address = 127.0.0.1
-{stock}{root}[open]
+munge symlinks = no
+{root}[open]
 path = {work}
 read only = no
 [closed]
 path = {work}
+[linked]
+path = {work}
+use chroot = no
+read only = no
+[munged]
+path = {work}
+read only = no
+munge symlinks = yes
 [locked]
 path = {work}
 read only = no
@@ -1042,7 +1173,7 @@ def other_checks(ours, ctx):
 
 def start_daemon(program, port, ctx):
     conf = f"{ctx.tmp}/conf.{port}"
-    with open(conf, "w") as f: f.write(CONF.format(port=port, stock="munge symlinks = no\n" if program == shutil.which(ctx.rsync) else "", work=f"{ctx.tmp}/w", tmp=ctx.tmp, root=ROOT_CONF.format(work=f"{ctx.tmp}/w") if os.geteuid() == 0 else ""))
+    with open(conf, "w") as f: f.write(CONF.format(port=port, work=f"{ctx.tmp}/w", tmp=ctx.tmp, root=ROOT_CONF.format(work=f"{ctx.tmp}/w") if os.geteuid() == 0 else ""))
     p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1", port), 1).close(); return p
@@ -1059,7 +1190,7 @@ def daemon_checks(ours, ref, ctx):
     results = []
     def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL daemon {name}\n    {detail}")
     try:
-        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source", "link_dest", "files_from")]
+        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source", "link_dest", "files_from", "backup_dir", "partial_dir", "delay_updates", "temp_dir", "relative_through_links")]
         # Without chroot, a stock 3.5.0 daemon finds none of the files that --files-from names, and says
         # they vanished. It can't be the measure of that.
         if os.geteuid() != 0: chosen = [s for s in chosen if s["name"] != "files_from"]
@@ -1094,6 +1225,28 @@ def daemon_checks(ours, ref, ctx):
                 code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
                 for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0), (f"--early-input={ctx.tmp}/early", 0), (f"--early-input={ctx.tmp}/early-big", 5), (f"--early-input={ctx.tmp}/none", 5)):
                     code, out = go(client, "-a", option, f"{url}/open/f", f"{ctx.tmp}/got"); check(f"{option} {who}", code == expected, (code, out))
+        # Paths with symlinks and wildcards: stock rsync says what they mean.
+        shutil.rmtree(w); basic(f"{w}/m"); write(f"{w}/m/st*r", "odd"); write(f"{w}/m/star", "even"); write(f"{w}/out/o", "o"); os.symlink("sub", f"{w}/m/in"); os.symlink("../out", f"{w}/m/away"); settle(w)
+        for path in ("m/in/b", "m/in/", "m/in", "m/s*", "m/*/b", "m/st\\*r", "m/st[a]r", "m/none*", "m/*/", "*/a.txt", "m/.*", "m/su?/deep", "m/away/../in/b"):
+            seen = {}
+            for program, server in ((ref, ref), (ref, ours), (ours, ours)):
+                got = f"{ctx.tmp}/got3"; shutil.rmtree(got, ignore_errors=True); code, out = go(program, "-a", "--out-format=%i %n", f"rsync://127.0.0.1:{ports[server]}/linked/{path}", f"{got}/")
+                seen[program, server] = code, snapshot(got, dict(check_times=False)) if os.path.isdir(got) else None
+            for who, what in seen.items(): check(f"path {path} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
+        # Where several places match, stock rsync picks one, and ours refuses.
+        for path in ("m/in/", "m/su[b]/", "m/in/new/", "m/newer"):
+            seen = {}
+            for program, server in ((ref, ref), (ref, ours), (ours, ours)):
+                shutil.rmtree(f"{w}/m"); basic(f"{w}/m"); os.symlink("sub", f"{w}/m/in"); settle(w)
+                code, out = go(program, "-a", f"{w}/out/o", f"rsync://127.0.0.1:{ports[server]}/linked/{path}")
+                seen[program, server] = code, snapshot(f"{w}/m", dict(check_times=False))
+            for who, what in seen.items(): check(f"writing to path {path} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
+        for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+            shutil.rmtree(f"{w}/k", ignore_errors=True); shutil.rmtree(f"{w}/back", ignore_errors=True); url = f"rsync://127.0.0.1:{ports[server]}/munged"
+            codes = go(program, "-a", f"{w}/m/", f"{url}/k/")[0], go(program, "-a", f"{url}/k/", f"{w}/back/")[0]
+            links = [os.readlink(f"{w}/{x}/link") for x in ("k", "back")]
+            check(f"munged module {program} {server}", codes == (0, 0) and links == ["/rsyncd-munged/a.txt", "a.txt"], (codes, links))
+        shutil.rmtree(w); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
         # Ours never follows a symlink out of a module, in any part of a path.
         url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
         for path in ("escape/secret", "escape/", "../out/secret", "dir/../../out/secret", "/../out/"):
@@ -1101,7 +1254,7 @@ def daemon_checks(ours, ref, ctx):
             check(f"reading {path}", not any("secret" in f for _, _, f in os.walk(leak)), "read a file outside the module")
         for path in ("escape/planted", "escape/", "../out/planted"):
             go(ref, "-a", f"{w}/f", f"{url}/{path}"); check(f"writing {path}", os.listdir(f"{ctx.tmp}/out") == ["secret"], os.listdir(f"{ctx.tmp}/out"))
-        for option in ("--exclude-from=/etc/passwd", "--backup-dir=/tmp", f"--log-file={ctx.tmp}/planted"):
+        for option in ("--exclude-from=/etc/passwd", "--insecure-links", "--copy-devices", "--copy-as=root", f"--log-file={ctx.tmp}/planted"):
             code, out = go(ref, "-a", f"-M{option}", f"{url}/f", f"{ctx.tmp}/got2"); check(f"refuses {option}", code != 0 and b"root:" not in out, (code, out))
     finally:
         for d in daemons: d.terminate(); d.wait()
@@ -1135,6 +1288,7 @@ OPENRSYNC_DIFFERS = {
     "chosen_zlib_md5": "doesn't negotiate", "chosen_zlibx_xxh64": "doesn't negotiate", "chosen_zstd_md4": "doesn't negotiate",
     "delete_excluded": "breaks the protocol, against stock rsync as well", "protect_and_hide": "ignores the side of a rule",
     "patterns": "**/ doesn't match at the root", "existing": "creates directories", "backup_suffix": "backs up with mode 0",
+    "link_dest_replaces": "doesn't", "compare_dest_removes": "doesn't", "copy_dest_replaces": "aborts",
     "backup_dir": "deletes the backups", "backup": "changes directory times", "relative": "has no /./",
     "one_level": "changes directory times", "remove_source": "leaves directories' links",
     "link_dest": "links files whose mode differs", "link_dest_over_files": "the same", "link_dest_twice": "fails an assertion",
@@ -1149,6 +1303,8 @@ OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "d
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "one_thread", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
+OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
+OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 

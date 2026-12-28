@@ -170,7 +170,7 @@ pub fn Filter.add_cvs(mut f: Filter, own: Vec<Vec<u8>>, perishable: bool) {
 }
 
 /// Reads a rule that may name a file to read now, as `--filter` takes it.
-pub fn Filter.add_filter(mut f: Filter, text: [u8]) needs { std.os.Libc } fails { Fault } {
+pub fn Filter.add_filter(mut f: Filter, text: [u8]) needs { std.os.Libc, Posix } fails { Fault } {
     match parse_line(text, Merge.plain())? {
         .Now { merge } => {
             let file: Vec<u8> = merge.file.clone()
@@ -180,9 +180,9 @@ pub fn Filter.add_filter(mut f: Filter, text: [u8]) needs { std.os.Libc } fails 
     }
 }
 
-priv fn Filter.read_now(mut f: Filter, path: [u8], m: Merge, depth: u32) needs { std.os.Libc } fails { Fault } {
+priv fn Filter.read_now(mut f: Filter, path: [u8], m: Merge, depth: u32) needs { std.os.Libc, Posix } fails { Fault } {
     if depth > 16 { fail Fault.new(EXIT_SYNTAX, "filter files that merge each other: ${shown(path)}") }
-    let data: Vec<u8> = read_patterns(path)?
+    let data: Vec<u8> = read_patterns(f.trust, path)?
     for (line, number) in rule_lines(data, m.words) {
         let label = Fault.new(EXIT_SYNTAX, "in ${shown(path)}, line $number")
         match (try { parse_line(line, m)? } catch { Fault { code, message } => fail Fault.new(code, "$message (${label.message})") }) {
@@ -257,7 +257,7 @@ pub fn Filter.start(mut f: Filter, move root: Vec<u8>, listed: bool, confined: b
 }
 
 /// Reads the filter files of `dir` and of everything above it that wasn't read yet.
-pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Libc } fails { Fault } {
+pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Libc, Posix } fails { Fault } {
     if f.merges.is_empty() || f.scopes.by_dir.contains(dir.to_vec()) { return }
     let is_root: bool = std.bytes.eq(dir, b".")
     let above: Vec<Vec<Rule>> = []
@@ -279,7 +279,7 @@ pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Lib
         let cleared: bool = !m.inherit && !is_root
         if cleared && !above[k].is_empty() { changed = true }
         // A root that only holds what is copied keeps its plain files to itself.
-        let data: Option<Vec<u8>> = if is_root && !f.scopes.listed && !m.from_root { .None } else { read_in_tree(mut tree, join_path(dir, m.file))? }
+        let data: Option<Vec<u8>> = if is_root && !f.scopes.listed && !m.from_root { .None } else { read_in_tree(mut tree, join_path(dir, m.file), f.trust, f.scopes.confined)? }
         if data is .Some(d) {
             let label: Vec<u8> = join_path(join_path(f.scopes.root, dir), m.file)
             let place: Vec<u8> = if is_root { Vec.new() } else { dir.to_vec() }
@@ -317,7 +317,7 @@ priv fn Filter.read_rules(f: Filter, data: [u8], m: Merge, label: [u8], strip: V
 }
 
 /// The rules `m` finds in the directories above the transfer's root, nearest first.
-priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc } fails { Fault } {
+priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc, Posix } fails { Fault } {
     let out: Vec<Rule> = []
     let root: Vec<u8> = f.scopes.root.clone()
     let at: u64 = root.len()
@@ -326,7 +326,7 @@ priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc
         if root[at] != '/' || at + 1 == root.len() { continue }
         let dir: Vec<u8> = if at == 0 { b"/".to_vec() } else { root[0..at].to_vec() }
         let path: Vec<u8> = join_path(dir, m.file)
-        let data: Option<Vec<u8>> = if f.scopes.confined { read_in_module(path[1..path.len()])? } else { read_if_there(path)? }
+        let data: Option<Vec<u8>> = if f.scopes.confined { read_in_module(path[1..path.len()])? } else { read_if_there(path, f.trust)? }
         if data is .Some(d) {
             let own: Vec<Rule> = []
             let cleared: bool = f.read_rules(d, m, path, Vec.new(), root[at + 1..root.len()].to_vec(), mut own)?
@@ -341,27 +341,28 @@ priv fn Filter.rules_above(f: Filter, m: Merge) -> Vec<Rule> needs { std.os.Libc
 /// Rule files have no reason to be bigger.
 priv const RULES_MAX: u64 = 16777216
 
-priv fn read_if_there(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
-    try {
-        let fd: std.os.Fd = std.os.open_bytes(path, O_RDONLY | cloexec_flag() | nonblock_flag(), 0)?
-        defer std.os.close(move fd) ?? ()
-        read_rule_file(fd, path)?
-    } catch {
-        std.os.Errno { code } => {
-            if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.EACCES { return .None }
-            fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", std.os.Errno { code })
-        },
-        Fault { code, message } => fail Fault { code, message },
-    }
+priv fn read_if_there(path: [u8], trust: Trust) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
+    let root: Tree = try { Tree.open(b"/")? } catch { std.os.Errno { .. } => return .None }
+    defer Tree.close(move root)
+    read_rule_file(root.root_dir(), path, path, trust, false)?
 }
 
-/// A rule file below a tree's root. Symlinks on the way are refused, as for any other file.
-priv fn read_in_tree(mut tree: Tree, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+/// A rule file below a tree's root. In a daemon's module it can't be a symlink.
+priv fn read_in_tree(mut tree: Tree, path: [u8], trust: Trust, confined: bool) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
+    let dir = try { tree.parent(path)? } catch { std.os.Errno { .. } => return .None }
+    read_rule_file(dir, leaf_of(path), path, trust, confined)?
+}
+
+priv fn read_rule_file(dir: std.os.BorrowedDirFd, name: [u8], path: [u8], trust: Trust, confined: bool) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
     try {
-        let dir = tree.parent(path)?
-        let fd: std.os.Fd = dir.open_at_bytes(leaf_of(path), O_RDONLY | std.os.o_nofollow() | cloexec_flag() | nonblock_flag(), 0)?
+        let flags: i32 = O_RDONLY | nonblock_flag()
+        let fd: std.os.Fd = if confined { dir.open_at_bytes(name, flags | std.os.o_nofollow() | cloexec_flag(), 0)? } else {
+            let s: Spot = Spot.find_from(dir.open_dir_at_bytes(b".")?, trust, name)?
+            defer Spot.close(move s)
+            s.open(flags, 0)?
+        }
         defer std.os.close(move fd) ?? ()
-        read_rule_file(fd, path)?
+        read_rules_of(fd, path)?
     } catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP || code == std.os.EACCES { return .None }
@@ -371,13 +372,13 @@ priv fn read_in_tree(mut tree: Tree, path: [u8]) -> Option<Vec<u8>> needs { std.
     }
 }
 
-priv fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { Fault } {
+priv fn read_in_module(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { Fault } {
     let module: Tree = try { Tree.open(b".")? } catch { std.os.Errno { .. } => return .None }
     defer Tree.close(move module)
-    read_in_tree(mut module, path)?
+    read_in_tree(mut module, path, Trust.new(), true)?
 }
 
-priv fn read_rule_file(fd: std.os.Fd, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno, Fault } {
+priv fn read_rules_of(fd: std.os.Fd, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno, Fault } {
     let m = Meta.from_stat(fd.fstat()?)
     if !is_reg(m.mode) { return .None }
     let out = std.bytes.Bytes.new()

@@ -102,17 +102,9 @@ priv fn connect(host: str, port: u16, o: Options) -> (i32, str) needs { std.os.L
 
 priv fn first_line(text: [u8]) -> Vec<u8> { text[0..std.bytes.find_byte(text, 0, text.len(), '\n')].to_vec() }
 
-priv fn read_file(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
-    let fd: std.os.Fd = std.os.open_bytes(path, O_RDONLY | cloexec_flag(), 0)?
-    defer std.os.close(move fd) ?? ()
-    let out = std.bytes.Bytes.new()
-    while out.read_from_fd(fd, 65536)? > 0 {}
-    out.into_vec()
-}
-
-priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { Fault } {
+priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, Posix, std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { Fault } {
     if !o.password_file.is_empty() {
-        let text: Vec<u8> = try { read_file(o.password_file)? } catch { e => fail Fault.os(EXIT_SYNTAX, "can't read ${shown(o.password_file)}", e) }
+        let text: Vec<u8> = try { read_trusted(o.trust(), o.password_file)? } catch { e => fail Fault.os(EXIT_SYNTAX, "can't read ${shown(o.password_file)}", e) }
         return first_line(text)
     }
     if std.os.env_bytes("RSYNC_PASSWORD") is .Some(p) { return p.into_vec() }
@@ -146,7 +138,7 @@ pub fn run_with_daemon(
     greet(mut c, o.protocol)?
 
     if !o.early_input.is_empty() {
-        let data: Vec<u8> = try { read_file(o.early_input)? } catch { e => fail Fault.os(EXIT_START, "can't read ${shown(o.early_input)}", e) }
+        let data: Vec<u8> = try { read_trusted(o.trust(), o.early_input)? } catch { e => fail Fault.os(EXIT_START, "can't read ${shown(o.early_input)}", e) }
         if data.len() > EARLY_MAX { fail Fault.new(EXIT_START, "${shown(o.early_input)} has more than $EARLY_MAX bytes") }
         if !data.is_empty() {
             c.write("$EARLY_INPUT${data.len()}\n")?
@@ -184,6 +176,7 @@ pub fn run_with_daemon(
     }
     c.write(stop)?
     c.flush()?
+    copy_as(o)?
     if !sending { ask_for(mut o, [path_in_module(p, as_text(module), o.relative) for p in far_paths])? }
     o.paths = local.clone()
     let totals = Totals {}
@@ -205,6 +198,10 @@ pub struct Module {
     /// Who a daemon started by root becomes for this module: a name or a number.
     pub user: str
     pub group: str
+    /// Whether symlinks are kept disarmed here. By default only without `use chroot`, as in stock
+    /// rsync, where that decides whether other programs share the module's idea of the root.
+    pub munge: Option<bool>
+    pub chroot: Option<bool>
 }
 
 pub struct DaemonConfig {
@@ -223,7 +220,7 @@ pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
     let defaults = Module {
         name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
         users: Vec.new(), secrets: Vec.new(), rules: Filter.new(),
-        user: "nobody", group: "",
+        user: "nobody", group: "", munge: .None, chroot: .None,
     }
     let number: u64 = 0
     for raw in text.lines() {
@@ -273,16 +270,17 @@ priv fn set_module(mut m: Module, key: str, value: str) -> bool {
         "uid" => m.user = value.clone(),
         "gid" => m.group = value.clone(),
         "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
-        // It never leaves the module's directory anyway, by refusing symlinks on the way.
-        "usechroot" => {},
+        "mungesymlinks" => m.munge = .Some(yes(value)),
+        // It never leaves the module's directory anyway, whatever symlinks there are.
+        "usechroot" => m.chroot = if value == "unset" { .None } else { .Some(yes(value)) },
         _ => return false,
     }
     true
 }
 
-priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc } fails { Fault } {
+priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc, Posix } fails { Fault } {
     let path: Vec<u8> = if o.config.is_empty() { b"/etc/rsyncd.conf".to_vec() } else { o.config.clone() }
-    let text: Vec<u8> = try { read_file(path)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
+    let text: Vec<u8> = try { read_trusted(Trust.new(), path)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
     DaemonConfig.parse(as_text(text))?
 }
 
@@ -352,7 +350,7 @@ priv fn serve_connection(config: DaemonConfig) -> u8
         wanted = c.read_line()?
     }
     if !config.motd.is_empty() {
-        let motd: Vec<u8> = read_file(config.motd) ?? Vec.new<u8>()
+        let motd: Vec<u8> = read_trusted(Trust.new(), config.motd) ?? Vec.new<u8>()
         if !motd.is_empty() { c.write(motd)?; c.write("\n")? }
     }
     if wanted == "" || wanted == "#list" {
@@ -381,6 +379,7 @@ priv fn serve_connection(config: DaemonConfig) -> u8
             return refuse(mut c, "chdir failed")?
         },
     }
+    let munge: bool = module.munge ?? !(module.chroot ?? (Posix.geteuid() == 0))
     if !drop_root(module) { return refuse(mut c, "can't change user")? }
     c.write("@RSYNCD: OK\n")?
     c.flush()?
@@ -397,6 +396,8 @@ priv fn serve_connection(config: DaemonConfig) -> u8
         Fault { message, .. } => { refusal = message; Options.new() },
     }
     o.server = true
+    o.munge_links = munge
+    if munge { try { check_munging()? } catch { Fault { message, .. } => { refusal = message } } }
     if refusal == "" {
         if o.sender && module.write_only { refusal = "module ${module.name} is write only" }
         else if !o.sender && module.read_only { refusal = "module ${module.name} is read only" }
@@ -404,7 +405,9 @@ priv fn serve_connection(config: DaemonConfig) -> u8
         else if o.daemon { refusal = "a daemon doesn't start another" }
     }
     // The first path is ".", as for any server. The others start with the module's name.
-    for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
+    let paths: Vec<Vec<u8>> = [b".".to_vec()]
+    for i in 1..o.paths.len() { paths.append_move(expand_path(path_in_module(o.paths[i], module.name, o.relative), true)) }
+    o.paths = move paths
     // The module's own rules come before the client's.
     let rules: Vec<Rule> = [r.clone() for r in module.rules.rules]
     rules.append_move(std.mem.take(mut o.filter.rules))
@@ -465,17 +468,12 @@ priv fn drop_root(m: Module) -> bool needs { std.os.Libc, Posix, Accounts } {
     false
 }
 
-priv fn id_from(kind: IdKind, name: str) -> Option<u32> needs { Accounts } {
-    if Accounts.number_of(kind, name) is .Some(id) { return .Some(id) }
-    try { .Some(std.num.parse_u64(name)?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-}
-
-priv fn is_authorized(m: Module, challenge: str, reply: str, protocol: i32) -> bool needs { std.os.Libc } {
+priv fn is_authorized(m: Module, challenge: str, reply: str, protocol: i32) -> bool needs { std.os.Libc, Posix } {
     let space: u64 = reply.find(" ") ?? return false
     let user: str = reply[0..space].clone()
     let answer: str = reply[space + 1..reply.len()].clone()
     if !m.users.contains(user) { return false }
-    let secrets: str = as_text(read_file(m.secrets) ?? return false)
+    let secrets: str = as_text(read_trusted(Trust.new(), m.secrets) ?? return false)
     for line in secrets.lines() {
         if line.starts_with("#") { continue }
         let colon: u64 = line.find(":") ?? continue

@@ -1,6 +1,6 @@
 namespace brsync
 
-priv fn parsed(line: str) -> Options needs { std.os.Libc } fails { Fault } {
+priv fn parsed(line: str) -> Options needs { std.os.Libc, Posix } fails { Fault } {
     let args: Vec<Vec<u8>> = [std.bytes.of_str(w) for w in line.split(" ")]
     Options.parse(args)?
 }
@@ -8,7 +8,7 @@ priv fn parsed(line: str) -> Options needs { std.os.Libc } fails { Fault } {
 priv fn joined(args: Vec<Vec<u8>>) -> str { std.text.join([as_text(a) for a in args], " ") }
 
 test "clustered, long and negated options" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix } {
         let o = parsed("-avz --no-perms --exclude=*.o --exclude tmp/ -e ssh -B700 src host:dst")?
         assert o.recursive && o.links && o.times && o.specials && o.compress && !o.perms
         assert o.verbose == 1 && o.block_size == 700 && o.filter.rules.len() == 2
@@ -19,7 +19,7 @@ test "clustered, long and negated options" {
 }
 
 test "the server's command line parses back" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix } {
         let o = parsed("-aHnz --delete --size-only --max-size=1K a b")?
         let args = o.server_args(true)
         assert joined(args) == "--server -nlHogDtprze.LfxCv --size-only --delete --max-size=1024"
@@ -31,7 +31,7 @@ test "the server's command line parses back" {
 }
 
 test "the command line of a real client parses" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix } {
         let o = parsed("--server --sender -vlogDtpre.iLsfxCIvu . /src/")?
         assert o.server && o.sender && o.recursive && o.client_info == b".iLsfxCIvu".to_vec()
         assert o.paths.len() == 2
@@ -45,7 +45,7 @@ test "sizes" {
 }
 
 test "the other side hears what it has to tell" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix } {
         let push = joined(parsed("-a --info=skip2,remove,progress a h:b")?.server_args(true))
         assert push.contains("--info=SKIP2") && !push.contains("REMOVE") && !push.contains("--log-format")
         let pull = joined(parsed("-a --info=skip2,remove h:a b")?.server_args(false))
@@ -57,7 +57,7 @@ test "the other side hears what it has to tell" {
 }
 
 test "the format decides whether changes are itemized" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, Posix } {
         assert !parsed("-ai --out-format=%n a b")?.itemize
         assert parsed("-a --out-format=%-20i%n a b")?.itemize
         assert parsed("-avq --info=name2 a b")?.info == Info { nonreg: 0 }

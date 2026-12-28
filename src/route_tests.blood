@@ -1,0 +1,77 @@
+namespace brsync
+
+test "a path leads through the symlinks of the user running this" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("real/in")?)?
+        std.sys.Fs.make_dir_all(tmp.join("out")?)?
+        std.sys.write_text(tmp.join("real/in/f")?, "x")?
+        std.sys.write_text(tmp.join("out/f")?, "y")?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        make_link(t.root_dir(), b"alias", b"real")?
+        make_link(t.root_dir(), b"twice", b"./alias/in")?
+        make_link(t.root_dir(), b"loop", b"loop")?
+        make_link(t.dir(b"real")?, b"away", b"../out")?
+        make_link(t.dir(b"real")?, b"file", std.bytes.of_str(tmp.join("real/in/f")?))?
+        let top: str = tmp.path()
+        let any: Trust = Trust.new()
+        assert read_trusted(any, "$top/alias/in/f")? == b"x".to_vec()
+        assert read_trusted(any, "$top/twice/../../real/away/f")? == b"y".to_vec()
+        assert read_trusted(any, "$top/alias/file")? == b"x".to_vec()
+        assert stat_trusted(any, "$top/alias/")? is .Some(m) && is_dir(m.mode)
+        assert stat_trusted(any, "$top/alias/none/f")?.is_none()
+        assert (try stat_trusted(any, "$top/loop")).is_err()
+        assert make_dirs_trusted(any, "$top/alias/new/deep", 0o755)? == 2
+        assert t.stat(b"real/new/deep")?.is_some()
+
+        // It may go in and out on the way. What counts is where it ends.
+        let kept = Trust { root: std.bytes.of_str(tmp.join("alias")?) }
+        assert read_trusted(kept, "$top/real/in/f")? == b"x".to_vec()
+        assert read_trusted(kept, "$top/twice/f")? == b"x".to_vec()
+        assert stat_trusted(kept, "$top/real")?.is_some()
+        for path in ["real/away/f", "out/f", "real/..", "real/in/../../out"] {
+            assert (try stat_trusted(kept, "$top/$path")) is .Err(e) && e.code == std.os.EACCES
+        }
+    }
+}
+
+test "a symlink on the way stands for its directory once it's let through" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("real/in")?)?
+        std.sys.write_text(tmp.join("real/in/f")?, "x")?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        make_link(t.root_dir(), b"alias", b"real")?
+        make_link(t.dir(b"real")?, b"again", b"in")?
+        assert t.stat(b"alias/again/f")?.is_none()
+        t.pass(b"alias", Trust.new())?
+        assert t.stat(b"alias/in/f")?.is_some() && t.stat(b"alias/again/f")?.is_none()
+        t.pass(b"alias/again", Trust.new())?
+        assert t.stat(b"alias/again/f")?.is_some()
+    }
+}
+
+test "wildcards stand for what is there" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("one/x")?)?
+        std.sys.Fs.make_dir_all(tmp.join("other/x")?)?
+        for name in ["one/x/f", "one/x/.h", "other/x/g", "on", "a*b", "a1b"] { std.sys.write_text(tmp.join(name)?, "")? }
+        let top: str = tmp.path()
+        for (pattern, want) in [
+            ("o*", "on one other"), ("o*/", "one/ other/"), ("o*/x/f", "one/x/f other/x/f"), ("*/x/?", "one/x/f other/x/g"),
+            ("on[ef]/x/*", "one/x/f"), ("*/x/.*", "one/x/.h"), ("a\\*b", "a*b"), ("a*b", "a*b a1b"), ("one//x/*", "one//x/f"),
+            ("z*", "z*"), ("one/./*", "one/./x"),
+        ] {
+            let found: Vec<Vec<u8>> = expand_path("$top/$pattern", false)
+            let names: Vec<str> = [as_text(p[top.len() + 1..p.len()]) for p in found]
+            assert std.text.join(names, " ") == want
+        }
+        assert expand_path(b"plain", false) == [b"plain".to_vec()]
+    }
+}

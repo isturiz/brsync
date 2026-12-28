@@ -1,7 +1,7 @@
 namespace brsync
 
 priv fn meta_of(mode: u32, size: i64, mtime: i64) -> Meta {
-    Meta { mode, size, mtime, nsec: 0, uid: 501, gid: 20, rdev: 0, dev: 1, ino: 2, nlink: 1 }
+    Meta { mode, size, mtime, nsec: 0, atime: size, uid: 501, gid: 20, rdev: 0, dev: 1, ino: 2, nlink: 1 }
 }
 
 priv fn sample(protocol: i32) -> Vec<Entry> {
@@ -14,7 +14,7 @@ priv fn sample(protocol: i32) -> Vec<Entry> {
     for (name, mode, size) in add {
         let e = Entry.new(std.bytes.of_str(name), meta_of(mode, size, 1_700_000_000 + size % 3))
         if is_link(mode) { e.target = b"b.txt".to_vec() }
-        if name == "a/x" || name == "a/x2" { e.hard = .Some(3); e.size = 5_000_000_000; e.mtime = 1 }
+        if name == "a/x" || name == "a/x2" { e.hard = .Some(3); e.size = 5_000_000_000; e.mtime = 1; e.atime = 1 }
         if is_dir(mode) { e.content = true; e.top = name == "." }
         if protocol >= 31 && is_reg(mode) { e.nsec = 123_456_789 }
         list.push(move e)
@@ -57,7 +57,7 @@ test "a list survives the wire in every protocol" {
         for protocol in [27i32, 28, 29, 30, 31] {
             for digest in [0u64, 8, 16] {
                 let f = Fields {
-                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false, acls: false,
+                    uid: true, gid: true, devices: true, specials: true, links: true, hard: true, xattrs: false, acls: false, atimes: protocol >= 30,
                     digest, ids_by_name: true,
                 }
                 let list = sample(protocol)
@@ -75,7 +75,7 @@ test "a list survives the wire in every protocol" {
                     let a: Entry = list[i]
                     let b: Entry = got.list[i]
                     assert a.name == b.name && a.mode == b.mode && a.size == b.size
-                    assert a.mtime == b.mtime && a.nsec == b.nsec && a.uid == b.uid && a.gid == b.gid
+                    assert a.mtime == b.mtime && a.nsec == b.nsec && (is_dir(a.mode) || protocol < 30 || a.atime == b.atime) && a.uid == b.uid && a.gid == b.gid
                     assert a.target == b.target
                     if a.hard.is_some() { assert b.hard.is_some() }
                 }

@@ -13,7 +13,43 @@ pub struct Source {
     pub name: Vec<u8>
     /// Without recursion, a directory still brings what's directly in it.
     pub contents: bool = false
+    /// How much of `base` the user gave, when the rest comes from a `--files-from` list.
+    pub given: Option<u64> = .None
 }
+
+/// A directory that entries are relative to.
+pub struct Base {
+    pub path: Vec<u8>
+    given: Option<u64>
+    /// Symlinks on the way to the sources. They arrive as the directories they lead to.
+    through: Vec<Vec<u8>>
+}
+
+pub fn Base.open(b: Base, o: Options) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let tree: Tree = if o.confined { Tree.open_confined(b.path)? } else if b.given is .Some(at) {
+        let given: std.os.DirFd = std.os.DirFd.open_path_bytes(if at == 0 { b".".to_vec() } else { b.path[0..at].to_vec() }, true)?
+        let s: Spot = Spot.find_from(move given, o.trust(), b.path[at..b.path.len()])?
+        defer Spot.close(move s)
+        Tree.of(s.open_dir()?)
+    } else { Tree.open(b.path)? }
+    errdefer Tree.close(move tree)
+    if !o.confine_root.is_empty() && !o.files_from.is_empty() {
+        // Whatever the list names has to be inside.
+        Spot.close(Spot.find_from(tree.root_dir().open_dir_at_bytes(b".")?, o.trust(), b".")?)
+    }
+    tree.follow = o.follows_links()
+    for link in b.through { b.pass(mut tree, o, link)? }
+    tree
+}
+
+/// Lets names in this directory go through the symlink `link`. For a daemon's client, as long as
+/// it stays in the module.
+priv fn Base.pass(b: Base, mut tree: Tree, o: Options, link: [u8]) needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if o.confined { tree.stand_for(link, open_dir_confined(join_path(b.path, link))?) } else { tree.pass(link, trust_on_the_way(o))? }
+}
+
+/// What the user spells out in an argument is meant. A list may come from somebody else.
+priv fn trust_on_the_way(o: Options) -> Trust { if o.files_from.is_empty() { Trust { anyone: true, root: Vec.new() } } else { o.trust() } }
 
 /// Drops `.` components and doubled slashes.
 priv fn tidy(path: [u8]) -> Vec<u8> {
@@ -94,7 +130,7 @@ pub fn was_asked_for(wanted: Vec<Source>, name: [u8], relative: bool) -> bool {
 pub struct Walked {
     pub list: Vec<Entry>
     /// The directories that `Entry.root` numbers.
-    pub bases: Vec<Vec<u8>>
+    pub bases: Vec<Base>
     pub io_error: i32
     pub extras: Extras
 }
@@ -117,8 +153,8 @@ pub fn is_unsafe_link(name: [u8], target: [u8]) -> bool {
 }
 
 /// The checksum of a whole file, as `--checksum` compares it.
-pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind) -> [u8; 16] needs { std.os.Libc } fails { std.os.Errno } {
-    let fd: std.os.Fd = dir.open_at_bytes(name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), 0)?
+pub fn file_digest(dir: std.os.BorrowedDirFd, name: [u8], kind: HashKind, quiet: bool) -> [u8; 16] needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = open_quietly(dir, name, O_RDONLY | cloexec_flag() | std.os.o_nofollow(), quiet)?
     defer std.os.close(move fd) ?? ()
     let h = Hasher.new(kind)
     let chunk: Vec<u8> = std.Vec.filled(262144, 0u8)
@@ -138,6 +174,7 @@ priv struct Walker {
     extras: Extras
     /// Which group a (device, inode) pair is.
     groups: Map<(u64, u64), u64>
+    bases: Vec<Base>
 }
 
 /// The sources that `paths` name. With `--files-from`, the names it gave, inside the one path.
@@ -151,6 +188,7 @@ priv fn list_sources(o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>) -> Ve
         let slash: bool = inside[inside.len() - 1] == '/'
         let s = Source { base: base.clone(), name: tidy(inside), contents: slash }
         if !o.relative && s.name.len() > 1 {
+            s.given = .Some(if std.bytes.eq(base, b".") { 0 } else { base.len() })
             s.base = join_path(base, parent_of(s.name))
             if s.base.is_empty() { s.base = b".".to_vec() }
             s.name = leaf_of(s.name).to_vec()
@@ -180,11 +218,10 @@ pub fn split_names(data: [u8], from0: bool, comments: bool) -> Vec<Vec<u8>> {
 
 /// Builds the unsorted list for `paths`.
 pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec<Vec<u8>>, kind: HashKind) -> Walked needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
-    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), groups: Map.new() }
-    let bases: Vec<Vec<u8>> = []
+    let w = Walker { list: Vec.new(), io_error: 0, extras: Extras.new(), groups: Map.new(), bases: Vec.new() }
     for s in list_sources(o, paths, names) {
-        let index: u64 = bases.find_index({ b => b == s.base }) ?? bases.len()
-        if index == bases.len() { bases.push(s.base.clone()) }
+        let index: u64 = w.bases.find_index({ b => b.path == s.base && b.given == s.given }) ?? w.bases.len()
+        if index == w.bases.len() { w.bases.push(Base { path: s.base.clone(), given: s.given, through: Vec.new() }) }
         try { w.walk_source(mut c, mut o, s, index, kind)? } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
@@ -193,20 +230,28 @@ pub fn walk_sources(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec
             Fault { code, message } => fail Fault { code, message },
         }
     }
-    Walked { list: std.mem.take(mut w.list), bases, io_error: w.io_error, extras: std.mem.replace(mut w.extras, Extras.new()) }
+    Walked { list: std.mem.take(mut w.list), bases: std.mem.take(mut w.bases), io_error: w.io_error, extras: std.mem.replace(mut w.extras, Extras.new()) }
 }
 
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source, index: u64, kind: HashKind) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno, Fault } {
-    let tree: Tree = if o.confined { Tree.open_confined(s.base)? } else { Tree.open(s.base)? }
+    let tree: Tree = w.bases[index].open(o)?
     defer Tree.close(move tree)
-    tree.follow = o.follows_links()
     tree.report_links = true
+    if !o.follows_links() {
+        for at in 0..s.name.len() {
+            if s.name[at] != '/' { continue }
+            let above: Vec<u8> = s.name[0..at].to_vec()
+            if w.bases[index].through.contains(above) || !(tree.stat(above)? is .Some(m) && is_link(m.mode)) { continue }
+            w.bases[index].pass(mut tree, o, above)?
+            w.bases[index].through.push(move above)
+        }
+    }
     let links: u32 = 0
     let .Some(meta) = w.find(mut c, o, mut tree, s.name, mut links)? else {
         if o.missing is .Complain || links > 0 { fail std.os.Errno { code: std.os.ENOENT } }
         if o.missing is .Delete {
             // An entry without a type tells the receiver.
-            let gone = Entry.new(s.name.clone(), Meta { mode: 0, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 })
+            let gone = Entry.new(s.name.clone(), Meta { mode: 0, size: 0, mtime: 0, nsec: 0, atime: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 })
             gone.root = index
             w.list.push(move gone)
         }
@@ -218,12 +263,11 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
             let above: Vec<u8> = s.name[0..at].to_vec()
-            if (if o.follows_links() { tree.stat_through(above)? } else { tree.stat(above)? }) is .Some(m) {
-                let e = Entry.new(move above, m)
-                e.root = index
-                e.implied = true
-                w.list.push(move e)
-            }
+            let m: Meta = try { Meta.from_stat(tree.dir(above)?.fstatat_bytes(b".", 0)?) } catch { std.os.Errno { .. } => continue }
+            let e = Entry.new(move above, m)
+            e.root = index
+            e.implied = true
+            w.list.push(move e)
         }
     }
     let root: bool = std.bytes.eq(s.name, b".")
@@ -300,7 +344,7 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
 {
     let _ = w.io_error
     let .Some(m) = tree.stat(path)? else { return .None }
-    if !is_link(m.mode) || !o.follows_links() { return .Some(m) }
+    if !is_link(m.mode) || !o.follows_links() { return .Some(if o.copy_devices { as_file(mut tree, path, m) } else { m }) }
     let follow: bool = o.copy_links
     if !follow && o.copy_unsafe_links {
         let target: Vec<u8> = read_link(tree.parent(path)?, leaf_of(path))?
@@ -313,7 +357,31 @@ priv fn Walker.find(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path
     }
     links += 1
     if links > most_links() + 1 { fail std.os.Errno { code: std.os.ELOOP } }
-    tree.stat_through(path)?
+    let .Some(behind) = tree.stat_through(path)? else { return .None }
+    .Some(if o.copy_devices { as_file(mut tree, path, behind) } else { behind })
+}
+
+/// A device as a file with what it holds, for `--copy-devices` and `--write-devices`.
+pub fn as_file(mut tree: Tree, path: [u8], m: Meta) -> Meta needs { std.os.Libc } {
+    if !is_device(m.mode) { return m }
+    let size: u64 = try {
+        let fd: std.os.Fd = tree.parent(path)?.open_at_bytes(leaf_of(path), O_RDONLY | nonblock_flag() | cloexec_flag(), 0)?
+        defer std.os.close(move fd) ?? ()
+        device_size(fd.borrow().raw_fd())
+    } catch { std.os.Errno { .. } => 0 }
+    let out: Meta = m
+    out.mode = S_IFREG | (m.mode & 0o7777)
+    out.size = size.to_i64()
+    out
+}
+
+/// How much a device holds. Zero for one that has no end, such as a terminal.
+pub fn device_size(fd: i32) -> u64 needs { std.os.Libc } {
+    let raw: std.os.Fd = std.os.from_raw(fd)
+    let size: u64 = raw.lseek(0, 2) ?? 0
+    let _ = raw.lseek(0, 0) ?? 0
+    let _ = std.os.into_raw(move raw)
+    size
 }
 
 /// Adds one file, unless the options leave its type out.
@@ -322,7 +390,10 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
     e.root = index
     // What the options leave out is listed all the same: the receiver skips it and says so.
     if is_link(m.mode) && o.links {
-        try { e.target = read_link(tree.parent(path)?, leaf_of(path))? } catch {
+        try {
+            e.target = read_link(tree.parent(path)?, leaf_of(path))?
+            if o.munge_links && e.target.len() > MUNGED.len() && std.bytes.eq(e.target[0..MUNGED.len()], MUNGED) { e.target = e.target[MUNGED.len()..e.target.len()].to_vec() }
+        } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL
                 c.complain("readlink \"${shown(path)}\" failed: ${std.os.Errno { code }.message()} ($code)")?
@@ -358,7 +429,7 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         }
     }
     if o.checksum && is_reg(m.mode) {
-        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), kind)? } catch {
+        try { e.digest = file_digest(tree.parent(path)?, leaf_of(path), kind, o.open_noatime)? } catch {
             std.os.Errno { code } => {
                 // It fails again, and is reported, if the receiver asks for it.
                 if code == std.os.ENOENT { w.io_error = w.io_error | IOERR_VANISHED }

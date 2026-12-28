@@ -1,0 +1,59 @@
+/// The wildcards in paths that no shell saw, such as those of a daemon's client.
+namespace brsync
+
+priv fn has_wildcard(part: [u8]) -> bool {
+    for b in part { if b == '*' || b == '?' || b == '[' { return true } }
+    false
+}
+
+/// The paths that `pattern` stands for, relative to the current directory, in order. As in a
+/// shell, a wildcard doesn't match a leading dot, and a pattern nothing matches stands for itself.
+/// What comes after the last wildcard isn't looked up: if it's missing, that's worth an error.
+pub fn expand_path(pattern: [u8], confined: bool) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    if has_wildcard(pattern) { expand_from(Vec.new(), pattern, confined, mut out) }
+    if out.is_empty() { out.push(pattern.to_vec()) }
+    out
+}
+
+/// `done` was matched already, and ends in a slash unless it's empty.
+priv fn expand_from(done: Vec<u8>, rest: [u8], confined: bool, mut out: Vec<Vec<u8>>) needs { std.os.Libc } {
+    let start: u64 = 0
+    let end: u64 = 0
+    loop {
+        end = std.bytes.find_byte(rest, start, rest.len(), '/')
+        if has_wildcard(rest[start..end]) { break }
+        if end == rest.len() {
+            out.push(join_bytes(done, rest))
+            return
+        }
+        start = end + 1
+    }
+    let dir: Vec<u8> = join_bytes(done, rest[0..start])
+    let part: [u8] = rest[start..end]
+    let names: Vec<DirItem> = try {
+        let tree: Tree = open_any(dir, confined)?
+        defer Tree.close(move tree)
+        list_names(tree.root_dir())?
+    } catch { std.os.Errno { .. } => return }
+    names.sort_by { (a: DirItem, b: DirItem) -> std.Ordering => std.bytes.cmp(a.name, b.name) }
+    for item in names {
+        if item.name[0] == '.' && part[0] != '.' { continue }
+        if !wild_match(part, item.name) { continue }
+        let found: Vec<u8> = join_bytes(dir, item.name)
+        if end == rest.len() { out.push(move found); continue }
+        found.push('/')
+        if is_folder(found, confined) { expand_from(found, rest[end + 1..rest.len()], confined, mut out) }
+    }
+}
+
+priv fn open_any(dir: [u8], confined: bool) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+    if confined { Tree.open_confined(dir)? } else { Tree.open(dir)? }
+}
+
+priv fn is_folder(path: [u8], confined: bool) -> bool needs { std.os.Libc } {
+    match try open_any(path, confined) {
+        .Ok(tree) => { Tree.close(move tree); true },
+        .Err(_) => false,
+    }
+}

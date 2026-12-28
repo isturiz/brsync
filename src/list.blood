@@ -12,6 +12,7 @@ pub struct Entry {
     pub size: i64
     pub mtime: i64
     pub nsec: u32
+    pub atime: i64
     pub uid: u32
     pub gid: u32
     pub major: u32
@@ -39,7 +40,7 @@ pub struct Entry {
 
 pub fn Entry.new(move name: Vec<u8>, m: Meta) -> Entry {
     Entry {
-        name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, uid: m.uid, gid: m.gid,
+        name, mode: m.mode, size: m.size, mtime: m.mtime, nsec: m.nsec, atime: m.atime, uid: m.uid, gid: m.gid,
         major: if is_device(m.mode) { dev_major(m.rdev) } else { 0 },
         minor: if is_device(m.mode) { dev_minor(m.rdev) } else { 0 },
         target: Vec.new(), digest: [0u8; 16], hard: .None, content: false, top: false, implied: false, xattrs: .None, acls: .None, root: 0,
@@ -114,6 +115,7 @@ priv const X_GID_NAME: u32 = 2048
 priv const X_HARD_FIRST: u32 = 4096
 priv const X_IO_ERROR_END: u32 = 4096
 priv const X_NSEC: u32 = 8192
+priv const X_SAME_ATIME: u32 = 16384
 
 priv const NAME_MAX: u64 = 65536
 
@@ -132,6 +134,7 @@ pub struct Fields {
     pub hard: bool
     pub xattrs: bool
     pub acls: bool
+    pub atimes: bool
     /// Bytes of each file's digest, or zero.
     pub digest: u64
     pub ids_by_name: bool
@@ -140,7 +143,7 @@ pub struct Fields {
 pub fn Fields.of(o: Options, kind: HashKind) -> Fields {
     Fields {
         uid: o.owner, gid: o.group, devices: o.devices, specials: o.specials, links: o.links,
-        hard: o.hard_links, xattrs: o.xattrs, acls: o.acls, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
+        hard: o.hard_links, xattrs: o.xattrs, acls: o.acls, atimes: o.atimes, digest: if o.checksum { kind.len() } else { 0 }, ids_by_name: !o.numeric_ids,
     }
 }
 
@@ -153,6 +156,7 @@ priv struct Last {
     name: Vec<u8>
     mode: u32 = 0
     mtime: i64 = 0
+    atime: i64 = 0
     uid: u32 = 0
     gid: u32 = 0
     major: u32 = 0
@@ -215,6 +219,8 @@ priv fn send_entry(
     if e.mode == last.mode { flags = flags | X_SAME_MODE }
     if e.mtime == last.mtime { flags = flags | X_SAME_TIME }
     if c.protocol >= 31 && e.nsec != 0 { flags = flags | X_NSEC }
+    let atime: bool = f.atimes && !is_dir(e.mode)
+    if atime && e.atime == last.atime { flags = flags | X_SAME_ATIME }
     if f.uid && e.uid == last.uid { flags = flags | X_SAME_UID }
     if f.gid && e.gid == last.gid { flags = flags | X_SAME_GID }
     let rdev: bool = f.has_rdev(e.mode, c.protocol)
@@ -261,6 +267,7 @@ priv fn send_entry(
     last.name = e.name.clone()
     last.mode = e.mode
     last.mtime = e.mtime
+    if atime { last.atime = e.atime }
     if f.uid { last.uid = e.uid }
     if f.gid { last.gid = e.gid }
     if first is .Some(at) {
@@ -273,6 +280,7 @@ priv fn send_entry(
     }
     if flags & X_NSEC != 0 { c.write_varlong(e.nsec.to_i64(), 1)? }
     if flags & X_SAME_MODE == 0 { c.write_i32(e.mode.to_i32())? }
+    if atime && flags & X_SAME_ATIME == 0 { c.write_prefixed(e.atime, 4)? }
     if f.uid && flags & X_SAME_UID == 0 { c.write_number(e.uid.to_i32())? }
     if f.gid && flags & X_SAME_GID == 0 { c.write_number(e.gid.to_i32())? }
     if rdev {
@@ -376,7 +384,7 @@ priv fn receive_entry(
     if name.len() == 1 && name[0] == '/' { name = b".".to_vec() }
     while name.len() > 1 && name[name.len() - 1] == '/' { name.truncate(name.len() - 1) }
     check_name(name)?
-    let blank = Meta { mode: 0, size: 0, mtime: 0, nsec: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 }
+    let blank = Meta { mode: 0, size: 0, mtime: 0, nsec: 0, atime: 0, uid: 0, gid: 0, rdev: 0, dev: 0, ino: 0, nlink: 1 }
     let e = Entry.new(move name, blank)
 
     if modern && f.hard && flags & X_HARD != 0 && flags & X_HARD_FIRST == 0 {
@@ -388,6 +396,7 @@ priv fn receive_entry(
         e.size = first.size
         e.mtime = first.mtime
         e.nsec = first.nsec
+        e.atime = first.atime
         e.uid = first.uid
         e.gid = first.gid
         e.major = first.major
@@ -413,6 +422,10 @@ priv fn receive_entry(
     }
     if flags & X_SAME_MODE == 0 { last.mode = c.read_i32()?.to_u32() & 0xffff }
     e.mode = last.mode
+    if f.atimes && !is_dir(e.mode) {
+        if flags & X_SAME_ATIME == 0 { last.atime = c.read_prefixed(4)?.to_i64() }
+        e.atime = last.atime
+    }
     if f.uid {
         if flags & X_SAME_UID == 0 {
             last.uid = c.read_number()?.to_u32()

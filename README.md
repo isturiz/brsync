@@ -26,6 +26,7 @@ that brsync doesn't have is an error, never ignored.
   `--skip-compress` leaves out files that are compressed already, which stock
   rsync 3.5 accepts without doing it
 - Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
+- Access times (`-U`), if you keep them, and reading without changing them
 - Changing permissions and owners on the way (`--chmod`, `--chown`,
   `--usermap`, `--groupmap`)
 - `--delete` in all its variants, backups, hard links, sparse files,
@@ -38,6 +39,9 @@ that brsync doesn't have is an error, never ignored.
 - Lists and records that say what you ask for: `--info`, `--out-format`,
   `--log-file`, `--stats`, and `--debug=filter` for why a file is left out
 - An end at a set time: `--stop-at`, `--stop-after`
+- Paths on the command line that nobody else can redirect: symlinks of other
+  users aren't followed there, as in rsync 3.5
+- Copying as another user, on this side only (`--copy-as`)
 - `rsync://` daemons, as client and as server
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
@@ -71,7 +75,7 @@ network was involved, and over one it usually sets the pace.
 
 | | rsync 3.5.0 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | 124 of them |
+| Long options, without the `--no-` forms | 143 | 134 of them |
 | Newest protocol | 32 | 31 |
 | Starts copying | while it still reads the tree | once it has read it all |
 | Memory for the file list | in pieces | all of it at once |

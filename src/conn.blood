@@ -219,8 +219,16 @@ pub fn Conn.write_i32(mut c: Conn, x: i32) needs { std.os.Libc } fails { Fault }
 
 /// A size, time or count in the encoding of the agreed protocol.
 pub fn Conn.write_varlong(mut c: Conn, x: i64, floor: u64) needs { std.os.Libc } fails { Fault } {
+    if c.protocol >= 30 { return c.write_prefixed(x, floor)? }
     let b = std.bytes.Bytes.with_capacity(12)
-    if c.protocol >= 30 { put_varlong(mut b, x, floor) } else { put_longint(mut b, x) }
+    put_longint(mut b, x)
+    c.write(b)?
+}
+
+/// The newer of the two encodings, which the access times use in every protocol.
+pub fn Conn.write_prefixed(mut c: Conn, x: i64, floor: u64) needs { std.os.Libc } fails { Fault } {
+    let b = std.bytes.Bytes.with_capacity(12)
+    put_varlong(mut b, x, floor)
     c.write(b)?
 }
 
@@ -563,7 +571,7 @@ pub fn Conn.read_count(mut c: Conn, what: str, most: u64) -> u64 needs { std.os.
     x.to_u64()
 }
 
-priv fn Conn.read_prefixed(mut c: Conn, floor: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+pub fn Conn.read_prefixed(mut c: Conn, floor: u64) -> u64 needs { std.os.Libc } fails { Fault } {
     let first: u8 = c.read_u8()?
     let rest: u64 = floor - 1 + prefixed_extra(first)
     if rest > 8 { fail Fault.stream("a number with too many bytes") }

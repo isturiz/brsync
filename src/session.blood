@@ -15,6 +15,8 @@ priv const CHECKSUMS: str = "xxh64 md5 md4"
 priv const COMPRESSIONS: str = "zstd zlibx zlib"
 
 /// What a request or answer says about its file.
+/// The access time.
+pub const ITEM_ATIME: u32 = 1 << 0
 pub const ITEM_CHANGE: u32 = 1 << 1
 pub const ITEM_SIZE: u32 = 1 << 2
 pub const ITEM_TIME: u32 = 1 << 3
@@ -201,8 +203,9 @@ priv fn Options.add_cvs_rules(mut o: Options, protocol: i32) fails { Fault } {
 
 /// The names of a `--files-from` file on this side. Stock rsync looks for comments even between
 /// NULs, but not when it only passes the names on to the server.
-pub fn read_from_names(o: Options, pulling: bool) -> Vec<Vec<u8>> needs { std.os.Libc } fails { Fault } {
-    split_names(read_patterns(o.files_from)?, o.from0, !(pulling && o.from0))
+pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix } fails { Fault } {
+    if o.from_names.is_some() { return }
+    o.from_names = .Some(split_names(read_patterns(o.trust(), o.files_from)?, o.from0, !(pulling && o.from0)))
 }
 
 /// A client that receives has the file but not the files: the names go to the server.
@@ -317,7 +320,7 @@ pub fn item_code(e: Entry, flags: u32, o: Options, arrow: u8) -> str {
     out.push_byte(if flags & ITEM_PERMS != 0 { 'p' } else { '.' })
     out.push_byte(if flags & ITEM_OWNER != 0 { 'o' } else { '.' })
     out.push_byte(if flags & ITEM_GROUP != 0 { 'g' } else { '.' })
-    out.push_byte('.')
+    out.push_byte(if flags & ITEM_ATIME != 0 { 'u' } else { '.' })
     out.push_byte(if flags & ITEM_ACL != 0 { 'a' } else { '.' })
     out.push_byte(if flags & ITEM_XATTR != 0 { 'x' } else { '.' })
     let text: str = out.to_str() ?? ""

@@ -55,10 +55,12 @@ pub struct Filter {
     pub scopes: Scopes
     /// `--delete-excluded`: a rule that names no side only hides files from the sender.
     pub sender_only: bool
+    /// For the files that rules name.
+    pub trust: Trust
 }
 
 pub fn Filter.new() -> Filter {
-    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false }
+    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new() }
 }
 
 priv fn ends_with(text: [u8], tail: [u8]) -> bool {

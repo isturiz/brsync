@@ -188,7 +188,7 @@ pub fn Logger.new() -> Logger {
 }
 
 /// Applies the options, and opens the log file. A failure to open it is only worth a warning.
-pub fn Logger.setup(mut l: Logger, o: Options) needs { std.os.Libc, std.sys.Clock } {
+pub fn Logger.setup(mut l: Logger, o: Options) needs { std.os.Libc, Posix, std.sys.Clock } {
     l.set_clock()
     l.pid = std.os.current_pid()
     l.raw_names = o.raw_names
@@ -197,7 +197,7 @@ pub fn Logger.setup(mut l: Logger, o: Options) needs { std.os.Libc, std.sys.Cloc
     if o.out_format is .Some(format) { l.out_format = format.clone() }
     if o.log_file_format is .Some(format) { l.file_format = format.clone() }
     if o.log_file.is_empty() { return }
-    try { l.file_fd = std.os.into_raw(std.os.open_bytes(o.log_file, O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | cloexec_flag(), 0o644)?) } catch {
+    try { l.file_fd = std.os.into_raw(open_trusted(o.trust(), o.log_file, O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o644)?) } catch {
         e => {
             std.os.write_stderr("brsync: can't open ${shown(o.log_file)}: ${e.message()}\n")
             if !o.server && !o.quiet { write_fully(l.out_fd, "Ignoring \"log file\" setting.\n") }

@@ -6,7 +6,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     exchange_rules(mut c, mut o, true)?
     let names: Vec<Vec<u8>> = if o.files_from.is_empty() { Vec.new() }
         else if c.is_server { receive_from_names(mut c)? }
-        else { read_from_names(o, false)? }
+        else { read_from_names(mut o, false)?; o.from_names ?? Vec.new() }
     let paths: Vec<Vec<u8>> = o.paths.clone()
     let w: Walked = walk_sources(mut c, mut o, paths, names, seeding.kind)?
     if !o.server && !o.chmod.is_empty() {
@@ -32,15 +32,15 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     let trees: Vec<Tree> = Vec.new_linear<Tree>()
     defer std.Vec.drain_with(move trees) { move t => Tree.close(move t) }
     for base in w.bases {
-        let opened: Result<Tree, std.os.Errno> = if o.confined { try Tree.open_confined(base) } else { try Tree.open(base) }
+        let opened: Result<Tree, std.os.Errno> = try base.open(o)
         match move opened {
-            .Ok(t) => { t.follow = o.follows_links(); trees.push_linear(move t) },
+            .Ok(t) => trees.push_linear(move t),
             // The walk already complained, and no entry has this base.
             .Err(_) => trees.push_linear(try { Tree.open(b".")? } catch { e => fail Fault.os(EXIT_FILE_SELECT, "can't open the current directory", e) }),
         }
     }
 
-    c.log.roots = w.bases.clone()
+    c.log.roots = [b.path.clone() for b in w.bases]
     let out = TokenWriter.new(seeding.zip, o.compress_level)
     let last_phase: u32 = if c.protocol >= 29 { 2 } else { 1 }
     let phase: u32 = 0
@@ -78,10 +78,11 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
         let trouble: i32 = try {
             let dir = trees[e.root].parent(e.name)?
             let nofollow: i32 = if o.follows_links() { 0 } else { std.os.o_nofollow() }
-            let fd: std.os.Fd = dir.open_at_bytes(leaf_of(e.name), O_RDONLY | nofollow | cloexec_flag() | nonblock_flag(), 0)?
+            let fd: std.os.Fd = open_quietly(dir, leaf_of(e.name), O_RDONLY | nofollow | cloexec_flag() | nonblock_flag(), o.open_noatime)?
             defer std.os.close(move fd) ?? ()
             let m = Meta.from_stat(fd.fstat()?)
-            if !is_reg(m.mode) { fail std.os.Errno { code: std.os.EINVAL } }
+            if o.copy_devices && is_device(m.mode) { m.size = device_size(fd.borrow().raw_fd()).to_i64() }
+            else if !is_reg(m.mode) { fail std.os.Errno { code: std.os.EINVAL } }
             log_item(mut c, o, e, item, '<')?
             write_item(mut c, item)?
             if asks { w.extras.xattrs.write_values(mut c, e.xattrs ?? 0, item.wants)? }

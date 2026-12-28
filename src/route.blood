@@ -1,0 +1,195 @@
+/// Paths that the person running this gives: the destination, and the files and directories that
+/// options name. Whoever can write in a directory on the way could plant a symlink there, and
+/// lead a privileged run astray. So these paths are walked one step at a time, and only the
+/// symlinks of root and of the user running this are followed.
+namespace brsync
+
+/// Which symlinks such a path may go through, and where it may end up.
+pub struct Trust {
+    /// Anybody's, for `--insecure-links`.
+    pub anyone: bool = false
+    /// The directory it has to stay in, for `--confine-root`. Empty for no such limit.
+    pub root: Vec<u8>
+}
+
+pub fn Trust.new() -> Trust { Trust { root: Vec.new() } }
+
+/// A name in an open directory. If something has that name, it isn't a symlink, or was swapped
+/// for one meanwhile and opening it fails.
+pub linear struct Spot {
+    priv dir: std.os.DirFd
+    priv leaf: Vec<u8>
+}
+
+/// How to open a directory only to go through it, which takes no permission to list it.
+priv fn passage_flags() -> i32 { (if std.os.linux() { 0o1000_0000 } else { 0x4000_0000 }) | std.os.o_directory() | cloexec_flag() }
+
+priv fn open_passage(dir: std.os.BorrowedDirFd, name: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, passage_flags() | std.os.o_nofollow(), 0)?))
+}
+
+/// Finds where `path` leads.
+pub fn Spot.find(trust: Trust, path: [u8]) -> Spot needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    Spot.find_from(open_start(if path.len() > 0 && path[0] == '/' { "/" } else { "." })?, trust, path)?
+}
+
+priv fn open_start(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(std.os.into_raw(std.os.open_bytes(path, passage_flags(), 0)?))
+}
+
+/// The same for a `path` that starts from the directory `start`.
+pub fn Spot.find_from(move start: std.os.DirFd, trust: Trust, path: [u8]) -> Spot needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let s = Spot { dir: move start, leaf: b".".to_vec() }
+    try { s.follow(trust, path)? } catch { std.os.Errno { code } => { Spot.close(move s); fail std.os.Errno { code } } }
+    s
+}
+
+priv fn Spot.follow(mut s: Spot, trust: Trust, path: [u8]) needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let rest: Vec<u8> = path.to_vec()
+    let hops: u32 = 0
+    loop {
+        let start: u64 = 0
+        while start < rest.len() && rest[start] == '/' { start += 1 }
+        if start == rest.len() { break }
+        let end: u64 = std.bytes.find_byte(rest, start, rest.len(), '/')
+        let part: Vec<u8> = rest[start..end].to_vec()
+        rest = rest[end..rest.len()].to_vec()
+        if std.bytes.eq(part, b".") { continue }
+        // More follows, so what came before is a directory on the way.
+        s.enter()?
+        if std.bytes.eq(part, b"..") {
+            s.move_to(open_passage(s.dir.borrow_dir(), b"..")?)
+            continue
+        }
+        if link_target(s.dir.borrow_dir(), part, trust)? is .Some(target) {
+            hops += 1
+            if hops > 40 { fail std.os.Errno { code: std.os.ELOOP } }
+            if target.len() > 0 && target[0] == '/' { s.move_to(open_start("/")?) }
+            rest = join_bytes(target, rest)
+            continue
+        }
+        s.leaf = move part
+    }
+    if !trust.root.is_empty() && !s.is_inside(trust.root)? {
+        std.os.write_stderr("brsync: refusing ${shown(path)}: it leads out of ${shown(trust.root)}\n")
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+}
+
+priv fn Spot.enter(mut s: Spot) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.bytes.eq(s.leaf, b".") { return }
+    s.move_to(open_passage(s.dir.borrow_dir(), s.leaf)?)
+    s.leaf = b".".to_vec()
+}
+
+priv fn Spot.move_to(mut s: Spot, move dir: std.os.DirFd) needs { std.os.Libc } {
+    std.os.DirFd.close_quiet(std.mem.replace(mut s.dir, move dir))
+}
+
+/// Where the symlink `name` leads. `.None` when it isn't one, or there's nothing.
+///
+/// Its owner and its target are read from one descriptor: between two looks at a name, somebody
+/// could swap what it names.
+priv fn link_target(dir: std.os.BorrowedDirFd, name: [u8], trust: Trust) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let there: Meta = try { Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return .None } else { fail std.os.Errno { code } },
+    }
+    if !is_link(there.mode) { return .None }
+    // O_PATH with O_NOFOLLOW on Linux, O_SYMLINK on a Mac: the symlink itself.
+    let flags: i32 = if std.os.linux() { 0o1000_0000 | std.os.o_nofollow() } else { 0x20_0000 }
+    let fd: std.os.Fd = dir.open_at_bytes(name, flags | cloexec_flag(), 0)?
+    defer std.os.close(move fd) ?? ()
+    let m = Meta.from_stat(fd.fstat()?)
+    if !is_link(m.mode) { fail std.os.Errno { code: std.os.ELOOP } }
+    if !trust.anyone && m.uid != 0 && m.uid != Posix.geteuid() {
+        std.os.write_stderr("brsync: refusing to follow the symlink ${shown(name)}: it belongs to another user, and --insecure-links wasn't given\n")
+        fail std.os.Errno { code: std.os.ELOOP }
+    }
+    .Some(read_open_link(fd.borrow().raw_fd())?)
+}
+
+/// Whether the place is the directory `root` or below it.
+priv fn Spot.is_inside(s: Spot, root: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let top = Meta.from_stat(std.os.stat_bytes(root)?)
+    let here = Meta.from_stat(s.dir.fstatat_bytes(b".", 0)?)
+    let leaf: Option<Meta> = try { .Some(Meta.from_stat(s.dir.fstatat_bytes(s.leaf, std.os.AT_SYMLINK_NOFOLLOW)?)) } catch { std.os.Errno { .. } => .None }
+    if leaf is .Some(m) && same_file(m, top) { return true }
+    let above: Vec<u8> = []
+    // Up, until the root of the file system, which is its own parent.
+    loop {
+        if same_file(here, top) { return true }
+        above.push_bytes(b"../")
+        let next = Meta.from_stat(s.dir.fstatat_bytes(above, 0)?)
+        if same_file(next, here) { return false }
+        here = next
+    }
+}
+
+priv fn same_file(a: Meta, b: Meta) -> bool { a.dev == b.dev && a.ino == b.ino }
+
+pub fn Spot.close(move s: Spot) needs { std.os.Libc } {
+    let Spot { dir, leaf: _ } = move s
+    std.os.DirFd.close_quiet(move dir)
+}
+
+/// What is there. `.None` when nothing is.
+pub fn Spot.stat(s: Spot) -> Option<Meta> needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(Meta.from_stat(s.dir.fstatat_bytes(s.leaf, std.os.AT_SYMLINK_NOFOLLOW)?)) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail std.os.Errno { code } },
+    }
+}
+
+pub fn Spot.open(s: Spot, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    s.dir.open_at_bytes(s.leaf, flags | std.os.o_nofollow() | cloexec_flag(), mode)?
+}
+
+pub fn Spot.make_dir(s: Spot, mode: u32) needs { std.os.Libc } fails { std.os.Errno } { s.dir.mkdir_at_bytes(s.leaf, mode)? }
+
+pub fn Spot.open_dir(s: Spot) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    s.dir.borrow_dir().open_dir_at_nofollow_bytes(s.leaf)?
+}
+
+/// What is at `path`, behind the symlinks that lead there.
+pub fn stat_trusted(trust: Trust, path: [u8]) -> Option<Meta> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let s: Spot = try { Spot.find(trust, path)? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return .None } else { fail std.os.Errno { code } },
+    }
+    defer Spot.close(move s)
+    s.stat()?
+}
+
+/// Makes the directory `path` and the ones above it that are missing. Answers how many.
+pub fn make_dirs_trusted(trust: Trust, path: [u8], mode: u32) -> u64 needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if path.is_empty() || stat_trusted(trust, path)?.is_some() { return 0 }
+    let above: u64 = make_dirs_trusted(trust, parent_of(path), mode)?
+    make_dir_trusted(trust, path, mode)?
+    above + 1
+}
+
+pub fn make_dir_trusted(trust: Trust, path: [u8], mode: u32) needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let s: Spot = Spot.find(trust, path)?
+    defer Spot.close(move s)
+    s.make_dir(mode)?
+}
+
+pub fn open_trusted(trust: Trust, path: [u8], flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let s: Spot = Spot.find(trust, path)?
+    defer Spot.close(move s)
+    s.open(flags, mode)?
+}
+
+/// All of the file at `path`.
+pub fn read_trusted(trust: Trust, path: [u8]) -> Vec<u8> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let fd: std.os.Fd = open_trusted(trust, path, O_RDONLY, 0)?
+    defer std.os.close(move fd) ?? ()
+    let out = std.bytes.Bytes.new()
+    while out.read_from_fd(fd, 65536)? > 0 {}
+    out.into_vec()
+}
+
+/// A tree whose root is the directory `path` leads to.
+pub fn Tree.open_trusted(trust: Trust, path: [u8]) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let s: Spot = Spot.find(trust, path)?
+    defer Spot.close(move s)
+    Tree.of(s.open_dir()?)
+}

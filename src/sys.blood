@@ -4,6 +4,7 @@ namespace brsync
 
 pub shareable extern service Posix {
     fn readlinkat(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    @target(os: "macos") fn freadlink(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "freadlink";
     fn symlinkat(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat";
     fn utimensat(dir: i32, name: std.ffi.CStr, times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
     fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
@@ -16,6 +17,7 @@ pub shareable extern service Posix {
     fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
     fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
     fn setgroups(count: std.ffi.CSize, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
+    fn initgroups(name: std.ffi.CStr, gid: u32) -> i32 fails { std.os.Errno } = "initgroups";
     fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
     fn umask(mode: u32) -> u32 = "umask";
     fn geteuid() -> u32 = "geteuid";
@@ -54,6 +56,17 @@ pub const O_RDWR: i32 = 2
 /// `O_CREAT | O_EXCL`, which each system numbers its own way.
 pub fn create_new_flags() -> i32 { if std.os.macos() { 0x0a00 } else { 0o300 } }
 pub fn nonblock_flag() -> i32 { if std.os.macos() { 4 } else { 0o4000 } }
+/// Linux's `O_NOATIME`, which only a file's owner may use.
+pub fn noatime_flag() -> i32 { if std.os.linux() { 0o100_0000 } else { 0 } }
+
+/// Opens a file to read it, without changing its access time when `quiet` and allowed.
+pub fn open_quietly(dir: std.os.BorrowedDirFd, name: [u8], flags: i32, quiet: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if quiet {
+        try { return dir.open_at_bytes(name, flags | noatime_flag(), 0)? } catch { std.os.Errno { code } => if code != std.os.EPERM { fail std.os.Errno { code } } }
+    }
+    dir.open_at_bytes(name, flags, 0)?
+}
+
 pub fn cloexec_flag() -> i32 { if std.os.macos() { 0x100_0000 } else { 0o200_0000 } }
 
 pub fn dev_major(dev: u64) -> u32 {
@@ -78,6 +91,7 @@ pub struct Meta {
     pub size: i64
     pub mtime: i64
     pub nsec: u32
+    pub atime: i64 = 0
     pub uid: u32
     pub gid: u32
     pub rdev: u64
@@ -99,6 +113,7 @@ pub fn Meta.from_stat(st: std.sys.CStat) -> Meta {
         size: std.sys.stat_size(st),
         mtime: when.sec,
         nsec: when.nsec.to_u32(),
+        atime: std.sys.stat_atime(st).sec,
         uid: std.sys.stat_uid(st),
         gid: std.sys.stat_gid(st),
         rdev: std.sys.stat_rdev(st),
@@ -121,6 +136,18 @@ pub fn read_link(dir: std.os.BorrowedDirFd, name: [u8]) -> Vec<u8> needs { Posix
     buf
 }
 
+/// Where a symlink leads, given a descriptor of the symlink itself.
+pub fn read_open_link(fd: i32) -> Vec<u8> needs { Posix } fails { std.os.Errno } {
+    let buf: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let len: i64 = if std.os.linux() {
+        provide { std.mem.Arena } { Posix.readlinkat(fd, c_name(b"")?, mut buf)? }
+    } else {
+        Posix.freadlink(fd, mut buf)?
+    }
+    buf.truncate(len.to_u64())
+    buf
+}
+
 pub fn make_link(dir: std.os.BorrowedDirFd, name: [u8], target: [u8]) needs { Posix } fails { std.os.Errno } {
     provide { std.mem.Arena } { let _ = Posix.symlinkat(c_name(target)?, dir.raw_fd(), c_name(name)?)? }
 }
@@ -129,20 +156,24 @@ pub fn make_link(dir: std.os.BorrowedDirFd, name: [u8], target: [u8]) needs { Po
 /// thousands of small files is most of the work.
 pub fn set_open_mode(fd: i32, mode: u32) needs { Posix } fails { std.os.Errno } { let _ = Posix.fchmod(fd, mode & 0o7777)? }
 
-pub fn set_open_mtime(fd: i32, sec: i64, nsec: u32) needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.futimens(fd, modified_at(sec, nsec))?
+/// Sets the times that are given: the modification time with its nanoseconds, and the access time.
+pub fn set_open_times(fd: i32, modified: Option<(i64, u32)>, accessed: Option<i64>) needs { std.os.Libc } fails { std.os.Errno } {
+    if modified.is_none() && accessed.is_none() { return }
+    std.os.futimens(fd, new_times(modified, accessed))?
 }
 
-priv fn modified_at(sec: i64, nsec: u32) -> std.os.FileTimes {
+priv fn new_times(modified: Option<(i64, u32)>, accessed: Option<i64>) -> std.os.FileTimes {
+    let keep = std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT }
     std.os.FileTimes {
-        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
-        modified: std.os.Timespec { sec, nsec: nsec.to_i64() },
+        access: if accessed is .Some(sec) { std.os.Timespec { sec, nsec: 0 } } else { keep },
+        modified: if modified is .Some((sec, nsec)) { std.os.Timespec { sec, nsec: nsec.to_i64() } } else { keep },
     }
 }
 
-/// Sets the modification time, leaving the access time alone. Never follows a symlink.
-pub fn set_mtime(dir: std.os.BorrowedDirFd, name: [u8], sec: i64, nsec: u32) needs { Posix } fails { std.os.Errno } {
-    let times = modified_at(sec, nsec)
+/// The same for a name. Never follows a symlink.
+pub fn set_times(dir: std.os.BorrowedDirFd, name: [u8], modified: Option<(i64, u32)>, accessed: Option<i64>) needs { Posix } fails { std.os.Errno } {
+    if modified.is_none() && accessed.is_none() { return }
+    let times: std.os.FileTimes = new_times(modified, accessed)
     provide { std.mem.Arena } {
         let _ = Posix.utimensat(dir.raw_fd(), c_name(name)?, times, std.os.AT_SYMLINK_NOFOLLOW)?
     }
@@ -178,6 +209,13 @@ pub fn change_dir(path: [u8]) needs { Posix } fails { std.os.Errno } {
 pub fn become(uid: u32, gid: u32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.setgroups(std.ffi.CSize.from_u64(1), [gid])?
     let _ = Posix.setgid(gid)?
+    let _ = Posix.setuid(uid)?
+}
+
+/// The same with every group that user belongs to.
+pub fn become_with_groups(uid: u32, name: [u8], gid: u32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.setgid(gid)?
+    provide { std.mem.Arena } { let _ = Posix.initgroups(c_name(name)?, gid)? }
     let _ = Posix.setuid(uid)?
 }
 
@@ -248,6 +286,9 @@ pub linear struct Tree {
     priv root: std.os.DirFd
     priv names: Vec<Vec<u8>>
     priv dirs: Vec<std.os.DirFd>
+    /// Symlinks to go through all the same, and the directories they lead to.
+    priv doors: Vec<Vec<u8>>
+    priv rooms: Vec<std.os.DirFd>
     /// Walk through symlinks after all, for `--copy-links` and its relatives.
     pub follow: bool
     /// While walking through them, still report a symlink as one.
@@ -259,22 +300,42 @@ pub linear struct Tree {
 /// Opens `path`, which may itself be a symlink to a directory.
 pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let here: [u8] = b"."
-    let root: std.os.DirFd = std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
+    Tree.of(std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?)
 }
 
-/// Opens `path` below the current directory, refusing symlinks on the way.
-pub fn Tree.open_confined(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+pub fn Tree.of(move root: std.os.DirFd) -> Tree {
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), doors: Vec.new(), rooms: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
+}
+
+/// Opens `path` below the current directory. A symlink on the way has to stay there.
+pub fn Tree.open_confined(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } { Tree.of(open_dir_confined(path)?) }
+
+pub fn open_dir_confined(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     let here = Tree.open(b".")?
     defer Tree.close(move here)
-    let root: std.os.DirFd = here.dir(path)?.open_dir_at_bytes(b".")?
-    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false, report_links: false, follow_inside: false }
+    here.follow_inside = true
+    here.dir(path)?.open_dir_at_bytes(b".")?
 }
 
 pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
-    let Tree { root, names: _, dirs, follow: _, report_links: _, follow_inside: _ } = move t
+    let Tree { root, names: _, dirs, doors: _, rooms, follow: _, report_links: _, follow_inside: _ } = move t
     std.os.DirFd.close_quiet(move root)
     std.Vec.drain_with(move dirs) { move d => std.os.DirFd.close_quiet(move d) }
+    std.Vec.drain_with(move rooms) { move d => std.os.DirFd.close_quiet(move d) }
+}
+
+/// Makes the symlink at `path` stand for the directory it leads to, if `trust` lets it.
+pub fn Tree.pass(mut t: Tree, path: [u8], trust: Trust) needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let here: std.os.DirFd = t.walk(parent_of(path))?.open_dir_at_bytes(b".")?
+    let s: Spot = Spot.find_from(move here, trust, leaf_of(path))?
+    defer Spot.close(move s)
+    t.stand_for(path, s.open_dir()?)
+}
+
+/// Makes the symlink at `path` stand for `room`.
+pub fn Tree.stand_for(mut t: Tree, path: [u8], move room: std.os.DirFd) {
+    t.rooms.push_linear(move room)
+    t.doors.push(path.to_vec())
 }
 
 pub fn Tree.root_dir(t: Tree) -> std.os.BorrowedDirFd from { t } { t.root.borrow_dir() }
@@ -331,6 +392,7 @@ priv fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } ne
     while at < path.len() {
         let end: u64 = std.bytes.find_byte(path, at, path.len(), '/')
         let part: [u8] = path[at..end]
+        let so_far: [u8] = path[0..end]
         at = end + 1
         if part.is_empty() || std.bytes.eq(part, b".") { continue }
         if std.bytes.eq(part, b"..") { fail std.os.Errno { code: std.os.EINVAL } }
@@ -342,6 +404,8 @@ priv fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } ne
         let from: std.os.BorrowedDirFd = if depth == 0 { t.root.borrow_dir() } else { t.dirs[depth - 1].borrow_dir() }
         let next: std.os.DirFd = if t.follow {
             from.open_dir_at_bytes(part)?
+        } else if t.doors.find_index({ d => std.bytes.eq(d, so_far) }) is .Some(k) {
+            t.rooms[k].open_dir_at_bytes(b".")?
         } else {
             from.open_dir_at_nofollow_bytes(part)?
         }

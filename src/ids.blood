@@ -21,6 +21,8 @@ pub enum IdKind { User, Group }
 pub service Accounts {
     fn name_of(kind: IdKind, id: u32) -> Option<Vec<u8>>;
     fn number_of(kind: IdKind, name: [u8]) -> Option<u32>;
+    /// The group a user starts with.
+    fn group_of(uid: u32) -> Option<u32>;
 }
 
 /// `struct passwd` and `struct group` both start with the name and have the number at byte 16,
@@ -38,6 +40,34 @@ pub layer Accounts.Live: Accounts needs { Posix, std.Unsafe } {
             let .Some(record) = found else { return .None }
             .Some((record.add(2).read() & 0xffff_ffff).to_u32())
         }
+    }
+    fn group_of(uid: u32) -> Option<u32> {
+        let .Some(record) = Posix.getpwuid(uid) else { return .None }
+        .Some((record.add(2).read() >> 32).to_u32())
+    }
+}
+
+pub fn id_from(kind: IdKind, name: str) -> Option<u32> needs { Accounts } {
+    if Accounts.number_of(kind, name) is .Some(id) { return .Some(id) }
+    try { .Some(std.num.parse_u64(name)?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Makes this process the user, and maybe the group, that `--copy-as` names.
+pub fn copy_as(o: Options) needs { Posix, Accounts } fails { Fault } {
+    if o.copy_as.is_empty() { return }
+    let colon: u64 = std.bytes.find_byte(o.copy_as, 0, o.copy_as.len(), ':')
+    let user: str = as_text(o.copy_as[0..colon])
+    let uid: u32 = id_from(.User, user) ?? fail Fault.new(EXIT_SYNTAX, "--copy-as: there is no user $user")
+    try {
+        if colon < o.copy_as.len() {
+            let group: str = as_text(o.copy_as[colon + 1..o.copy_as.len()])
+            become(uid, id_from(.Group, group) ?? fail Fault.new(EXIT_SYNTAX, "--copy-as: there is no group $group"))?
+        } else {
+            become_with_groups(uid, Accounts.name_of(.User, uid) ?? Vec.new(), Accounts.group_of(uid) ?? fail Fault.new(EXIT_SYNTAX, "--copy-as: $user has no group"))?
+        }
+    } catch {
+        Fault { code, message } => fail Fault { code, message },
+        std.os.Errno { code } => fail Fault.os(EXIT_SYNTAX, "--copy-as: can't become $user", std.os.Errno { code }),
     }
 }
 

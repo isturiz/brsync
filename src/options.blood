@@ -90,6 +90,20 @@ pub struct Options {
     pub fsync: bool
     pub xattrs: bool
     pub acls: bool
+    pub atimes: bool
+    pub open_noatime: bool
+    pub trust_sender: bool
+    pub munge_links: bool
+    /// Act as root does, or not, whoever runs this. By default, whether it's root.
+    pub super_user: Option<bool>
+    pub copy_devices: bool
+    pub write_devices: bool
+    /// The user, and maybe `:group`, that does the copying on this side.
+    pub copy_as: Vec<u8>
+    /// Follow symlinks of other users in the paths given on the command line.
+    pub insecure_links: bool
+    /// The directory those paths have to stay in.
+    pub confine_root: Vec<u8>
     /// Other directories to look in for files the destination lacks.
     /// Where interrupted files wait for the next run, relative to each file's directory.
     pub partial_dir: Vec<u8>
@@ -105,7 +119,7 @@ pub struct Options {
     pub files_from: Vec<u8>
     pub from0: bool
     /// The names it holds, when this side has it and the other the files.
-    pub from_names: Vec<Vec<u8>>
+    pub from_names: Option<Vec<Vec<u8>>>
     /// `-r` itself was given, and not just as part of `-a`.
     pub recursive_asked: bool
     pub no_relative: bool
@@ -206,9 +220,10 @@ pub fn Options.new() -> Options {
         numeric_ids: false, dry_run: false, checksum: false, ignore_times: false, size_only: false,
         update: false, existing: false, ignore_existing: false, whole_file: .None, inplace: false,
         partial: false, sparse: false, one_file_system: false, compress: false, compress_level: 6,
-        zip_choice: .None, sum_choice: .None, fsync: false, xattrs: false, acls: false, partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
+        zip_choice: .None, sum_choice: .None, fsync: false, xattrs: false, acls: false, atimes: false, open_noatime: false, trust_sender: false,
+        munge_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
         fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
-        files_from: Vec.new(), from0: false, from_names: Vec.new(), recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
+        files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, mkpath: false, implied_dirs: true,
         old_args: false, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), max_size: .None,
@@ -249,6 +264,8 @@ What to copy
       --chmod=CHANGES      change permissions on the way, as in Dg+s,F644,go-w
   -t, --times              keep modification times
   -O, --omit-dir-times     but not those of directories
+  -U, --atimes             keep access times; twice, don't change the source's either
+      --open-noatime       read files without changing their access times (Linux)
   -J, --omit-link-times    nor those of symlinks
   -o, --owner              keep the owner (needs root)
   -g, --group              keep the group
@@ -260,6 +277,7 @@ What to copy
   -D                       same as --devices --specials
       --numeric-ids        don't match users and groups by name
   -x, --one-file-system    stay on one file system
+      --copy-devices       copy the contents of devices, as if they were files
       --exclude=PATTERN    skip matching files
       --include=PATTERN    don't skip matching files
       --exclude-from=FILE  read exclude patterns from FILE
@@ -310,6 +328,10 @@ At the destination
   -S, --sparse             turn runs of zeros into holes
       --mkpath             create the destination's parent directories
       --fsync              write every file to the disk before going on
+      --write-devices      write into devices instead of replacing them
+      --super, --no-super  try what takes root's powers, or don't, whoever runs this
+      --copy-as=USER[:GROUP]  copy as that user, on this side
+      --munge-links        disarm symlinks received, and restore them when sending
       --remove-source-files  delete the source of each file that arrived
   -n, --dry-run            only say what would happen
 
@@ -324,6 +346,9 @@ How to transfer
       --skip-compress=LIST suffixes of files that zlib is to leave as they are: gz/mp[34]
       --max-alloc=SIZE     the most memory to give something the other side sends
       --bwlimit=RATE       KiB per second
+      --trust-sender       don't check that the server sends only what was asked for
+      --insecure-links     follow symlinks of other users in the paths given here
+      --confine-root=DIR   refuse such paths if they lead out of DIR
       --timeout=SECONDS    give up when nothing arrives
       --contimeout=SECONDS give up when a daemon doesn't answer
       --stop-after=MINUTES stop after that long
@@ -389,19 +414,18 @@ priv fn number(name: str, value: str) -> u64 fails { Fault } {
 }
 
 /// All of a file, or of standard input for `-`.
-pub fn read_patterns(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
-    let data = std.bytes.Bytes.new()
+pub fn read_patterns(trust: Trust, path: [u8]) -> Vec<u8> needs { std.os.Libc, Posix } fails { Fault } {
     try {
-        let fd: i32 = if std.bytes.eq(path, b"-") { 0 } else { std.os.into_raw(std.os.open_bytes(path, O_RDONLY, 0)?) }
+        if !std.bytes.eq(path, b"-") { return read_trusted(trust, path)? }
+        let data = std.bytes.Bytes.new()
         let chunk: Vec<u8> = std.Vec.filled(65536, 0u8)
         loop {
-            let got: i64 = std.os.Libc.read(fd, mut chunk)?
+            let got: i64 = std.os.Libc.read(0, mut chunk)?
             if got <= 0 { break }
             data.push_bytes(chunk[0..got.to_u64()])
         }
-        if fd != 0 { std.os.close(std.os.from_raw(fd))? }
-    } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${as_text(path)}", e) }
-    data.into_vec()
+        data.into_vec()
+    } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
 }
 
 priv fn takes_value(name: str) -> bool {
@@ -412,7 +436,7 @@ priv fn takes_value(name: str) -> bool {
             | "remote-option" | "protocol" | "port" | "password-file" | "config" | "address"
             | "checksum-seed" | "log-format" | "out-format" | "compress-choice" | "zc" | "checksum-choice" | "cc"
             | "modify-window" | "info" | "debug" | "link-dest" | "copy-dest" | "compare-dest" | "files-from"
-            | "partial-dir" | "temp-dir" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
+            | "partial-dir" | "temp-dir" | "copy-as" | "confine-root" | "log-file" | "log-file-format" | "contimeout" | "sockopts" | "outbuf" | "stderr"
             | "skip-compress" | "max-alloc" | "early-input" | "compress-threads" | "zt" | "stop-after" | "time-limit" | "stop-at" | "chmod" | "chown" | "usermap" | "groupmap" => true,
         _ => false,
     }
@@ -473,6 +497,16 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "new-compress" => { o.compress = on; o.zip_choice = .Some(.Zlibx) },
         "fsync" => o.fsync = on,
         "xattrs" => o.xattrs = on,
+        // Given twice it also asks not to change the times it copies.
+        "atimes" => { if on && o.atimes { o.open_noatime = true }; o.atimes = on },
+        "open-noatime" => o.open_noatime = on,
+        "trust-sender" => o.trust_sender = on,
+        "munge-links" => o.munge_links = on,
+        "super" => o.super_user = .Some(on),
+        "copy-devices" => o.copy_devices = on,
+        "write-devices" => { o.write_devices = on; if on { o.inplace = true } },
+        "insecure-links" => o.insecure_links = on,
+        "crtimes" => return false,
         "acls" => { o.acls = on; if on { o.perms = true } },
         "delay-updates" => o.delay_updates = on,
         "fuzzy" => o.fuzzy = on,
@@ -520,13 +554,13 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
     true
 }
 
-priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os.Libc } fails { Fault } {
+priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os.Libc, Posix } fails { Fault } {
     let text: str = as_text(value)
     if o.confined {
         match name {
             // "-" is the connection. Anything else would be a file of the daemon's machine.
             "files-from" => if text != "-" { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --files-from=$text") },
-            "exclude-from" | "include-from" | "password-file" | "config" | "backup-dir" | "address" | "temp-dir" | "log-file" | "early-input" =>
+            "exclude-from" | "include-from" | "password-file" | "config" | "address" | "copy-as" | "log-file" | "early-input" =>
                 fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name"),
             _ => {},
         }
@@ -534,8 +568,8 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
     match name {
         "exclude" => o.filter.add_pattern(false, value),
         "include" => o.filter.add_pattern(true, value),
-        "exclude-from" => o.filter.add_lines(false, read_patterns(value)?),
-        "include-from" => o.filter.add_lines(true, read_patterns(value)?),
+        "exclude-from" => o.filter.add_lines(false, read_patterns(o.filter.trust, value)?),
+        "include-from" => o.filter.add_lines(true, read_patterns(o.filter.trust, value)?),
         // A daemon's client can't name files for it to read.
         "filter" => if o.confined { o.filter.add_rule(value)? } else { o.filter.add_filter(value)? },
         "max-size" => o.max_size = .Some(parse_size(text)?),
@@ -570,6 +604,12 @@ priv fn Options.set_value(mut o: Options, name: str, value: [u8]) needs { std.os
             o.alt_dirs.push(value.to_vec())
         },
         "files-from" => o.files_from = value.to_vec(),
+        "copy-as" => o.copy_as = value.to_vec(),
+        "confine-root" => {
+            if value.is_empty() || value[0] != '/' { fail Fault.new(EXIT_SYNTAX, "--confine-root must be an absolute path") }
+            // A daemon's module is a limit already.
+            if !o.confined { o.confine_root = value.to_vec() }
+        },
         "partial-dir" => { o.partial_dir = value.to_vec(); o.partial = true },
         "temp-dir" => o.temp_dir = value.to_vec(),
         "modify-window" => o.modify_window = number(name, text)?.to_i64(),
@@ -676,19 +716,49 @@ priv fn long_of(c: u8) -> str {
         'O' => "omit-dir-times", 'J' => "omit-link-times", 'E' => "executability", 'k' => "copy-dirlinks", 'K' => "keep-dirlinks", 'm' => "prune-empty-dirs", 'C' => "cvs-exclude", 'o' => "owner", 'g' => "group", 'D' => "D", 'S' => "sparse",
         'n' => "dry-run", 'W' => "whole-file", 'x' => "one-file-system", 'z' => "compress",
         '4' => "ipv4", '6' => "ipv6", '8' => "8-bit-output", 'i' => "itemize-changes", 'I' => "ignore-times", 'h' => "human-readable",
-        'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'X' => "xattrs", 'A' => "acls", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
+        'B' => "block-size", '@' => "modify-window", 'T' => "temp-dir", 'X' => "xattrs", 'A' => "acls", 'U' => "atimes", 'y' => "fuzzy", 'e' => "rsh", 'f' => "filter", 'M' => "remote-option",
         _ => "",
     }
 }
 
+/// What the arguments say about symlinks in paths. It matters for the files that other options
+/// name, which are read as soon as they're found.
+priv fn early_trust(args: Vec<Vec<u8>>) -> Trust {
+    let t: Trust = Trust.new()
+    let limit: [u8] = b"--confine-root"
+    for i in 0..args.len() {
+        let a: Vec<u8> = args[i]
+        if std.bytes.eq(a, b"--") { break }
+        if std.bytes.eq(a, b"--insecure-links") { t.anyone = true }
+        if std.bytes.eq(a, limit) && i + 1 < args.len() { t.root = args[i + 1].clone() }
+        if a.len() > limit.len() && std.bytes.eq(a[0..limit.len()], limit) && a[limit.len()] == '=' { t.root = a[limit.len() + 1..a.len()].to_vec() }
+    }
+    t
+}
+
+/// For paths in options.
+pub fn Options.trust(o: Options) -> Trust { Trust { anyone: o.insecure_links, root: o.confine_root.clone() } }
+
+/// For the destination, which `--confine-root` doesn't concern.
+pub fn Options.trust_dest(o: Options) -> Trust { Trust { anyone: o.insecure_links, root: Vec.new() } }
+
+/// What a disarmed symlink starts with. As long as there's no such directory it leads nowhere.
+pub const MUNGED: str = "/rsyncd-munged/"
+
+pub fn check_munging() needs { std.os.Libc } fails { Fault } {
+    let there: Option<Meta> = try { .Some(Meta.from_stat(std.os.stat_bytes(MUNGED)?)) } catch { std.os.Errno { .. } => .None }
+    if there is .Some(m) && is_dir(m.mode) { fail Fault.new(EXIT_UNSUPPORTED, "disarmed symlinks aren't safe when there is a directory $MUNGED") }
+}
+
 /// Reads the arguments after the program's name.
-pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc } fails { Fault } { Options.parse_from(args, false)? }
+pub fn Options.parse(args: Vec<Vec<u8>>) -> Options needs { std.os.Libc, Posix } fails { Fault } { Options.parse_from(args, false)? }
 
 /// Arguments from a daemon's client are `confined`: they can't name files to read, nor
 /// anything outside the module.
-pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs { std.os.Libc } fails { Fault } {
+pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs { std.os.Libc, Posix } fails { Fault } {
     let o = Options.new()
     o.confined = confined
+    if !confined { o.filter.trust = early_trust(args) }
     let i: u64 = 0
     let only_paths: bool = false
     while i < args.len() {
@@ -721,6 +791,8 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
                 !name.starts_with("no-"),
             )
             if !known { fail Fault.new(EXIT_SYNTAX, "unknown option: ${as_text(arg)}") }
+            // Its administrator decides about these.
+            if confined && (o.insecure_links || o.copy_devices || o.write_devices) { fail Fault.new(EXIT_SYNTAX, "this daemon doesn't accept --$name") }
             continue
         }
         let at: u64 = 1
@@ -753,6 +825,8 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
             break
         }
     }
+    if o.insecure_links && !o.confine_root.is_empty() { fail Fault.new(EXIT_SYNTAX, "--insecure-links doesn't work with --confine-root") }
+    if o.munge_links { check_munging()? }
     if o.suffix.is_empty() && o.backup_dir.is_empty() { o.suffix = b"~".to_vec() }
     if o.backup && o.backup_dir.is_empty() {
         // Backups beside the originals change every directory anyway, and mustn't be deleted.
@@ -844,6 +918,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.omit_dir_times { short.push_byte('O') }
     if o.cvs_exclude { short.push_byte('C') }
     if o.omit_link_times && sending { short.push_byte('J') }
+    if o.atimes { short.push_byte('U'); if o.open_noatime { short.push_byte('U') } }
     if o.perms { short.push_byte('p') } else if o.executability && sending { short.push_byte('E') }
     if o.acls { short.push_byte('A') }
     if o.xattrs { short.push_byte('X') }
@@ -868,7 +943,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (o.partial && o.partial_dir.is_empty(), "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
         (o.inplace && o.append is .Off, "--inplace"), (!(o.append is .Off), "--append"), (o.append is .Verify, "--append"),
-        (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"), (o.copy_unsafe_links, "--copy-unsafe-links"),
+        (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"),
+        (o.open_noatime && !o.atimes, "--open-noatime"), (!sending && o.copy_devices, "--copy-devices"),
+        (sending && o.write_devices, "--write-devices"), (sending && o.super_user == Option.Some(true), "--super"),
+        (o.copy_unsafe_links, "--copy-unsafe-links"),
         (o.missing is .Delete, "--delete-missing-args"), (o.missing is .Ignore && !sending, "--ignore-missing-args"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
         (sending && o.itemize && !o.itemize_all, "--log-format=%i"), (sending && o.itemize_all, "--log-format=%i%I"),
