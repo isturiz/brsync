@@ -127,6 +127,8 @@ pub struct Options {
     pub delay_updates: bool
     pub append: Append
     pub fuzzy: bool
+    /// Given twice: look in the directories of `--link-dest` and its relatives too.
+    pub fuzzy_elsewhere: bool
     pub preallocate: bool
     pub alt_dirs: Vec<Vec<u8>>
     pub alt_use: AltUse
@@ -280,7 +282,7 @@ pub fn Options.new() -> Options {
         partial: false, sparse: false, one_file_system: 0, compress: false, compress_level: .None,
         zip_choice: .None, dparams: Vec.new(), sums_offered: "", zips_offered: "", sum_choice: .None, fsync: false, xattrs: false, all_xattrs: false, fake_super: false, acls: false, atimes: false, crtimes: false, open_noatime: false, trust_sender: false,
         munge_links: false, tame_links: false, super_user: .None, copy_devices: false, write_devices: false, copy_as: Vec.new(), insecure_links: false, confine_root: Vec.new(), partial_dir: Vec.new(), temp_dir: Vec.new(), delay_updates: false, append: .Off,
-        fuzzy: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
+        fuzzy: false, fuzzy_elsewhere: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, no_dirs: false, mkpath: false, implied_dirs: true,
         old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, whole_list: false, in_pieces: false, local: false, iconv: .None, modify_window: 0,
         delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
@@ -406,7 +408,8 @@ How to transfer
       --compress-level=N   from 0 to 9 with zlib, and from -131072 to 22 with zstd
       --checksum-choice=X  xxh128, xxh3, xxh64, md5, md4, sha1 or none; X,Y: Y for -c
   -W, --whole-file         don't look for differences inside files
-  -y, --fuzzy              start from a similar file when there's none by that name
+  -y, --fuzzy              start from a similar file when there's none by that name; twice, look for it
+                           in the directories of --link-dest and its relatives too
   -B, --block-size=SIZE    fix the block size
       --compress-threads=N compress big files with N threads
       --skip-compress=LIST suffixes of files to leave as they are, except with zstd: gz/mp[34]
@@ -601,7 +604,7 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "insecure-links" => o.insecure_links = on,
         "acls" => { o.acls = on; if on { o.perms = true } },
         "delay-updates" => o.delay_updates = on,
-        "fuzzy" => o.fuzzy = on,
+        "fuzzy" => { o.fuzzy_elsewhere = on && o.fuzzy; o.fuzzy = on },
         "preallocate" => o.preallocate = on,
         // A server gets --append twice when it should verify.
         "append" => o.append = if !on { .Off } else if o.server && o.append is .Trust { .Verify } else { .Trust },
@@ -1263,7 +1266,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     let deletes: bool = sending && !(o.delete is .Never)
     if o.dirs && !o.recursive && (deletes || o.files_from.is_empty()) { short.push_byte('d') }
     if o.checksum { short.push_byte('c') }
-    if sending && o.fuzzy { short.push_byte('y') }
+    if sending && o.fuzzy { short.push_byte('y'); if o.fuzzy_elsewhere && !o.alt_dirs.is_empty() { short.push_byte('y') } }
     if o.ignore_times { short.push_byte('I') }
     if o.relative { short.push_byte('R') }
     for _ in 0..o.one_file_system { short.push_byte('x') }

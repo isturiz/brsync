@@ -111,11 +111,11 @@ priv enum Basis {
     Tree { at: u64 },
     /// What an interrupted run left in `--partial-dir`.
     Partial,
-    /// A neighbour with a similar name.
-    Similar { name: Vec<u8> },
+    /// A neighbour with a similar name, or what would be one in another tree.
+    Similar { at: Option<u64>, name: Vec<u8> },
 }
 
-priv struct Sibling { name: Vec<u8>, size: i64, mtime: i64 }
+priv struct Sibling { at: Option<u64>, name: Vec<u8>, size: i64, mtime: i64 }
 
 @derive(Copy)
 priv struct DirFix {
@@ -1338,9 +1338,10 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
         } else {
             flags = flags | ITEM_NEW
             if o.fuzzy && o.append is .Off {
-                if r.find_similar(mut tree, path, size, r.list[i].mtime) is .Some(name) {
-                    if c.debug.fuzzy > 0 { c.inform("fuzzy basis selected for ${shown(path)}: ${shown(name)}")? }
-                    r.basis_of.insert(i, .Similar { name })
+                if r.find_similar(o, mut tree, mut others, path, size, r.list[i].mtime) is .Some((at, name)) {
+                    let whole: Vec<u8> = if at is .Some(k) { join_path(join_path(r.alternative_roots[k], parent_of(path)), name) } else { name.clone() }
+                    if c.debug.fuzzy > 0 { c.inform("fuzzy basis selected for ${shown(path)}: ${shown(whole)}")? }
+                    r.basis_of.insert(i, .Similar { at, name })
                 }
             }
         }
@@ -1549,7 +1550,7 @@ priv fn Receiver.basis_place(r: Receiver, o: Options, i: u64, path: Vec<u8>) -> 
         .None => (.None, path.clone()),
         .Some(.Tree { at }) => (.Some(at), path.clone()),
         .Some(.Partial) => r.partial_place(o, path),
-        .Some(.Similar { name }) => (.None, join_path(if parent_of(path).is_empty() { b".".to_vec() } else { parent_of(path).to_vec() }, name)),
+        .Some(.Similar { at, name }) => (at, join_path(if parent_of(path).is_empty() { b".".to_vec() } else { parent_of(path).to_vec() }, name)),
     }
 }
 
@@ -1571,18 +1572,25 @@ priv fn Receiver.find_partial(r: Receiver, o: Options, mut tree: Tree, mut other
 }
 
 /// `--fuzzy`: a file beside the missing one with the same size and time, which is probably it under
-/// an old name, or else the one whose name is most alike.
-priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, size: i64, mtime: i64) -> Option<Vec<u8>> needs { std.os.Libc, Posix } {
+/// an old name, or else the one whose name is most alike. Given twice, what's in the same place in
+/// the directories of `--link-dest` and its relatives counts as well. Answers in which, and its name.
+priv fn Receiver.find_similar(
+    mut r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, path: Vec<u8>, size: i64, mtime: i64,
+) -> Option<(Option<u64>, Vec<u8>)> needs { std.os.Libc, Posix, XattrSys } {
     let dir: Vec<u8> = parent_of(path).to_vec()
     if !(r.seen_dir is .Some(d) && d == dir) {
         r.filter.locate(if dir.is_empty() { b".".to_vec() } else { dir.clone() })
-        let found: Vec<Sibling> = []
-        let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => Vec.new<DirItem>() }
-        for item in names {
-            let m: Meta = (try { tree.stat(join_path(if dir.is_empty() { b".".to_vec() } else { dir.clone() }, item.name))? } catch { std.os.Errno { .. } => .None }) ?? continue
-            if is_reg(m.mode) && m.size > 0 && !r.filter.hides(join_path(dir, item.name), false) { found.push(Sibling { name: item.name.clone(), size: m.size, mtime: m.mtime }) }
+        r.seen = Vec.new()
+        for place in 0..(if o.fuzzy_elsewhere { r.alternatives + 1 } else { 1 }) {
+            let names: Vec<DirItem> = try { list_names(if place == 0 { tree.dir(dir)? } else { others[place - 1].dir(dir)? })? } catch { std.os.Errno { .. } => Vec.new<DirItem>() }
+            for item in names {
+                let name: Vec<u8> = join_path(if dir.is_empty() { b".".to_vec() } else { dir.clone() }, item.name)
+                if place == 0 && r.filter.hides(join_path(dir, item.name), false) { continue }
+                let there: Option<Meta> = if place > 0 { r.look_elsewhere(mut others, place - 1, name) } else { try { tree.stat(name)? } catch { std.os.Errno { .. } => .None } }
+                let m: Meta = there ?? continue
+                if is_reg(m.mode) && m.size > 0 { r.seen.push(Sibling { at: if place > 0 { .Some(place - 1) } else { .None }, name: item.name.clone(), size: m.size, mtime: m.mtime }) }
+            }
         }
-        r.seen = move found
         r.seen_dir = .Some(dir)
     }
     let leaf: [u8] = leaf_of(path)
@@ -1590,7 +1598,7 @@ priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, si
     let most: u64 = 0
     for k in 0..r.seen.len() {
         let s: Sibling = r.seen[k]
-        if s.size == size && s.mtime == mtime { return .Some(s.name.clone()) }
+        if s.size == size && s.mtime == mtime { return .Some((s.at, s.name.clone())) }
         // Names that share at least half of the longer one, from both ends.
         let longer: u64 = std.num.max(leaf.len(), s.name.len())
         let shorter: u64 = std.num.min(leaf.len(), s.name.len())
@@ -1599,7 +1607,7 @@ priv fn Receiver.find_similar(mut r: Receiver, mut tree: Tree, path: Vec<u8>, si
         while head + tail < shorter && leaf[leaf.len() - 1 - tail] == s.name[s.name.len() - 1 - tail] { tail += 1 }
         if 2 * (head + tail) >= longer && head + tail > most { most = head + tail; best = .Some(k) }
     }
-    if best is .Some(k) { .Some(r.seen[k].name.clone()) } else { .None }
+    if best is .Some(k) { .Some((r.seen[k].at, r.seen[k].name.clone())) } else { .None }
 }
 
 /// Gives a file of another tree a name in this one. `false` when it can't have one, for example
@@ -1658,8 +1666,8 @@ priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
         match elsewhere {
             .Some(.Tree { at }) => item.basis = at.to_u8(),
             .Some(.Partial) => item.basis = 0x81,
-            .Some(.Similar { name }) => {
-                item.basis = 0x83
+            .Some(.Similar { at, name }) => {
+                item.basis = if at is .Some(k) { 0x84 + k.to_u8() } else { 0x83 }
                 item.flags = item.flags | ITEM_NAME_FOLLOWS
                 item.other_name = name.clone()
             },

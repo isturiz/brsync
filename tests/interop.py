@@ -1684,6 +1684,15 @@ def nodes_after_other_names(s, d):
 for name, options in (("", "-aH"), ("_at_once", "-aH --no-i-r")):
     setup = lambda s, d: nodes_after_other_names(s, d); setup.__name__ = "nodes_after_other_names" + name; scenario(options, protocols=True, root=True, itemize=False)(setup)
 
+def alike_elsewhere(s, d, here=False):
+    p = os.path.dirname(d) + "/prev"
+    for n in ("chapter-one", "x/chapter-two", "x/moved"): write(f"{s}/{n}", text(60_000, n)); write(f"{p}/{n}.old", text(60_000, n)[:-5000], T0 - 50)
+    write(f"{p}/x/twin", text(60_000, "x/moved")); os.unlink(f"{p}/x/moved.old"); os.makedirs(f"{d}/x")
+    if here: write(f"{d}/x/chapter-twoo", text(60_000, "x/chapter-two")[:-900], T0 - 60)
+for kind in ("link", "copy", "compare"):
+    for name, options in (("", "-yy"), ("_once", "-y"), ("_undone", "-yy --no-y -y")):
+        for here in (False, True): setup = lambda s, d, here=here: alike_elsewhere(s, d, here); setup.__name__ = f"alike_{kind}{name}{'_and_here' * here}"; told(f"-a {options} --no-whole-file --stats --{kind}-dest=../prev")(setup)
+
 for name, options in (("list", "-av"), ("list_at_once", "-av --no-i-r"), ("deltas", "-avv --no-whole-file"), ("whole", "-avv -W"), ("stats", "-a --stats --no-i-r"), ("silenced", "-av --info=flist0"), ("quiet", "-avq")):
     setup = lambda s, d: delta(s, d); setup.__name__ = "announces_" + name; told(options)(setup)
 
@@ -2567,7 +2576,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "alike_"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
