@@ -23,7 +23,10 @@ that brsync doesn't have is an error, never ignored.
 - Push, pull and local copies, over ssh or any other remote shell
 - Delta transfer, with XXH64, MD5 or MD4 checksums
 - Compression (`-z`) with zstd or zlib
-- `--delete` in all its variants, filters, backups, hard links, sparse files,
+- Filters, also from `.rsync-filter` and `.cvsignore` files in each directory
+- Changing permissions and owners on the way (`--chmod`, `--chown`,
+  `--usermap`, `--groupmap`)
+- `--delete` in all its variants, backups, hard links, sparse files,
   devices, and owners matched by name
 - Snapshots with `--link-dest`, and lists of names with `--files-from`
 - Interrupted copies that go on: `--partial-dir`, `--append`
@@ -31,8 +34,8 @@ that brsync doesn't have is an error, never ignored.
 - Protocols 27 to 31, which rsync 2.6 to 3.5 and openrsync speak
 
 Not there: ACLs and extended attributes (`-A`, `-X`), incremental recursion
-(the whole list is built before the first file moves), per-directory filter
-files, and `-s`. Copies aren't atomic as a set, only file by file, as in rsync.
+(the whole list is built before the first file moves), and `-s`. Copies aren't
+atomic as a set, only file by file, as in rsync.
 
 ## Compared with rsync
 
@@ -67,9 +70,8 @@ network was involved, and over one it usually sets the pace.
 | Program size, arm64 Linux | 0.7 MB | 1.1 MB |
 | Age | since 1996 | since December 2026 |
 
-Besides the gaps above, brsync has no `--chmod`, `--chown`, `--iconv` or batch
-mode. For data
-that matters, use rsync.
+Besides the gaps above, brsync has no `--iconv` or batch mode. For data that
+matters, use rsync.
 
 ## Install
 

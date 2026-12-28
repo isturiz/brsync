@@ -734,7 +734,13 @@ OPENRSYNC_DIFFERS = {
     "patterns": "**/ doesn't match at the root", "existing": "creates directories", "backup_suffix": "backs up with mode 0",
     "backup_dir": "deletes the backups", "backup": "changes directory times", "relative": "has no /./",
     "one_level": "changes directory times", "remove_source": "leaves directories' links",
+    "link_dest": "links files whose mode differs", "link_dest_over_files": "the same", "link_dest_twice": "fails an assertion",
+    "compare_dest": "copies symlinks it could leave out", "executability": "has its own idea of it", "omit_link_times": "has no such option",
+    "perishable": "speaks protocol 29, which has none", "cvs_exclude": "deletes what it excludes", "cvs_rules": "the same",
+    "absolute_rules": "takes them for relative ones", "merge_file": "reads nested files its own way",
 }
+OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
+OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
 
 
 def main():
