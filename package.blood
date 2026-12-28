@@ -7,6 +7,6 @@ Package {
     ffi: Ffi { symbols: [
         "readlinkat", "symlinkat", "utimensat", "fchmodat", "fchownat", "mknodat", "mkfifoat",
         "umask", "geteuid", "getegid", "getgroups", "getpwuid", "getpwnam",
-        "getgrgid", "getgrnam", "posix_spawnp",
+        "getgrgid", "getgrnam", "posix_spawnp", "chdir", "setuid", "setgid", "setgroups",
     ] }
 }

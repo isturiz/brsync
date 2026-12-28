@@ -77,11 +77,32 @@ pub fn quote_for_shell(arg: [u8], is_path: bool) -> Vec<u8> {
 /// A process on the other end of the connection.
 pub struct Peer { pid: i32, pub in_fd: i32, pub out_fd: i32 }
 
+/// Starts `argv` with `input` and `output` as its standard input and output. Answers its pid.
+/// Every other descriptor of ours has to be close-on-exec.
+pub fn spawn(argv: Vec<Vec<u8>>, input: i32, output: i32) -> i32 needs { Posix, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno } {
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, input, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, output, 1)
+    let code: i32 = provide { std.mem.Arena } {
+        let args: Vec<u64> = []
+        for a in argv { args.push(c_text(a)?.as_ptr()) }
+        args.push(0)
+        let env: Vec<u64> = []
+        for e in std.os.environ_bytes() { env.push(c_text(e)?.as_ptr()) }
+        env.push(0)
+        Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .None, args, env)
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if code != 0 { fail std.os.Errno { code } }
+    pid.value
+}
+
 /// Starts `argv` with pipes for its standard input and output.
 pub fn start_peer(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Env } fails { Fault } {
     let to_child = std.sys.PipePair { read: -1, write: -1 }
     let from_child = std.sys.PipePair { read: -1, write: -1 }
-    let pid = std.sys.SpawnPid { value: 0 }
     try {
         let _ = std.sys.ProcSys.pipe(mut to_child)?
         let _ = std.sys.ProcSys.pipe(mut from_child)?
@@ -89,25 +110,11 @@ pub fn start_peer(argv: Vec<Vec<u8>>) -> Peer needs { std.os.Libc, Posix, std.sy
         for fd in [to_child.read, to_child.write, from_child.read, from_child.write] {
             let _ = std.os.Libc.fcntl(fd, 2, 1)?
         }
-        let actions = std.sys.SpawnActions { words: [0u64; 12] }
-        let _ = std.sys.ProcSys.actions_init(mut actions)
-        let _ = std.sys.ProcSys.actions_dup(mut actions, to_child.read, 0)
-        let _ = std.sys.ProcSys.actions_dup(mut actions, from_child.write, 1)
-        provide { std.mem.Arena } {
-            let args: Vec<u64> = []
-            for a in argv { args.push(c_text(a)?.as_ptr()) }
-            args.push(0)
-            let env: Vec<u64> = []
-            for e in std.os.environ_bytes() { env.push(c_text(e)?.as_ptr()) }
-            env.push(0)
-            let code: i32 = Posix.posix_spawnp(mut pid, c_text(argv[0])?, actions, .None, args, env)
-            let _ = std.sys.ProcSys.actions_destroy(mut actions)
-            if code != 0 { fail std.os.Errno { code } }
-        }
+        let pid: i32 = spawn(argv, to_child.read, from_child.write)?
         std.os.close(std.os.from_raw(to_child.read))?
         std.os.close(std.os.from_raw(from_child.write))?
+        Peer { pid, in_fd: from_child.read, out_fd: to_child.write }
     } catch { e => fail Fault.os(EXIT_IPC, "can't run ${shown(argv[0])}", e) }
-    Peer { pid: pid.value, in_fd: from_child.read, out_fd: to_child.write }
 }
 
 priv fn c_text(text: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
@@ -125,6 +132,15 @@ pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
     if status.value & 0x7f != 0 { 20 } else { ((status.value >> 8) & 0xff).to_u8() }
 }
 
+/// Turns the signals that ask a process to end into a failure of the connection.
+pub fn watch_signals(mut c: Conn) -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fault } {
+    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") },
+    }
+    if std.sys.Signals.poll_fd(w) is .Some(fd) { c.signal_fd = fd.raw_fd() }
+    w
+}
+
 /// The status a finished run exits with.
 pub fn exit_code(c: Conn) -> u8 {
     if c.io_error & IOERR_DEL_LIMIT != 0 { EXIT_DEL_LIMIT }
@@ -137,7 +153,7 @@ pub fn set_nonblocking(fd: i32) needs { std.os.Libc } { std.os.fcntl_nonblocking
 
 /// Runs a client. Answers the exit status.
 pub fn run_client(mut o: Options) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio }
+    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
 {
     if o.paths.is_empty() { fail Fault.new(EXIT_SYNTAX, "nothing to copy: see brsync --help") }
@@ -207,6 +223,9 @@ pub fn run_client(mut o: Options) -> u8
 
     let peer: Peer = start_peer(argv)?
     let c: Conn = Conn.new(peer.in_fd, peer.out_fd)
+    // Only now: a child would inherit that these signals don't end it.
+    let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
+    defer std.sys.Signals.close(move watcher) ?? ()
     o.paths = move paths
     let totals = Totals {}
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
@@ -234,6 +253,8 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     c.quiet = o.quiet
     c.itemize = o.itemize
     c.bwlimit = o.bwlimit
+    c.progress.on = o.progress && !o.quiet
+    c.progress.human = o.human
     let start: u64 = std.sys.Clock.now()
     o.sender = sending
     let seeding: Seeding = handshake(mut c, o, greeted)?
@@ -241,6 +262,17 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
     c.hang_up()?
     summarize(c, o, sending, totals, std.sys.Clock.now() - start)
     exit_code(c)
+}
+
+/// A count of bytes, in units of 1000 with `-h`.
+pub fn bytes_text(x: u64, human: bool) -> str {
+    if !human || x < 1000 { return grouped(x) }
+    let units: [str; 5] = ["K", "M", "G", "T", "P"]
+    let at: u64 = 0
+    let scale: u64 = 1000
+    while at < 4 && x / scale >= 1000 { scale *= 1000; at += 1 }
+    let hundredths: u64 = (x / (scale / 100)) % 100
+    "${x / scale}.${pad2(hundredths)}${units[at]}"
 }
 
 priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) needs { std.os.Libc } {
@@ -251,12 +283,12 @@ priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) n
         out.push("Number of created files: ${grouped(t.created)}\n")
         out.push("Number of deleted files: ${grouped(t.deleted)}\n")
         out.push("Number of regular files transferred: ${grouped(t.sent_files)}\n")
-        out.push("Total file size: ${grouped(t.size.to_u64())} bytes\n")
-        out.push("Total transferred file size: ${grouped(t.sent_size.to_u64())} bytes\n")
-        out.push("Literal data: ${grouped(t.literal)} bytes\n")
-        out.push("Matched data: ${grouped(t.matched)} bytes\n")
-        out.push("Total bytes sent: ${grouped(c.bytes_out)}\n")
-        out.push("Total bytes received: ${grouped(c.bytes_in)}\n")
+        out.push("Total file size: ${bytes_text(t.size.to_u64(), o.human)} bytes\n")
+        out.push("Total transferred file size: ${bytes_text(t.sent_size.to_u64(), o.human)} bytes\n")
+        out.push("Literal data: ${bytes_text(t.literal, o.human)} bytes\n")
+        out.push("Matched data: ${bytes_text(t.matched, o.human)} bytes\n")
+        out.push("Total bytes sent: ${bytes_text(c.bytes_out, o.human)}\n")
+        out.push("Total bytes received: ${bytes_text(c.bytes_in, o.human)}\n")
     }
     if o.stats || o.verbose > 0 {
         let _ = sending
@@ -264,8 +296,8 @@ priv fn summarize(c: Conn, o: Options, sending: bool, t: Totals, elapsed: u64) n
         let rate: u64 = if elapsed == 0 { 0 } else { (moved.to_f64() * 1_000_000_000.0 / elapsed.to_f64()).to_u64() }
         let hundredths: u64 = if moved == 0 { 0 } else { t.size.to_u64() * 100 / moved }
         let dry: str = if o.dry_run { " (DRY RUN)" } else { "" }
-        out.push("\nsent ${grouped(c.bytes_out)} bytes  received ${grouped(c.bytes_in)} bytes  ${grouped(rate)} bytes/sec\n")
-        out.push("total size is ${grouped(t.size.to_u64())}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
+        out.push("\nsent ${bytes_text(c.bytes_out, o.human)} bytes  received ${bytes_text(c.bytes_in, o.human)} bytes  ${bytes_text(rate, o.human)} bytes/sec\n")
+        out.push("total size is ${bytes_text(t.size.to_u64(), o.human)}  speedup is ${grouped(hundredths / 100)}.${pad2(hundredths % 100)}$dry\n")
     }
     write_fully(1, out)
 }
@@ -274,18 +306,24 @@ priv fn pad2(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
 
 /// Runs the side a client started. Answers the exit status.
 pub fn run_server(mut o: Options, in_fd: i32, out_fd: i32) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock }
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    fails { Fault }
 {
     let c: Conn = Conn.new(in_fd, out_fd)
+    let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
+    defer std.sys.Signals.close(move watcher) ?? ()
     c.is_server = true
     set_nonblocking(in_fd)
     set_nonblocking(out_fd)
     if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
-    serve(mut c, mut o, false)
+    serve(mut c, mut o, false, "")
 }
 
 /// The server's part once its options are known. Reports its own failures to the client.
-pub fn serve(mut c: Conn, mut o: Options, greeted: bool) -> u8 needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock } {
+///
+/// A daemon passes the reason why a request is refused, which the client can only be told after
+/// the handshake.
+pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock } {
     let totals = Totals {}
     let sending: bool = o.sender
     try {
@@ -295,6 +333,7 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool) -> u8 needs { std.os.Li
         if paths.is_empty() { paths.push(b".".to_vec()) }
         c.bwlimit = o.bwlimit
         let seeding: Seeding = handshake(mut c, o, greeted)?
+        if refusal != "" { fail Fault.new(EXIT_SYNTAX, refusal) }
         if sending {
             o.paths = move paths
             run_sender(mut c, mut o, seeding, mut totals)?

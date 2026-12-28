@@ -114,7 +114,7 @@ pub fn walk_sources(mut c: Conn, o: Options, paths: Vec<Vec<u8>>) -> Walked need
 }
 
 priv fn Walker.walk_source(mut w: Walker, mut c: Conn, o: Options, s: Source, index: u64) needs { std.os.Libc, Posix } fails { std.os.Errno, Fault } {
-    let tree = Tree.open(s.base)?
+    let tree: Tree = if o.confined { Tree.open_confined(s.base)? } else { Tree.open(s.base)? }
     defer Tree.close(move tree)
     tree.follow = o.copy_links
     let .Some(meta) = tree.stat(s.name)? else { fail std.os.Errno { code: std.os.ENOENT } }

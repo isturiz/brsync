@@ -1,12 +1,423 @@
-/// The `rsync://` protocol: a few lines of text before the usual exchange.
+/// The `rsync://` protocol: a few lines of text, then the usual exchange. Both ends of it.
 namespace brsync
 
+priv const GREETING: str = "@RSYNCD: "
+
+/// Longest line either side has a reason to send before the binary part.
+priv const LINE_MAX: u64 = 4096
+
+priv fn Conn.read_until(mut c: Conn, stop: u8) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    let out: Vec<u8> = []
+    loop {
+        let b: u8 = c.read_u8()?
+        if b == stop { return out }
+        if out.len() >= LINE_MAX { fail Fault.stream("a line that doesn't end") }
+        out.push(b)
+    }
+}
+
+priv fn Conn.read_line(mut c: Conn) -> str needs { std.os.Libc } fails { Fault } {
+    let line: Vec<u8> = c.read_until('\n')?
+    if line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+    as_text(line)
+}
+
+/// Says which protocol we speak and settles on the older of the two.
+priv fn greet(mut c: Conn, protocol: i32) needs { std.os.Libc } fails { Fault } {
+    c.write("$GREETING$protocol.0\n")?
+    c.flush()?
+    let line: str = c.read_line()?
+    if !line.starts_with(GREETING) { fail Fault.new(EXIT_START, "that isn't an rsync daemon: it says \"$line\"") }
+    let rest: str = line[GREETING.len()..line.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+    let theirs: u64 = std.num.parse_u64(rest[0..end]) ?? 0
+    if theirs < PROTOCOL_MIN.to_u64() { fail Fault.new(EXIT_PROTOCOL, "the other side speaks a protocol too old: $line") }
+    c.protocol = std.num.min(protocol.to_u64(), theirs).to_i32()
+}
+
+/// The answer to a daemon's challenge: a digest of the password and it, in base64.
+priv fn answer_to(challenge: str, password: [u8], protocol: i32) -> str {
+    let h = Hasher.new(digest_kind(protocol))
+    // Old rsync mixed a checksum seed of zero into every MD4.
+    if protocol < 30 { h.update([0u8, 0u8, 0u8, 0u8]) }
+    h.update(password)
+    h.update(challenge)
+    std.enc.base64_str(h.digest(), .StandardNoPad)
+}
+
+// ---- client
+
+priv fn connect(host: str, port: u16) -> i32 needs { std.os.Libc, std.sys.Dns } fails { Fault } {
+    let name: str = if host.len() > 2 && host.byte(0) == '[' { host[1..host.len() - 1].clone() } else { host.clone() }
+    let found: Vec<str> = try { std.sys.Dns.resolve(name)? } catch { e => fail Fault.new(EXIT_SOCKET, "can't find $name: $e") }
+    let last: i32 = std.os.ECONNREFUSED
+    for text in found {
+        let addr: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(text, port)? } catch { std.Malformed { .. } => continue }
+        try { return std.os.into_raw(std.os.tcp_connect_addr(addr, .None)?) } catch { std.os.Errno { code } => { last = code } }
+    }
+    fail Fault.os(EXIT_SOCKET, "can't connect to $name port $port", std.os.Errno { code: last })
+}
+
+priv fn first_line(text: [u8]) -> Vec<u8> { text[0..std.bytes.find_byte(text, 0, text.len(), '\n')].to_vec() }
+
+priv fn read_file(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open_bytes(path, O_RDONLY | cloexec_flag(), 0)?
+    defer std.os.close(move fd) ?? ()
+    let out = std.bytes.Bytes.new()
+    while out.read_from_fd(fd, 65536)? > 0 {}
+    out.into_vec()
+}
+
+priv fn find_password(o: Options) -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { Fault } {
+    if !o.password_file.is_empty() {
+        let text: Vec<u8> = try { read_file(o.password_file)? } catch { e => fail Fault.os(EXIT_SYNTAX, "can't read ${shown(o.password_file)}", e) }
+        return first_line(text)
+    }
+    if std.os.env_bytes("RSYNC_PASSWORD") is .Some(p) { return p.into_vec() }
+    try { std.sys.Tty.prompt_no_echo("Password: ", 1024)?.into_vec() } catch {
+        e => { let _ = e; fail Fault.new(EXIT_START, "the daemon wants a password: set RSYNC_PASSWORD or use --password-file") },
+    }
+}
+
 pub fn run_with_daemon(
-    mut o: Options, host: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
+    mut o: Options, address: str, port: u16, sending: bool, far_paths: Vec<Vec<u8>>, local: Vec<Vec<u8>>, dest: Vec<u8>,
 ) -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio }
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { Fault }
 {
-    let _ = (o.port, host.len(), port, sending, far_paths.len(), local.len(), dest.len())
-    fail Fault.new(EXIT_UNSUPPORTED, "rsync:// isn't supported yet")
+    let at: u64 = 0
+    let user: str = std.os.env("USER") ?? std.os.env("LOGNAME") ?? "nobody"
+    for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
+    if at > 1 { user = address[0..at - 1].clone() }
+    let fd: i32 = connect(address[at..address.len()], port)?
+    let c = Conn.new(fd, fd)
+    set_nonblocking(fd)
+    let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    greet(mut c, o.protocol)?
+
+    let first: Vec<u8> = far_paths[0].clone()
+    let module: [u8] = first[0..std.bytes.find_byte(first, 0, first.len(), '/')]
+    c.write(module)?
+    c.write("\n")?
+    c.flush()?
+    loop {
+        let line: str = c.read_line()?
+        if line == "@RSYNCD: OK" { break }
+        // The end of a list of modules.
+        if line == "@RSYNCD: EXIT" { c.abandon(); return 0 }
+        if line.starts_with("@RSYNCD: AUTHREQD ") {
+            let answer: str = answer_to(line[18..line.len()], find_password(o)?, c.protocol)
+            c.write("$user $answer\n")?
+            c.flush()?
+        } else if line.starts_with("@ERROR") {
+            fail Fault.new(EXIT_START, line)
+        } else if !o.quiet {
+            write_fully(1, "$line\n")
+        }
+    }
+    let args: Vec<Vec<u8>> = o.server_args(sending)
+    args.push(b".".to_vec())
+    for p in far_paths { args.push(p.clone()) }
+    let stop: [u8] = if c.protocol >= 30 { "\0" } else { "\n" }
+    for a in args {
+        c.write(a)?
+        c.write(stop)?
+    }
+    c.write(stop)?
+    c.flush()?
+    o.paths = local.clone()
+    let totals = Totals {}
+    run_role(mut c, mut o, sending, true, dest, mut totals)?
+}
+
+// ---- server
+
+pub struct Module {
+    pub name: str
+    pub path: Vec<u8>
+    pub comment: str
+    pub read_only: bool
+    pub write_only: bool
+    pub listed: bool
+    pub users: Vec<str>
+    pub secrets: Vec<u8>
+    pub rules: Filter
+    /// Who a daemon started by root becomes for this module: a name or a number.
+    pub user: str
+    pub group: str
+}
+
+pub struct DaemonConfig {
+    pub port: Option<u16>
+    pub address: str
+    pub motd: Vec<u8>
+    pub modules: Vec<Module>
+}
+
+priv fn yes(value: str) -> bool { value == "yes" || value == "true" || value == "1" }
+
+/// Reads the subset of `rsyncd.conf` this daemon understands. A setting it doesn't know is an
+/// error: ignoring `hosts allow` would open what the user meant to close.
+pub fn DaemonConfig.parse(text: str) -> DaemonConfig fails { Fault } {
+    let c = DaemonConfig { port: .None, address: "", motd: Vec.new(), modules: Vec.new() }
+    let defaults = Module {
+        name: "", path: Vec.new(), comment: "", read_only: true, write_only: false, listed: true,
+        users: Vec.new(), secrets: Vec.new(), rules: Filter.new(),
+        user: "nobody", group: "",
+    }
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let line: str = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let m: Module = defaults.clone()
+            m.name = line[1..line.len() - 1].trim()
+            c.modules.push(move m)
+            continue
+        }
+        let eq: u64 = line.find("=") ?? fail Fault.new(EXIT_SYNTAX, "config line $number has no \"=\"")
+        // Names of settings ignore case and spaces.
+        let packed: str = line[0..eq].clone().replace(" ", "")
+        let key: str = std.text.ascii_lower_str(packed).clone()
+        let value: str = line[eq + 1..line.len()].trim()
+        let known: bool = true
+        if c.modules.is_empty() {
+            match key {
+                "port" => c.port = .Some((std.num.parse_u64(value) ?? fail Fault.new(EXIT_SYNTAX, "bad port on config line $number")).to_u16()),
+                "address" => c.address = value.clone(),
+                "motdfile" => c.motd = std.bytes.of_str(value),
+                // Nothing here writes these files, detaches or changes user.
+                "pidfile" | "logfile" => {},
+                _ => known = set_module(mut defaults, key, value),
+            }
+        } else {
+            let last: u64 = c.modules.len() - 1
+            known = set_module(mut c.modules[last], key, value)
+        }
+        if !known { fail Fault.new(EXIT_SYNTAX, "unsupported setting on config line $number: $line") }
+    }
+    for m in c.modules { if m.path.is_empty() { fail Fault.new(EXIT_SYNTAX, "module ${m.name} has no path") } }
+    c
+}
+
+priv fn set_module(mut m: Module, key: str, value: str) -> bool {
+    match key {
+        "path" => m.path = std.bytes.of_str(value),
+        "comment" => m.comment = value.clone(),
+        "readonly" => m.read_only = yes(value),
+        "writeonly" => m.write_only = yes(value),
+        "list" => m.listed = yes(value),
+        "authusers" => m.users = [w.trim() for w in value.replace(",", " ").split(" ") if !w.trim().is_empty()],
+        "secretsfile" => m.secrets = std.bytes.of_str(value),
+        "uid" => m.user = value.clone(),
+        "gid" => m.group = value.clone(),
+        "exclude" => for w in value.split(" ") { if !w.is_empty() { m.rules.add_pattern(false, w) } },
+        // It never leaves the module's directory anyway, by refusing symlinks on the way.
+        "usechroot" => {},
+        _ => return false,
+    }
+    true
+}
+
+priv fn load_config(o: Options) -> DaemonConfig needs { std.os.Libc } fails { Fault } {
+    let path: Vec<u8> = if o.config.is_empty() { b"/etc/rsyncd.conf".to_vec() } else { o.config.clone() }
+    let text: Vec<u8> = try { read_file(path)? } catch { e => fail Fault.os(EXIT_FILE_IO, "can't read ${shown(path)}", e) }
+    DaemonConfig.parse(as_text(text))?
+}
+
+/// Waits for connections and starts a process for each. With a connection as standard input, as
+/// inetd gives it, serves that one.
+pub fn run_daemon(o: Options) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Signals }
+    fails { Fault }
+{
+    let config: DaemonConfig = load_config(o)?
+    if o.server { return serve_connection(config)? }
+    let port: u16 = if o.port != 873 { o.port } else { config.port ?? 873 }
+    let address: str = if o.address != "" { o.address.clone() } else if config.address != "" { config.address.clone() } else { "0.0.0.0" }
+    let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str(me), b"--server".to_vec(), b"--daemon".to_vec()]
+    if !o.config.is_empty() { argv.push(join_bytes(b"--config=", o.config)) }
+    let where_to: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(address, port)? } catch {
+        std.Malformed { .. } => fail Fault.new(EXIT_SYNTAX, "bad address: $address"),
+    }
+    try {
+        let listener: std.os.Fd = std.os.tcp_listen_with(where_to, std.sys.ListenOptions {})?
+        defer std.os.close(move listener) ?? ()
+        std.os.write_stderr("brsync: listening on $address port $port\n")
+        loop {
+            let status = std.sys.SpawnStatus { value: 0 }
+            // Collect the sessions that ended meanwhile (WNOHANG).
+            while (std.sys.ProcSys.wait(-1, mut status, 1) ?? 0) > 0 {}
+            let peer: std.os.Fd = try { std.os.accept(listener)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR || code == std.os.ECONNABORTED { continue }
+                    fail std.os.Errno { code }
+                },
+            }
+            let raw: i32 = peer.borrow().raw_fd()
+            try { let _ = spawn(argv, raw, raw)? } catch {
+                std.os.Errno { code } => std.os.write_stderr("brsync: can't start a session: ${std.os.Errno { code }.message()}\n"),
+            }
+            std.os.close(move peer) ?? ()
+        }
+    } catch { e => fail Fault.os(EXIT_SOCKET, "can't listen on $address port $port", e) }
+}
+
+priv fn refuse(mut c: Conn, why: str) -> u8 needs { std.os.Libc } fails { Fault } {
+    c.write("@ERROR: $why\n")?
+    c.flush()?
+    EXIT_START
+}
+
+priv fn serve_connection(config: DaemonConfig) -> u8
+    needs { std.os.Libc, Posix, Accounts, std.sys.Random, std.sys.Clock, std.sys.Signals } fails { Fault }
+{
+    let c = Conn.new(0, 1)
+    c.is_server = true
+    let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    set_nonblocking(0)
+    set_nonblocking(1)
+    // Strangers don't get to hold a process forever.
+    c.timeout_ms = 60_000
+    greet(mut c, PROTOCOL_MAX)?
+    let wanted: str = c.read_line()?
+    if !config.motd.is_empty() {
+        let motd: Vec<u8> = read_file(config.motd) ?? Vec.new<u8>()
+        if !motd.is_empty() { c.write(motd)?; c.write("\n")? }
+    }
+    if wanted == "" || wanted == "#list" {
+        for m in config.modules {
+            if !m.listed { continue }
+            let pad: str = ""
+            for _ in m.name.len()..15 { pad.push(" ") }
+            c.write("${m.name}$pad\t${m.comment}\n")?
+        }
+        c.write("@RSYNCD: EXIT\n")?
+        c.flush()?
+        return 0
+    }
+    let index: u64 = config.modules.find_index({ m => m.name == wanted }) ?? return refuse(mut c, "Unknown module '${shown(wanted)}'")?
+    let module: Module = config.modules[index]
+    if !module.users.is_empty() {
+        let challenge: str = std.enc.base64_str(digest_of(.Md5, "${random_number()?}${random_number()?}"), .StandardNoPad)
+        c.write("@RSYNCD: AUTHREQD $challenge\n")?
+        c.flush()?
+        let reply: str = c.read_line()?
+        if !is_authorized(module, challenge, reply, c.protocol) { return refuse(mut c, "auth failed on module ${module.name}")? }
+    }
+    try { change_dir(module.path)? } catch {
+        std.os.Errno { code } => {
+            std.os.write_stderr("brsync: can't enter ${shown(module.path)}: ${std.os.Errno { code }.message()}\n")
+            return refuse(mut c, "chdir failed")?
+        },
+    }
+    if !drop_root(module) { return refuse(mut c, "can't change user")? }
+    c.write("@RSYNCD: OK\n")?
+    c.flush()?
+    let stop: u8 = if c.protocol >= 30 { 0 } else { '\n' }
+    let args: Vec<Vec<u8>> = []
+    loop {
+        let arg: Vec<u8> = c.read_until(stop)?
+        if arg.is_empty() { break }
+        if args.len() >= 10_000 { fail Fault.stream("too many arguments") }
+        args.push(move arg)
+    }
+    let refusal: str = ""
+    let o: Options = try { Options.parse_from(args, true)? } catch {
+        Fault { message, .. } => { refusal = message; Options.new() },
+    }
+    o.server = true
+    if refusal == "" {
+        if o.sender && module.write_only { refusal = "module ${module.name} is write only" }
+        else if !o.sender && module.read_only { refusal = "module ${module.name} is read only" }
+        else if o.copy_links { refusal = "this daemon doesn't follow symlinks (--copy-links)" }
+        else if o.daemon { refusal = "a daemon doesn't start another" }
+    }
+    // The first path is ".", as for any server. The others start with the module's name.
+    for i in 1..o.paths.len() { o.paths[i] = path_in_module(o.paths[i], module.name, o.relative) }
+    // The module's own rules come before the client's.
+    let rules = Filter.new()
+    for r in module.rules.rules { rules.rules.push(r.clone()) }
+    for r in o.filter.rules { rules.rules.push(r.clone()) }
+    o.filter = move rules
+    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() } else { c.timeout_ms = -1 }
+    serve(mut c, mut o, true, refusal)
+}
+
+/// `module/a/../b/` as `b/`. A path can't climb above the module: there's nothing there. With
+/// `marks`, a `/./` stays: `--relative` starts the kept part there.
+pub fn path_in_module(path: [u8], module: str, marks: bool) -> Vec<u8> {
+    let rest: [u8] = path
+    if path.len() >= module.len() && std.bytes.eq(path[0..module.len()], module) { rest = path[module.len()..path.len()] }
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < rest.len() {
+        let end: u64 = std.bytes.find_byte(rest, at, rest.len(), '/')
+        let part: [u8] = rest[at..end]
+        at = end + 1
+        let mark: bool = std.bytes.eq(part, b".")
+        if part.is_empty() || (mark && !(marks && !parts.is_empty() && at < rest.len())) { continue }
+        if std.bytes.eq(part, b"..") {
+            // Marks aren't directories to climb out of.
+            while !parts.is_empty() && std.bytes.eq(parts[parts.len() - 1], b".") { parts.truncate(parts.len() - 1) }
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+        } else {
+            parts.push(part.to_vec())
+        }
+    }
+    let out: Vec<u8> = []
+    for p in parts {
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(p)
+    }
+    if out.is_empty() { return b"./".to_vec() }
+    if rest.len() > 0 && rest[rest.len() - 1] == '/' { out.push('/') }
+    out
+}
+
+/// A daemon that root started doesn't serve as root unless the module says so. `false` when it
+/// can't be done, and then the module isn't served.
+priv fn drop_root(m: Module) -> bool needs { std.os.Libc, Posix, Accounts } {
+    if Posix.geteuid() != 0 { return true }
+    let uid: Option<u32> = id_from(.User, m.user)
+    // Debian calls nobody's group nogroup.
+    let gid: Option<u32> = id_from(.Group, if m.group != "" { m.group } else { m.user })
+    if gid.is_none() && m.group == "" { gid = id_from(.Group, "nogroup") }
+    if uid is .Some(u) && gid is .Some(g) {
+        if u == 0 && g == 0 { return true }
+        return try { become(u, g)?; Posix.geteuid() == u } catch {
+            std.os.Errno { code } => {
+                std.os.write_stderr("brsync: can't become ${m.user}: ${std.os.Errno { code }.message()}\n")
+                false
+            },
+        }
+    }
+    std.os.write_stderr("brsync: module ${m.name}: no such user or group: ${m.user} ${m.group}\n")
+    false
+}
+
+priv fn id_from(kind: IdKind, name: str) -> Option<u32> needs { Accounts } {
+    if Accounts.number_of(kind, name) is .Some(id) { return .Some(id) }
+    try { .Some(std.num.parse_u64(name)?.to_u32()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn is_authorized(m: Module, challenge: str, reply: str, protocol: i32) -> bool needs { std.os.Libc } {
+    let space: u64 = reply.find(" ") ?? return false
+    let user: str = reply[0..space].clone()
+    let answer: str = reply[space + 1..reply.len()].clone()
+    if !m.users.contains(user) { return false }
+    let secrets: str = as_text(read_file(m.secrets) ?? return false)
+    for line in secrets.lines() {
+        if line.starts_with("#") { continue }
+        let colon: u64 = line.find(":") ?? continue
+        if line[0..colon] != user { continue }
+        return std.crypto.ct_eq(std.bytes.of_str(answer_to(challenge, line[colon + 1..line.len()], protocol)), std.bytes.of_str(answer))
+    }
+    false
 }

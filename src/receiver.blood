@@ -99,7 +99,16 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
 {
     let many: bool = r.list.len() > 1 || (r.list.len() == 1 && is_dir(r.list[0].mode))
     let ends_in_slash: bool = dest.len() > 0 && dest[dest.len() - 1] == '/'
-    let there: Option<Meta> = try { .Some(Meta.from_stat(std.os.stat_bytes(if dest.is_empty() { b".".to_vec() } else { dest.to_vec() })?)) } catch {
+    let bare: [u8] = if ends_in_slash { dest[0..dest.len() - 1] } else { dest }
+    let there: Option<Meta> = try {
+        if o.confined {
+            let here = Tree.open(b".")?
+            defer Tree.close(move here)
+            if here.stat(bare)? is .Some(m) { .Some(m) } else { fail std.os.Errno { code: std.os.ENOENT } }
+        } else {
+            .Some(Meta.from_stat(std.os.stat_bytes(if dest.is_empty() { b".".to_vec() } else { dest.to_vec() })?))
+        }
+    } catch {
         std.os.Errno { code } => {
             if code != std.os.ENOENT { fail Fault.os(EXIT_FILE_SELECT, "can't look at ${shown(dest)}", std.os.Errno { code }) }
             .None
@@ -121,7 +130,15 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         r.nowhere = true
         folder = b".".to_vec()
     } else {
-        try { std.os.mkdir_bytes(dest, 0o777)? } catch {
+        try {
+            if o.confined {
+                let here = Tree.open(b".")?
+                defer Tree.close(move here)
+                here.parent(bare)?.mkdir_at_bytes(leaf_of(bare), 0o777)?
+            } else {
+                std.os.mkdir_bytes(dest, 0o777)?
+            }
+        } catch {
             e => fail Fault.os(EXIT_FILE_SELECT, "can't create ${shown(dest)}", e),
         }
         if o.verbose > 0 { c.inform("created directory ${shown(dest)}")? }
@@ -130,7 +147,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     if !o.backup_dir.is_empty() {
         r.backup_root = if o.backup_dir[0] == '/' { o.backup_dir.clone() } else { join_path(folder, o.backup_dir) }
     }
-    try { Tree.open(folder)? } catch {
+    try { if o.confined { Tree.open_confined(folder)? } else { Tree.open(folder)? } } catch {
         e => fail Fault.os(EXIT_FILE_SELECT, "can't enter ${shown(folder)}", e),
     }
 }
@@ -180,6 +197,7 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
         totals.sent_files += 1
         totals.sent_size += r.list[i].size
         if o.dry_run { continue }
+        c.progress.left = r.list.len() - 1 - i
         match r.receive_file(mut c, o, mut tree, i, mut totals)? {
             .Good => {
                 if r.list[i].hard is .Some(group) { let _ = r.ready.insert(group) }
@@ -593,7 +611,7 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
     let outcome: Outcome = try {
         provide { std.os.FdAtSys } {
             let w = Output { fd: out_raw, at: 0, waiting: std.bytes.Bytes.new(), sparse: o.sparse && !o.inplace, trouble }
-            let good: bool = rebuild_contents(mut c, o, r.seeding, head, basis_raw, basis_size, mut w, mut totals)?
+            let good: bool = rebuild_contents(mut c, o, r.seeding, head, r.list[i].size.to_u64(), basis_raw, basis_size, mut w, mut totals)?
             trouble = w.trouble
             if trouble != 0 { .Failed } else if good { .Good } else { .Damaged }
         }
@@ -634,13 +652,14 @@ priv fn Receiver.drop_temp(r: Receiver, keep: bool, mut tree: Tree, path: Vec<u8
 
 /// Follows the tokens. `true` when the result has the digest the sender computed.
 priv fn rebuild_contents(
-    mut c: Conn, o: Options, seeding: Seeding, head: Sums, basis_fd: i32, basis_size: u64, mut w: Output, mut totals: Totals,
+    mut c: Conn, o: Options, seeding: Seeding, head: Sums, size: u64, basis_fd: i32, basis_size: u64, mut w: Output, mut totals: Totals,
 ) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { Fault } {
     let tokens = TokenReader.new(o.compress)?
     let basis = FileWindow.new(basis_fd, basis_size)
     let hasher: Hasher = seeding.file_hasher()
     let written: u64 = 0
     loop {
+        c.show_progress(written, size, false)
         match tokens.next(mut c)? {
             .End => break,
             .Data => {
@@ -677,6 +696,7 @@ priv fn rebuild_contents(
         try { std.os.ftruncate(mut fd, written)? } catch { std.os.Errno { code } => { w.trouble = code } }
         let _ = std.os.into_raw(move fd)
     }
+    c.show_progress(written, written, true)
     let digest: [u8; 16] = hasher.digest()
     std.bytes.eq(c.take(16)?, digest)
 }

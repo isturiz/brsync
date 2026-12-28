@@ -72,6 +72,14 @@ pub struct Conn {
     pub itemize: bool
     /// Most bytes to send per second, or zero.
     pub bwlimit: u64
+    /// When the output that `bwlimit` counts started.
+    priv paced_from: u64
+    priv paced_bytes: u64
+    /// Readable once a signal asked this process to stop, or -1. Noticing it here, instead of
+    /// dying, leaves time to remove temporary files.
+    pub signal_fd: i32
+    pub progress: Progress
+    priv reads: u32
     /// Files the peer confirmed, for `--remove-source-files`.
     pub confirmed: Vec<i32>
 }
@@ -106,6 +114,11 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         quiet: false,
         itemize: false,
         bwlimit: 0,
+        paced_from: 0,
+        paced_bytes: 0,
+        signal_fd: -1,
+        progress: Progress {},
+        reads: 0,
         confirmed: Vec.new(),
     }
 }
@@ -219,8 +232,10 @@ priv fn Conn.drain(mut c: Conn, left: u64) needs { std.os.Libc } fails { Fault }
 /// One non-blocking write. `false` when the pipe is full.
 priv fn Conn.push_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
     if c.pending() == 0 { return true }
+    // Small steps, so that a limit means a steady flow and not bursts.
+    let most: u64 = if c.bwlimit == 0 { c.pending() } else { std.num.min(c.pending(), std.num.max(c.bwlimit / 20, 512)) }
     let sent: i64 = try {
-        std.os.Libc.write(c.out_fd, c.output.view_range(c.output_at, c.output.len()))?
+        std.os.Libc.write(c.out_fd, c.output.view_range(c.output_at, c.output_at + most))?
     } catch {
         std.os.Errno { code } => {
             if code == std.os.EAGAIN || code == std.os.EINTR { return false }
@@ -229,6 +244,7 @@ priv fn Conn.push_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault 
     }
     c.output_at += sent.to_u64()
     c.bytes_out += sent.to_u64()
+    if c.bwlimit > 0 { c.pace(sent.to_u64()) }
     if c.output_at == c.output.len() {
         c.output.clear()
         c.output_at = 0
@@ -239,7 +255,32 @@ priv fn Conn.push_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault 
     true
 }
 
+/// Sleeps off what was sent ahead of the bandwidth limit.
+priv fn Conn.pace(mut c: Conn, sent: u64) needs { std.os.Libc } {
+    let now: u64 = std.perf.now_ns()
+    if c.paced_from == 0 || now - c.paced_from > 10_000_000_000 {
+        // Idle time isn't credit for a burst later.
+        c.paced_from = now
+        c.paced_bytes = 0
+    }
+    c.paced_bytes += sent
+    let due: u64 = c.paced_from + (c.paced_bytes.to_f64() * 1_000_000_000.0 / c.bwlimit.to_f64()).to_u64()
+    if due > now + 1_000_000 {
+        let none = std.os.poll_batch(-1, 0)
+        let _ = std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), ((due - now) / 1_000_000).to_i32()) ?? 0
+    }
+}
+
 // ---- waiting
+
+priv const STOPPED: str = "interrupted"
+
+/// Fails if a signal arrived. For stretches where the pipe is never empty.
+priv fn Conn.check_signal(c: Conn) needs { std.os.Libc } fails { Fault } {
+    if c.signal_fd < 0 { return }
+    let one = std.os.poll_batch(c.signal_fd, std.os.POLLIN)
+    if (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0 { fail Fault.new(EXIT_SIGNAL, STOPPED) }
+}
 
 priv fn Conn.wait(c: Conn, read: bool, write: bool) needs { std.os.Libc } fails { Fault } {
     let batch = std.os.poll_batch(if read { c.in_fd } else { -1 }, std.os.POLLIN)
@@ -247,19 +288,23 @@ priv fn Conn.wait(c: Conn, read: bool, write: bool) needs { std.os.Libc } fails 
         fd: if write { c.out_fd } else { -1 }, events: std.os.POLLOUT, revents: 0,
     }
     let ready: i32 = try {
-        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), c.timeout_ms)?
+        batch.items[2] = std.os.PollFd { fd: c.signal_fd, events: std.os.POLLIN, revents: 0 }
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), c.timeout_ms)?
     } catch {
         std.os.Errno { code } => {
             if code == std.os.EINTR { return }
             fail Fault.os(EXIT_IPC, "poll", std.os.Errno { code })
         },
     }
+    if batch.items[2].revents != 0 { fail Fault.new(EXIT_SIGNAL, STOPPED) }
     if ready == 0 { fail Fault.new(EXIT_TIMEOUT, "the other side has been silent for too long") }
 }
 
 /// One non-blocking read. `false` when nothing was there.
 priv fn Conn.pull_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault } {
     if c.eof { return false }
+    c.reads += 1
+    if c.reads >= 32 { c.reads = 0; c.check_signal()? }
     if c.chunk.is_empty() { c.chunk = std.Vec.filled(READ_SIZE, 0u8) }
     let chunk: Vec<u8> = std.mem.take(mut c.chunk)
     let got: i64 = try { std.os.Libc.read(c.in_fd, mut chunk)? } catch {

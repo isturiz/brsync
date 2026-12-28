@@ -1,0 +1,55 @@
+/// `--progress`: how far the current file is.
+namespace brsync
+
+@derive(Copy)
+pub struct Progress {
+    pub on: bool = false
+    pub human: bool = false
+    /// Entries of the list still to look at.
+    pub left: u64 = 0
+    started: u64 = 0
+    shown_at: u64 = 0
+    files: u64 = 0
+}
+
+/// Call often: it draws once a second, and at the end of each file.
+pub fn Conn.show_progress(mut c: Conn, done: u64, size: u64, last: bool) needs { std.os.Libc } {
+    if !c.progress.on || c.is_server { return }
+    let now: u64 = std.perf.now_ns()
+    if c.progress.started == 0 {
+        c.progress.started = now
+        c.progress.shown_at = now
+    }
+    if !last && now - c.progress.shown_at < 1_000_000_000 { return }
+    c.progress.shown_at = now
+    let elapsed: u64 = std.num.max(now - c.progress.started, 1000)
+    let rate: f64 = done.to_f64() * 1_000_000_000.0 / elapsed.to_f64()
+    let percent: u64 = if size == 0 { 100 } else { std.num.min(done * 100 / size, 100) }
+    let seconds: u64 = if last { elapsed / 1_000_000_000 } else if rate < 1.0 { 0 } else { ((size - std.num.min(done, size)).to_f64() / rate).to_u64() }
+    let line: str = "\r${right(bytes_text(done, c.progress.human), 15)} ${right("$percent", 3)}% ${right(rate_text(rate), 11)}  ${right("${seconds / 3600}", 3)}:${two_digits(seconds / 60 % 60)}:${two_digits(seconds % 60)}"
+    if last {
+        c.progress.files += 1
+        c.progress.started = 0
+        line.push(" (xfr#${c.progress.files}, to-chk=${c.progress.left})\n")
+    }
+    write_fully(1, line)
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out: str = ""
+    for _ in text.len()..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+priv fn two_digits(x: u64) -> str { if x < 10 { "0$x" } else { "$x" } }
+
+priv fn rate_text(rate: f64) -> str {
+    let units: [str; 3] = ["kB/s", "MB/s", "GB/s"]
+    let at: u64 = 0
+    let x: f64 = rate / 1024.0
+    while at < 2 && x >= 1024.0 { x = x / 1024.0; at += 1 }
+    let hundredths: u64 = (x * 100.0).to_u64()
+    "${hundredths / 100}.${two_digits(hundredths % 100)}${units[at]}"
+}
+

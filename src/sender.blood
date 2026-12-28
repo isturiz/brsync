@@ -21,7 +21,7 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     let trees: Vec<Tree> = Vec.new_linear<Tree>()
     defer std.Vec.drain_with(move trees) { move t => Tree.close(move t) }
     for base in w.bases {
-        let opened: Result<Tree, std.os.Errno> = try Tree.open(base)
+        let opened: Result<Tree, std.os.Errno> = if o.confined { try Tree.open_confined(base) } else { try Tree.open(base) }
         match move opened {
             .Ok(t) => { t.follow = o.copy_links; trees.push_linear(move t) },
             // The walk already complained, and no entry has this base.
@@ -76,6 +76,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
             }
             totals.sent_files += 1
             totals.sent_size += m.size
+            c.progress.left = w.list.len() - 1 - item.ndx.to_u64()
+            c.show_progress(m.size.to_u64(), m.size.to_u64(), true)
             totals.literal += stats.literal
             totals.matched += stats.matched
             0

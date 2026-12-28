@@ -13,7 +13,7 @@ rsync wire protocol, so the other end can be a stock `rsync`.
 - [x] Delta transfer, compression (`-z`), checksums (`-c`)
 - [x] `--delete`, filters, backups, hard links, devices, owners by name
 - [x] Protocols 27 to 31, with rsync 3.5 and openrsync at the other end
-- [ ] `rsync://` daemons
+- [x] `rsync://` daemons, as client and as server
 - [ ] ACLs, extended attributes, incremental recursion
 
 ## Build

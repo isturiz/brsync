@@ -1,7 +1,7 @@
 namespace brsync
 
 priv fn run() -> u8
-    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio }
+    needs { std.os.Libc, Posix, Accounts, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
 {
     std.sys.Process.ignore_sigpipe()
     try {
@@ -15,7 +15,8 @@ priv fn run() -> u8
             write_fully(1, "brsync version $VERSION  protocol version $PROTOCOL_MAX\n")
             return 0
         }
-        if o.server { return run_server(mut o, 0, 1) }
+        if o.daemon { return run_daemon(o)? }
+        if o.server { return run_server(mut o, 0, 1)? }
         run_client(mut o)?
     } catch {
         Fault { code, message } => {

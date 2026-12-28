@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, hashlib, os, random, shutil, stat, subprocess, sys, tempfile, time
+import argparse, hashlib, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -331,7 +331,7 @@ def snapshot(root, opts):
     return out
 
 
-def run(sc, client, server, direction, protocol, ctx, itemize):
+def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
     work = os.path.join(ctx.tmp, "w"); subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL); shutil.rmtree(work, ignore_errors=True)
     s, d = f"{work}/src", f"{work}/dst"; os.makedirs(s); os.makedirs(d)
     sc["setup"](s, d)
@@ -340,7 +340,12 @@ def run(sc, client, server, direction, protocol, ctx, itemize):
     fn = sc["setup"]
     sources = getattr(fn, "sources", lambda s: [s + "/"])(s); target = getattr(fn, "target", lambda d: d + "/")(d)
     remote = [f"--rsync-path={server}", "-e", ctx.rsh]
-    if direction == "push": target = "h:" + target
+    if url:
+        remote = []
+        inside = lambda p: url + p[len(work):]
+        if direction == "push": target = inside(target)
+        else: sources = [inside(x) for x in sources]
+    elif direction == "push": target = "h:" + target
     elif direction == "pull": sources = ["h:" + x for x in sources]
     else: remote = [f"--rsync-path={server}"] if server != client else []
     argv = [client] + sc["args"] + (["-i"] if itemize else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
@@ -354,6 +359,113 @@ def run(sc, client, server, direction, protocol, ctx, itemize):
     if getattr(fn, "compare_source", False): result["source"] = snapshot(s, dict(opts, check_times=False))
     if sc.get("only_status_and_count"): result["files"] = len(result["files"])
     return result
+
+
+CONF = """port = {port}
+address = 127.0.0.1
+{stock}{root}[open]
+path = {work}
+read only = no
+[closed]
+path = {work}
+[locked]
+path = {work}
+read only = no
+auth users = ann, bob
+secrets file = {tmp}/secrets
+"""
+
+
+# Only root may say who to become: stock rsync fails on these lines without it.
+ROOT_CONF = """uid = 0
+gid = 0
+[dropped]
+path = {work}
+read only = no
+uid = nobody
+gid = nogroup
+"""
+
+
+def other_checks(ours, ctx):
+    """What stock rsync can't be the measure of."""
+    results = []
+    def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL {name}\n    {detail}")
+    w = f"{ctx.tmp}/w"; subprocess.run(["chmod", "-R", "u+rwx", w], stderr=subprocess.DEVNULL); shutil.rmtree(w, ignore_errors=True)
+    write(f"{w}/src/f", noise(3_000_000))
+    start = time.time(); subprocess.run([ours, "-a", "--bwlimit=1000", f"{w}/src/", f"{w}/slow/"], check=True); took = time.time() - start
+    check("bandwidth limit", 2.5 < took < 4.0, f"3 MB at 1000 KiB/s took {took:.1f} s")
+    for sig, keep in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGTERM, True)):
+        d = f"{w}/{sig.name}{keep}"
+        p = subprocess.Popen([ours, "-a", "--bwlimit=500", *(["--partial"] if keep else []), f"{w}/src/", d], stderr=subprocess.PIPE, start_new_session=True)
+        time.sleep(1.5); seen = os.listdir(d); os.killpg(p.pid, sig)
+        try: p.communicate(timeout=10); code = p.returncode
+        except subprocess.TimeoutExpired: p.kill(); code = "HANG"
+        time.sleep(0.3); left = os.listdir(d)
+        check(f"{sig.name} partial={keep}", len(seen) == 1 and seen[0].startswith(".f.") and code == 20 and left == (["f"] if keep else []), (seen, code, left))
+    return results
+
+
+def start_daemon(program, port, ctx):
+    conf = f"{ctx.tmp}/conf.{port}"
+    with open(conf, "w") as f: f.write(CONF.format(port=port, stock="munge symlinks = no\n" if program == shutil.which(ctx.rsync) else "", work=f"{ctx.tmp}/w", tmp=ctx.tmp, root=ROOT_CONF.format(work=f"{ctx.tmp}/w") if os.geteuid() == 0 else ""))
+    p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try: socket.create_connection(("127.0.0.1", port), 1).close(); return p
+        except OSError: time.sleep(0.05)
+    raise SystemExit(f"{program} --daemon doesn't answer")
+
+
+def daemon_checks(ours, ref, ctx):
+    """The same scenarios through rsync://, then what a daemon has to refuse."""
+    with open(f"{ctx.tmp}/secrets", "w") as f: f.write("ann:wrong\nbob:tiger\n")
+    os.chmod(f"{ctx.tmp}/secrets", 0o600); os.makedirs(f"{ctx.tmp}/w", exist_ok=True)
+    base = random.randint(20000, 50000); ports = {ref: base, ours: base + 1}
+    daemons = [start_daemon(prog, port, ctx) for prog, port in ports.items()]
+    results = []
+    def check(name, ok, detail=""): results.append(ok); ok or print(f"FAIL daemon {name}\n    {detail}")
+    try:
+        chosen = [s for s in SCENARIOS if s["name"] in ("archive_into_nothing", "delta", "compressed_delta", "delete_spares_excluded", "hard_links", "odd_names", "relative", "file_to_new_name", "remove_source")]
+        for sc in chosen:
+            for protocol in (27, 29, 30, 31) if sc["protocols"] else (None,):
+                for direction in ("push", "pull"):
+                    itemize = sc["itemize"] and (protocol or 31) >= 29
+                    want = run(sc, ref, ref, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[ref]}/open")
+                    for client, server in ((ours, ref), (ref, ours), (ours, ours)):
+                        got = run(sc, client, server, direction, protocol, ctx, itemize, f"rsync://127.0.0.1:{ports[server]}/open")
+                        bad = differences(want, got, itemize)
+                        who = f"{'ours' if client == ours else 'stock'}->{'ours' if server == ours else 'stock'}"
+                        check(f"{sc['name']} {direction} {who} protocol={protocol}", not bad, "\n    ".join(bad[:5]) + got["err"][:300].decode(errors="replace"))
+        w = f"{ctx.tmp}/w"; shutil.rmtree(w, ignore_errors=True); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); write(f"{ctx.tmp}/out/secret", "s")
+        os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
+        def go(program, *args, password="tiger", stdin=None):
+            p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=20, env=dict(os.environ, RSYNC_PASSWORD=password))
+            return p.returncode, p.stdout
+        for client in (ours, ref):
+            for server in (ours, ref):
+                who = f"{'ours' if client == ours else 'stock'}->{'ours' if server == ours else 'stock'}"; url = f"rsync://bob@127.0.0.1:{ports[server]}"
+                for protocol in (28, 31):
+                    p = f"--protocol={protocol}"
+                    code, out = go(client, "-a", p, f"{url}/locked/f", f"{ctx.tmp}/got"); check(f"password {who} {p}", code == 0, out)
+                    code, out = go(client, "-a", p, f"{url}/locked/f", f"{ctx.tmp}/got", password="lion"); check(f"wrong password {who} {p}", code == 5, (code, out))
+                    code, out = go(client, "-a", p, f"{w}/f", f"{url}/closed/new"); check(f"read only {who} {p}", code != 0 and not os.path.exists(f"{w}/new"), (code, out))
+                if os.geteuid() == 0:
+                    code, out = go(client, "-a", f"{w}/f", f"{url}/dropped/root-only"); check(f"root becomes nobody {who}", code != 0 and not os.path.exists(f"{w}/root-only"), (code, out))
+                code, out = go(client, f"{url}/"); check(f"module list {who}", code == 0 and b"locked" in out and b"open" in out, (code, out))
+                code, out = go(client, f"{url}/nothing/"); check(f"unknown module {who}", code == 5, (code, out))
+                code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
+        # Ours never follows a symlink out of a module, in any part of a path.
+        url = f"rsync://127.0.0.1:{ports[ours]}/open"; leak = f"{ctx.tmp}/leak"
+        for path in ("escape/secret", "escape/", "../out/secret", "dir/../../out/secret", "/../out/"):
+            shutil.rmtree(leak, ignore_errors=True); go(ref, "-rL", f"{url}/{path}", f"{leak}/"); go(ref, "-r", f"{url}/{path}", f"{leak}/")
+            check(f"reading {path}", not any("secret" in f for _, _, f in os.walk(leak)), "read a file outside the module")
+        for path in ("escape/planted", "escape/", "../out/planted"):
+            go(ref, "-a", f"{w}/f", f"{url}/{path}"); check(f"writing {path}", os.listdir(f"{ctx.tmp}/out") == ["secret"], os.listdir(f"{ctx.tmp}/out"))
+        for option in ("--exclude-from=/etc/passwd", "--backup-dir=/tmp"):
+            code, out = go(ref, "-a", f"-M{option}", f"{url}/f", f"{ctx.tmp}/got2"); check(f"refuses {option}", code != 0 and b"root:" not in out, (code, out))
+    finally:
+        for d in daemons: d.terminate(); d.wait()
+    return results
 
 
 def differences(want, got, itemize):
@@ -407,6 +519,9 @@ def main():
                     for b in bad[:6]: print("   ", b)
                     if got["err"]: print("    stderr:", got["err"][:400].decode(errors="replace").strip())
                     if ctx.v: print("    ran:", " ".join(got["argv"]))
+    if ctx.k in "other": results = other_checks(ours, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "daemon":
+        results = daemon_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     subprocess.run(["chmod", "-R", "u+rwx", ctx.tmp]); shutil.rmtree(ctx.tmp, ignore_errors=True)
     print(f"{passed} passed, {failed} failed in {time.time() - start:.0f} s")
     return 1 if failed else 0

@@ -256,6 +256,7 @@ pub fn send_delta(
         out.literal(mut c, data)?
         stats.literal += to - done
         done = to
+        c.show_progress(done, w.size, false)
     }
     out.finish(mut c)?
     let digest: [u8; 16] = hasher.digest()
@@ -314,6 +315,7 @@ priv fn send_matches(
             stats.matched += len
             at = done + i + len
             done = at
+            if block & 63 == 0 { c.show_progress(done, size, false) }
             hope = block + 1
         } else {
             at = done + i

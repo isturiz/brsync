@@ -10,6 +10,10 @@ pub shareable extern service Posix {
     fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
     fn mknodat(dir: i32, name: std.ffi.CStr, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknodat";
     fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
+    fn setgroups(count: std.ffi.CSize, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
     fn umask(mode: u32) -> u32 = "umask";
     fn geteuid() -> u32 = "geteuid";
     fn getegid() -> u32 = "getegid";
@@ -145,6 +149,17 @@ pub fn make_node(dir: std.os.BorrowedDirFd, name: [u8], mode: u32, rdev: u64) ne
     }
 }
 
+pub fn change_dir(path: [u8]) needs { Posix } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = Posix.chdir(c_name(path)?)? }
+}
+
+/// Stops being root for good. The groups go first: afterwards there's no right to change them.
+pub fn become(uid: u32, gid: u32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.setgroups(std.ffi.CSize.from_u64(1), [gid])?
+    let _ = Posix.setgid(gid)?
+    let _ = Posix.setuid(uid)?
+}
+
 /// The process's umask. Reading it means setting it, so this runs once, at the start.
 pub fn current_umask() -> u32 needs { Posix } {
     let mask: u32 = Posix.umask(0)
@@ -220,6 +235,14 @@ pub linear struct Tree {
 pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let here: [u8] = b"."
     let root: std.os.DirFd = std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?
+    Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false }
+}
+
+/// Opens `path` below the current directory, refusing symlinks on the way.
+pub fn Tree.open_confined(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
+    let here = Tree.open(b".")?
+    defer Tree.close(move here)
+    let root: std.os.DirFd = here.dir(path)?.open_dir_at_bytes(b".")?
     Tree { root, names: Vec.new(), dirs: Vec.new_linear<std.os.DirFd>(), follow: false }
 }
 
