@@ -120,6 +120,11 @@ case("merged file", ("&merge {W}/more.conf\n", ""), "{U}/", PUSH, before=lambda 
 for refused in ("delete", "c", "checksum", "compress", "z", "* !a !v", "delete-* !delete-during", "a", "* !a !delete !delete-during", "links", "p*", "checksum-choice", "times", "*", "timeout", "owner"):
     case(f"refuse {refused}", RW + f"refuse options = {refused}", "-r {W}/s/ {U}/m/", "-rltp {W}/s/ {U}/m/", "-rltpv --delete {W}/s/ {U}/m/", "-rltpv --delete-after {W}/s/ {U}/m/", "-rltpvc {W}/s/ {U}/m/", "-rltpvz {W}/s/ {U}/m/",
          "-r --checksum-choice=md5 --timeout=9 {W}/s/ {U}/m/", "-rn {W}/s/ {U}/m/", "-rlptgoD {U}/m/ {W}/o/")
+# Options with several names, and those that turn on another.
+for refused, how in (("del", "--delete-during"), ("delete-during", "-M--del"), ("cc", "--checksum-choice=md5"), ("compress-choice", "--zc=zlib"), ("protect-args", "-s"), ("out-format", "-M--log-format=%n"), ("time-limit", "-M--stop-after=9"),
+                     ("i-r", "-M--inc-recursive"), ("ignore-non-existing", "--existing"), ("partial", "--inplace"), ("partial", "--append"), ("partial", "--partial-dir=.p"), ("inplace", "--append-verify"), ("append", "--append-verify"),
+                     ("backup", "--backup-dir=k"), ("devices", "-a"), ("specials", "-D"), ("specials", "--devices"), ("no-specials", "--devices"), ("* !a !d !r", "--no-i-r"), ("* !a", "-a --no-devices"), ("* !a", "-a --no-specials"), ("a", "--specials"), ("a", "--devices"), ("* !a !d !r !no-*", "--no-i-r"), ("compress", "--skip-compress=o"), ("compress", "--compress-level=3")):
+    case(f"refuse {refused}, asked for {how}", RW + f"refuse options = {refused}", f"-r {how} {{W}}/s/ {{U}}/m/", f"-r {how} {{U}}/m/ {{W}}/o/")
 case("log file asked by a client", RW, "-r -M--log-file={W}/theirs {W}/s/ {U}/m/")
 case("devices asked by a client", RW, "-r -M--write-devices {W}/s/ {U}/m/", "-r -M--copy-devices {U}/m/ {W}/o/")
 case("dont compress", "dont compress = *", "-rz {U}/m/ {W}/o/")

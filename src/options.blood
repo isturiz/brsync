@@ -872,17 +872,25 @@ pub fn SumChoice.text(s: SumChoice) -> str {
 /// Options that a wildcard in `refuse options` doesn't refuse: without them nothing works.
 priv const VITAL: str = " server rsh out-format log-format sender dry-run secluded-args protect-args from0 iconv checksum-seed copy-devices write-devices "
 
-/// What else an option turns on. It's refused if any of that is.
+/// The first name of an option that has several, for `refuse options` to know them all by.
+priv fn first_name(name: str) -> str {
+    match name {
+        "del" => "delete-during", "remove-sent-files" => "remove-source-files", "zc" => "compress-choice", "zl" => "compress-level",
+        "cc" => "checksum-choice", "log-format" => "out-format", "protect-args" => "secluded-args", "old-d" => "old-dirs", "time-limit" => "stop-after",
+        "i-r" => "inc-recursive", "i-d" => "implied-dirs", "ignore-non-existing" => "existing", "zt" => "compress-threads",
+        _ => name.clone(),
+    }
+}
+
+/// What else an option turns on, as far as stock rsync refuses it for that. `-D` isn't refused with
+/// `devices`: then nobody could use `-a`.
 priv fn implied_by(name: str, sending: bool) -> Vec<str> {
     let also: Vec<str> = []
     if name.starts_with("delete-") || name == "del" { also.push("delete") }
     if name.starts_with("remove-s") && sending { also.push("delete") }
-    if name.ends_with("-compress") || name.starts_with("compress-") || name == "zc" || name == "zl" { also.push("compress") }
+    if name == "new-compress" || name == "old-compress" || name.starts_with("compress-") || name == "zc" || name == "zl" { also.push("compress") }
     if name.starts_with("append") || name == "write-devices" { also.push("inplace") }
-    if name == "append-verify" { also.push("append") }
-    if name == "partial-dir" || name == "delay-updates" { also.push("partial") }
-    if name == "backup-dir" { also.push("backup") }
-    if name == "D" { also.push("devices"); also.push("specials") }
+    if name.starts_with("append") || name == "write-devices" || name == "inplace" { also.push("partial") }
     also
 }
 
@@ -899,7 +907,11 @@ pub fn Options.refused_by(o: Options, list: str, converts: bool) -> Option<str> 
                 if long == "" || long == "rsh" { continue }
                 names.push((long.clone(), "--$long (-${as_text([b])})"))
             }
-        } else { names.push((w.name.clone(), "--${w.name}")) }
+        } else {
+            // "--no-x" is an option of its own, and not an "x" to refuse.
+            let name: str = if w.flags.is_empty() { w.name.clone() } else { as_text(w.flags[2..w.flags.len()]) }
+            names.push((name.clone(), "--$name"))
+        }
         for (name, written) in names {
             if is_refused(list, name) { return .Some(written.clone()) }
             for also in implied_by(name, o.sender) { if is_refused(list, also) { return .Some("--$also") } }
@@ -919,7 +931,7 @@ priv fn is_refused(list: str, name: str) -> bool {
         let wild: bool = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
         let whole: str = if pattern.len() == 1 && !wild && long_of(pattern.byte(0)) != "" { long_of(pattern.byte(0)) } else { pattern.clone() }
         let fits: bool = if wild { !VITAL.contains(" $name ") && wild_match(pattern, name) } else {
-            whole == name || (whole == "archive" && " recursive dirs links perms times group owner devices specials D ".contains(" $name "))
+            first_name(whole) == first_name(name) || (whole == "archive" && " recursive dirs links perms times group owner devices specials D ".contains(" $name "))
         }
         if fits { refused = !lets }
     }
