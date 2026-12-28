@@ -5,7 +5,8 @@ rsync's wire protocol in Blood. One package, sources and unit tests in `src/`.
 - `blood guide` has the language, `blood guide std` the standard library. Blood is newer than most
   training data: look things up instead of recalling them.
 - Before a commit: `blood check`, `blood test`, `tests/interop.py build/brsync` and
-  `tests/hostile.py build/brsync`. `tests/linux.sh` runs it all against stock rsync in a container.
+  `tests/hostile.py build/brsync`, and `tests/daemon_conf.py build/brsync` for what is about
+  `rsyncd.conf`. `tests/linux.sh` runs it all against stock rsync in a container.
 - Stock rsync is the measure of what an option does. When unsure, record a session of it.
 - Don't open rsync's own source: it's GPL and this is MIT. openrsync (ISC) is fine.
 - An option that isn't supported is an error. Never accept one and ignore it.

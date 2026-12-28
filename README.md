@@ -143,7 +143,8 @@ Like every rsync daemon, it sends data unencrypted.
 
 - Below the destination, or a daemon's module, every directory is opened
   relative to the one above and never through a symlink. A sender can't plant
-  a link and then write through it.
+  a link and then write through it. Where symlinks are to be followed, brsync
+  works out where each one leads before it goes there.
 - A pull takes only the names that were asked for, minus the excluded ones,
   and only contents that were requested.
 - Names from the other side are escaped before they reach the terminal.
