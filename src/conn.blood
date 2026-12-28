@@ -614,16 +614,39 @@ pub fn Conn.inform(mut c: Conn, text: str) needs { std.os.Libc } fails { Fault }
     if c.is_server { c.write_message(MSG_INFO, line)? } else if c.quiet { c.log.keep(line) } else { c.log.say(line) }
 }
 
+/// How long the other side may take to end once everything is said.
+priv const LAST_WORDS_NS: u64 = 5_000_000_000
+
 /// Reads on until the other side is gone, so that its last words are heard. Only then is it safe
 /// to close: openrsync takes an early end of file for unread data, and fails.
+///
+/// Now and then a receiver of stock rsync misses that it's over, and goes on reading. Two of those
+/// wait for each other forever. This side closes its half after a while, which tells it.
 pub fn Conn.hang_up(mut c: Conn) needs { std.os.Libc } fails { Fault } {
     c.flush()?
+    let until: u64 = std.perf.now_ns() + LAST_WORDS_NS
     while !c.eof {
         c.input.clear()
         c.input_at = 0
-        if !c.pull_some()? { c.wait(true, false)? }
+        if c.pull_some()? { continue }
+        let now: u64 = std.perf.now_ns()
+        if c.out_fd < 0 || now < until && c.hears_within(((until - now) / 1_000_000 + 1).to_i32())? { c.wait(true, false)?; continue }
+        c.close_output()
     }
     c.abandon()
+}
+
+/// Whether something arrives, be it a signal, within some milliseconds.
+priv fn Conn.hears_within(c: Conn, patience: i32) -> bool needs { std.os.Libc } fails { Fault } {
+    let batch = std.os.poll_batch(c.in_fd, std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: c.signal_fd, events: std.os.POLLIN, revents: 0 }
+    try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), patience)? > 0 } catch { std.os.Errno { code } => code == std.os.EINTR }
+}
+
+/// Says that nothing more is coming, and goes on listening.
+priv fn Conn.close_output(mut c: Conn) needs { std.os.Libc } {
+    if c.out_fd == c.in_fd { let _ = std.os.Libc.shutdown(c.out_fd, 1) ?? 0 } else { std.os.close(std.os.from_raw(c.out_fd)) ?? () }
+    c.out_fd = -1
 }
 
 /// Closes both directions, whatever is still in them.
