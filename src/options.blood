@@ -81,6 +81,8 @@ pub struct Options {
     pub client_info: Vec<u8>
     /// Paths come from a daemon's client: nothing may lead out of the current directory.
     pub confined: bool
+    /// What a client asked a server for. Anything else in its list is refused.
+    pub wanted: Vec<Source>
     pub filter: Filter
     pub paths: Vec<Vec<u8>>
     pub help: bool
@@ -102,7 +104,7 @@ pub fn Options.new() -> Options {
         daemon: false, no_detach: false, config: Vec.new(), address: "", port: 873,
         password_file: Vec.new(), protocol: PROTOCOL_MAX, checksum_seed: 0, timeout: 0,
         shell: Vec.new(), remote_path: Vec.new(), remote_args: Vec.new(), client_info: Vec.new(),
-        confined: false, filter: Filter.new(), paths: Vec.new(), help: false, version: false,
+        confined: false, wanted: Vec.new(), filter: Filter.new(), paths: Vec.new(), help: false, version: false,
     }
 }
 

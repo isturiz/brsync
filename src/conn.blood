@@ -239,7 +239,7 @@ priv fn Conn.push_some(mut c: Conn) -> bool needs { std.os.Libc } fails { Fault 
     } catch {
         std.os.Errno { code } => {
             if code == std.os.EAGAIN || code == std.os.EINTR { return false }
-            fail Fault.os(EXIT_STREAM, "write to the other side failed", std.os.Errno { code })
+            fail Fault.os(EXIT_STREAM, CANT_WRITE, std.os.Errno { code })
         },
     }
     c.output_at += sent.to_u64()
@@ -272,6 +272,10 @@ priv fn Conn.pace(mut c: Conn, sent: u64) needs { std.os.Libc } {
 }
 
 // ---- waiting
+
+/// What this side notices when the other one is gone. The other one usually knows why.
+pub const HUNG_UP: str = "the connection closed unexpectedly"
+pub const CANT_WRITE: str = "write to the other side failed"
 
 priv const STOPPED: str = "interrupted"
 
@@ -475,7 +479,7 @@ priv fn Conn.need(mut c: Conn, n: u64) needs { std.os.Libc } fails { Fault } {
     }
     c.close_frame()
     while c.input.len() - c.input_at < n {
-        if c.eof { fail Fault.stream("the connection closed unexpectedly") }
+        if c.eof { fail Fault.stream(HUNG_UP) }
         let _ = c.push_some()?
         if !c.pull_some()? { c.wait(true, c.pending() > 0)? }
     }

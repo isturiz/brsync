@@ -13,6 +13,8 @@ pub struct Receiver {
     /// A dry run into a directory that isn't there.
     nowhere: bool
     whole_file: bool
+    /// Which entries have been asked for and not received.
+    asked: Vec<bool>
     /// Files whose contents arrived damaged, to ask for again in full.
     redo: Vec<u64>
     /// First entry of each group of hard links, and the groups whose file is in place.
@@ -52,6 +54,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         let theirs: i32 = c.read_i32()?
         if !o.ignore_errors { c.io_error = c.io_error | theirs }
     }
+    if !o.wanted.is_empty() { refuse_uninvited(mut c, o, mut list)? }
     sort_list(mut list, c.protocol)
     if c.protocol < 30 { spread_content(mut list) }
     count_totals(list, mut totals)
@@ -60,12 +63,14 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     let names: std.SecureMap<Vec<u8>, bool> = try { std.SecureMap.new()? } catch {
         e => { let _ = e; fail Fault.new(EXIT_IPC, "the system has no random numbers") },
     }
+    let count: u64 = list.len()
     let r = Receiver {
         list, seeding, mask: current_umask(), root: Posix.geteuid() == 0, groups: my_groups(),
-        rename_to: .None, nowhere: false, whole_file: o.whole_file ?? local, redo: Vec.new(),
+        rename_to: .None, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), ready: std.Set.new(), late_links: Vec.new(), dirs: Vec.new(),
         names, backup_root: Vec.new(), removed: 0, delete_refused: false,
     }
+    r.asked = std.Vec.filled(count, false)
     let tree: Tree = r.open_destination(mut c, o, dest)?
     defer Tree.close(move tree)
     if !(o.delete is .Never) {
@@ -91,6 +96,30 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     }
     c.write_ndx(NDX_DONE)?
     c.flush()?
+}
+
+/// Sets aside what a server has no business sending: files nobody named, and files the user
+/// excluded. A server that knows the user's home directory is being filled would otherwise add
+/// whatever it likes to it.
+priv fn refuse_uninvited(mut c: Conn, o: Options, mut list: Vec<Entry>) needs { std.os.Libc } fails { Fault } {
+    // Neighbours share their directory, so the verdict on the last one is worth keeping.
+    let last_dir: Vec<u8> = []
+    let last_verdict: bool = false
+    for i in 0..list.len() {
+        let e: Entry = list[i]
+        let excluded: bool = false
+        if !o.relative && !e.is_root() {
+            let dir: [u8] = parent_of(e.name)
+            if !std.bytes.eq(dir, last_dir) {
+                last_dir = dir.to_vec()
+                last_verdict = o.filter.excludes_above(e.name, .Sending)
+            }
+            excluded = last_verdict || o.filter.excludes(e.name, is_dir(e.mode), .Sending)
+        }
+        if !excluded && was_asked_for(o.wanted, e.name, o.relative) { continue }
+        c.complain("refusing \"${shown(e.name)}\": the server sent it although ${if excluded { "it's excluded" } else { "nobody asked for it" }}")?
+        list[i].skipped = true
+    }
 }
 
 /// Decides whether `dest` is a directory to fill or the name for a single file.
@@ -192,6 +221,8 @@ priv fn Receiver.exchange_files(mut r: Receiver, mut c: Conn, o: Options, mut tr
             log_item(mut c, o, r.list[i], item, '>')?
             continue
         }
+        if !r.asked[i] { fail Fault.stream("contents for ${shown(r.list[i].name)}, which wasn't asked for") }
+        r.asked[i] = false
         if !is_reg(r.list[i].mode) { fail Fault.stream("contents for ${shown(r.list[i].name)}, which isn't a file") }
         log_item(mut c, o, r.list[i], item, '>')?
         totals.sent_files += 1
@@ -515,6 +546,7 @@ priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, pat
 priv fn Receiver.request(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, flags: u32, again: bool)
     needs { std.os.Libc } fails { Fault }
 {
+    r.asked[i] = true
     write_item(mut c, Item.new(i, flags))?
     if o.dry_run { return }
     if !r.whole_file && flags & ITEM_NEW == 0 {

@@ -51,3 +51,13 @@ test "a tree becomes a list" {
         assert w.io_error == 0 && w.list[0].top && w.list[3].content
     }
 }
+
+priv fn asked(arg: str, name: str, relative: bool) -> bool { was_asked_for([Source.parse(arg, relative)], name, relative) }
+
+test "a server only sends what was asked for" {
+    assert asked("dir/", "anything/at/all", false)
+    assert asked("a/dir", "dir", false) && asked("a/dir", "dir/x/y", false)
+    assert !asked("a/dir", ".ssh/authorized_keys", false) && !asked("a/dir", "dirt", false)
+    assert asked("a/*.txt", "b.txt", false) && !asked("a/*.txt", "b.sh", false)
+    assert asked("a/b", "a", true) && asked("a/b", "a/b/c", true) && !asked("a/b", "a/c", true)
+}

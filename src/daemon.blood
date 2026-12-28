@@ -128,6 +128,7 @@ pub fn run_with_daemon(
     }
     c.write(stop)?
     c.flush()?
+    if !sending { o.wanted = [Source.parse(path_in_module(p, as_text(module), o.relative), o.relative) for p in far_paths] }
     o.paths = local.clone()
     let totals = Totals {}
     run_role(mut c, mut o, sending, true, dest, mut totals)?

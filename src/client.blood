@@ -226,6 +226,7 @@ pub fn run_client(mut o: Options) -> u8
     // Only now: a child would inherit that these signals don't end it.
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
+    if !sending { o.wanted = [Source.parse(p, o.relative) for p in paths] }
     o.paths = move paths
     let totals = Totals {}
     let result: Result<u8, Fault> = try run_role(mut c, mut o, sending, false, if dest is .Local { path } { path.clone() } else { Vec.new() }, mut totals)
@@ -236,7 +237,7 @@ pub fn run_client(mut o: Options) -> u8
         .Ok(code) => if code == 0 { status } else { code },
         .Err(e) => {
             // The peer's own words, already on the terminal, usually say more than ours.
-            if e.code == EXIT_STREAM && status != 0 { fail Fault.new(status, "the other side failed (code $status)") }
+            if e.code == EXIT_STREAM && status != 0 && (e.message == HUNG_UP || e.message.starts_with(CANT_WRITE)) { fail Fault.new(status, "the other side failed (code $status)") }
             fail e
         },
     }
@@ -346,14 +347,15 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: str) -> u8 nee
     } catch {
         Fault { code, message } => {
             try {
-                c.write_message(MSG_ERROR, "brsync: $message\n")?
+                // An interruption usually reaches both ends at once, and the client reports it.
+                if code != EXIT_SIGNAL { c.write_message(MSG_ERROR, "brsync: $message\n")? }
                 if c.protocol >= 31 {
                     let body = std.bytes.Bytes.new()
                     put_i32(mut body, code.to_i32())
                     c.write_message(MSG_ERROR_EXIT, body)?
                 }
                 c.flush()?
-            } catch { Fault { .. } => std.os.write_stderr("brsync: $message\n") }
+            } catch { Fault { .. } => if code != EXIT_SIGNAL { std.os.write_stderr("brsync: $message\n") } }
             code
         },
     }

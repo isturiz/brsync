@@ -47,6 +47,27 @@ pub fn Source.parse(arg: [u8], relative: bool) -> Source {
     Source { base, name: leaf.to_vec() }
 }
 
+/// Whether a server asked for `wanted` has any business sending `name`.
+pub fn was_asked_for(wanted: Vec<Source>, name: [u8], relative: bool) -> bool {
+    for s in wanted {
+        if std.bytes.eq(s.name, b".") || std.bytes.eq(name, b".") { return true }
+        // A name below the one asked for, whose wildcards the server expanded.
+        let depth: u64 = 1
+        for b in s.name { if b == '/' { depth += 1 } }
+        let end: u64 = 0
+        while end < name.len() && depth > 0 {
+            if name[end] == '/' { depth -= 1 }
+            if depth > 0 { end += 1 }
+        }
+        if wild_match(s.name, name[0..end]) { return true }
+        // --relative also brings the directories on the way.
+        if relative {
+            for at in 0..s.name.len() { if s.name[at] == '/' && wild_match(s.name[0..at], name) { return true } }
+        }
+    }
+    false
+}
+
 pub struct Walked {
     pub list: Vec<Entry>
     /// The directories that `Entry.root` numbers.

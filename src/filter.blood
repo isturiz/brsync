@@ -148,6 +148,12 @@ pub fn Filter.excludes(f: Filter, path: [u8], dir: bool, side: Side) -> bool {
     f.verdict(path, dir, side) is .Excluded
 }
 
+/// Whether a directory above `path` is excluded, and with it everything inside.
+pub fn Filter.excludes_above(f: Filter, path: [u8], side: Side) -> bool {
+    for at in 0..path.len() { if path[at] == '/' && f.excludes(path[0..at], true, side) { return true } }
+    false
+}
+
 pub fn Rule.matches(r: Rule, path: [u8], dir: bool) -> bool {
     if r.dir_only && !dir { return false }
     if r.whole_tree {

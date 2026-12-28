@@ -48,6 +48,13 @@ test "the first match decides, and only for its side" {
     assert g.verdict(b"secret", false, .Sending) is .Excluded
 }
 
+test "an excluded directory takes its contents along" {
+    let f = Filter.new()
+    f.add_pattern(false, b".ssh")
+    assert f.excludes_above(b".ssh/keys", .Sending) && f.excludes_above(b"a/.ssh/b/c", .Sending)
+    assert !f.excludes_above(b".ssh", .Sending) && !f.excludes_above(b"a/ssh/b", .Sending)
+}
+
 test "rules survive the wire" {
     for text in ["- *.o", "+ /a/b/", "- x/***", "-r keep", "-s hide", "-! only"] {
         let f = Filter.new()
