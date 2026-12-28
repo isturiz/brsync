@@ -1923,6 +1923,8 @@ def other_checks(ours, ctx):
 READ = [["-a", "{m}/", "{o}/"], ["-r", "{m}/f", "{o}/"]]
 WRITE = [["-a", "{w}/x/", "{m}/"], ["-r", "{w}/x/new", "{m}/f"]]
 SETTINGS = {
+    # What a client only does on its own side is nothing that a daemon has to allow.
+    "refuses what readers do at home": ("refuse options = delete* partial max-size min-size size-only omit-dir-times dirs devices", [["-r", *how, "{m}/", "{o}/"] for how in (["--delete"], ["--delete-after"], ["--delete-excluded", "--exclude=*.o"], ["-P"], ["--max-size=8"], ["--min-size=8"], ["--size-only"], ["-t", "-O"], ["--devices"], ["-b"])]),
     "allowed by address": ("hosts allow = 10.0.0.1, 127.0.0.1", READ), "allowed by mask": ("hosts allow = 127.0.0.0/255.0.0.0", READ),
     "allowed by name": ("hosts allow = localhost", READ), "allowed elsewhere": ("hosts allow = 10.0.0.0/8 *.example.org", READ),
     "denied": ("hosts deny = 127.0.0.0/8", READ), "denied but allowed": ("hosts allow = 127.0.0.1\nhosts deny = *", READ),

@@ -1224,6 +1224,9 @@ pub fn Options.may_recurse_in_pieces(o: Options) -> bool {
 pub fn Options.follows_links(o: Options) -> bool { o.copy_links || o.copy_unsafe_links || o.copy_dirlinks }
 
 /// The command that starts the other side, after the program's name.
+///
+/// The less the better: what only matters here isn't the server's business, and a daemon may refuse
+/// it. `refuse options = delete` is common, and doesn't mean those who only read.
 pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = [b"--server".to_vec()]
     if !sending { out.push(b"--sender".to_vec()) }
@@ -1243,9 +1246,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.hard_links { short.push_byte('H') }
     if o.owner { short.push_byte('o') }
     if o.group { short.push_byte('g') }
-    if o.devices && o.specials { short.push_byte('D') }
+    if o.devices { short.push_byte('D') }
     if o.times { short.push_byte('t') }
-    if o.omit_dir_times { short.push_byte('O') }
+    // Backups beside the originals imply it there too.
+    if o.omit_dir_times && sending && !(o.backup && o.backup_dir.is_empty()) { short.push_byte('O') }
     if o.cvs_exclude { short.push_byte('C') }
     if o.omit_link_times && sending { short.push_byte('J') }
     if o.crtimes { short.push_byte('N') }
@@ -1254,7 +1258,8 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     if o.acls { short.push_byte('A') }
     if o.xattrs { short.push_byte('X'); if o.all_xattrs { short.push_byte('X') } }
     if o.recursive { short.push_byte('r') }
-    if o.dirs && !o.recursive { short.push_byte('d') }
+    let deletes: bool = sending && !(o.delete is .Never)
+    if o.dirs && !o.recursive && (deletes || o.files_from.is_empty()) { short.push_byte('d') }
     if o.checksum { short.push_byte('c') }
     if sending && o.fuzzy { short.push_byte('y') }
     if o.ignore_times { short.push_byte('I') }
@@ -1271,9 +1276,9 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
     // Beside the first ones, so that it's known when the others arrive with -s.
     if o.iconv is .Some(spec) && !spec.is_empty() { out.push(join_bytes(b"--iconv=", remote_charset(spec))) }
     for (on, text) in [
-        (o.devices && !o.specials, "--devices"), (o.specials && !o.devices, "--specials"),
-        (o.numeric_ids, "--numeric-ids"), (o.size_only, "--size-only"),
-        (o.partial && o.partial_dir.is_empty(), "--partial"), (o.force && sending, "--force"), (o.ignore_errors, "--ignore-errors"),
+        (o.devices && !o.specials, "--no-specials"), (o.specials && !o.devices, "--specials"),
+        (o.numeric_ids, "--numeric-ids"), (o.size_only && sending, "--size-only"),
+        (o.partial && sending && o.append is .Off && o.partial_dir.is_empty(), "--partial"), (o.force && sending, "--force"), (o.ignore_errors, "--ignore-errors"),
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
         (o.inplace && o.append is .Off, "--inplace"), (!(o.append is .Off), "--append"), (o.append is .Verify, "--append"),
         (sending && o.delay_updates, "--delay-updates"), (sending && o.preallocate, "--preallocate"), (o.safe_links, "--safe-links"),
@@ -1286,7 +1291,9 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         // It keeps the server from listing files itself: that's done here.
         (sending && !o.itemize && o.verbose == 0 && (o.info.name > 0 || o.out_format.is_some()), "--log-format=X"),
         (sending && o.stats, "--stats"), (sending && o.only_batch, "--only-write-batch=X"), (sending && o.fsync, "--fsync"), (sending && o.mkpath, "--mkpath"),
-        (!o.implied_dirs, "--no-implied-dirs"),
+        (!o.implied_dirs && o.relative, "--no-implied-dirs"),
+        // In old versions --delete means -r.
+        (deletes && o.dirs && !o.recursive, "--no-r"),
     ] {
         if on { out.push(std.bytes.of_str(text)) }
     }
@@ -1301,7 +1308,10 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         }
         if o.owner && o.usermap != "" { out.push(std.bytes.of_str("--usermap=${o.usermap}")) }
         if o.group && o.groupmap != "" { out.push(std.bytes.of_str("--groupmap=${o.groupmap}")) }
-        if o.max_delete is .Some(n) { out.push(std.bytes.of_str("--max-delete=$n")) }
+        // Old versions take zero for no limit at all.
+        if o.max_delete is .Some(n) { out.push(std.bytes.of_str("--max-delete=${if n == 0 { "-1" } else { "$n" }}")) }
+        if o.max_size is .Some(n) { out.push(std.bytes.of_str("--max-size=$n")) }
+        if o.min_size is .Some(n) { out.push(std.bytes.of_str("--min-size=$n")) }
         if !o.backup_dir.is_empty() {
             out.push(b"--backup-dir".to_vec())
             out.push(o.backup_dir.clone())
@@ -1317,7 +1327,6 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         }
     } else {
         if o.packed_text is .Some(list) { out.push(join_bytes(b"--skip-compress=", list)) }
-        if !(o.delete is .Never) { out.push(b"--delete".to_vec()) }
         // The names follow over the connection.
         if !o.files_from.is_empty() && o.names_there.is_empty() { out.push(b"--files-from=-".to_vec()); out.push(b"--from0".to_vec()) }
         if !o.files_from.is_empty() && !o.relative { out.push(b"--no-relative".to_vec()) }
@@ -1327,8 +1336,6 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         out.push(o.names_there.clone())
         if o.from0 { out.push(b"--from0".to_vec()) }
     }
-    if o.max_size is .Some(n) { out.push(std.bytes.of_str("--max-size=$n")) }
-    if o.min_size is .Some(n) { out.push(std.bytes.of_str("--min-size=$n")) }
     if o.backup && !o.suffix.is_empty() && !std.bytes.eq(o.suffix, b"~") {
         out.push(join_bytes(b"--suffix=", o.suffix))
     }
