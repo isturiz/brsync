@@ -1,0 +1,372 @@
+/// A raw DEFLATE encoder that can stop at a byte boundary without ending the stream.
+///
+/// `std.compress.deflate` writes complete streams only. rsync flushes before every matched
+/// block and goes on afterwards, with the matched data as part of the history, so it needs one
+/// that keeps its state.
+namespace brsync
+
+priv const HISTORY: u64 = 32768
+priv const MIN_MATCH: u64 = 4
+priv const MAX_MATCH: u64 = 258
+priv const HASH_BITS: u32 = 15
+/// Input coded as one block, with one pair of Huffman codes.
+priv const BLOCK_IN: u64 = 65536
+priv const END_OF_BLOCK: u64 = 256
+
+pub struct Deflater {
+    /// The last bytes seen, `base` being the position of the first one.
+    priv window: std.bytes.Bytes
+    priv base: u64
+    /// Last position with each hash, and the one before each position. Plus one: zero is none.
+    priv head: Vec<u64>
+    priv prev: Vec<u64>
+    priv chain: u64
+    priv acc: u64
+    priv acc_bits: u32
+    /// Literals as themselves; matches as length and distance above bit 16.
+    priv symbols: Vec<u32>
+    pub out: std.bytes.Bytes
+}
+
+pub fn Deflater.new(level: u8) -> Deflater {
+    let chains: [u64; 10] = [1, 2, 4, 8, 16, 24, 32, 64, 128, 512]
+    Deflater {
+        window: std.bytes.Bytes.new(),
+        base: 0,
+        head: std.Vec.filled(1u64 << HASH_BITS, 0u64),
+        prev: std.Vec.filled(HISTORY, 0u64),
+        chain: chains[std.num.min(level.to_u64(), 9)],
+        acc: 0,
+        acc_bits: 0,
+        symbols: Vec.new(),
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+@inline
+priv fn hash_at(data: [u8], at: u64) -> u64 {
+    (std.bytes.load_u32_le(data, at).wrapping_mul(0x9e37_79b1u32) >> (32 - HASH_BITS)).to_u64()
+}
+
+priv fn Deflater.append(mut d: Deflater, data: [u8]) -> u64 {
+    let len: u64 = d.window.len()
+    if len > 4 * BLOCK_IN {
+        d.window.consume(len - HISTORY)
+        d.base += len - HISTORY
+    }
+    let from: u64 = d.window.len()
+    d.window.push_bytes(data)
+    from
+}
+
+/// Adds data that the other side already has, so later matches can point into it.
+pub fn Deflater.remember(mut d: Deflater, data: [u8]) {
+    let tail: [u8] = if data.len() > HISTORY { data[data.len() - HISTORY..data.len()] } else { data }
+    if tail.len() < data.len() {
+        // Nothing older can be reached any more.
+        d.base += d.window.len() + data.len() - tail.len()
+        d.window.clear()
+    }
+    let from: u64 = d.append(tail)
+    d.index(from, d.window.len())
+}
+
+priv fn Deflater.index(mut d: Deflater, from: u64, to: u64) {
+    let data: [u8] = d.window
+    let at: u64 = from
+    while at < to && at + 4 <= data.len() {
+        let h: u64 = hash_at(data, at)
+        let pos: u64 = d.base + at
+        d.prev[pos & (HISTORY - 1)] = d.head[h]
+        d.head[h] = pos + 1
+        at += 1
+    }
+}
+
+/// Compresses `data` into `d.out`. The last bits wait for more data or a flush.
+pub fn Deflater.push(mut d: Deflater, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let end: u64 = std.num.min(at + BLOCK_IN, data.len())
+        let from: u64 = d.append(data[at..end])
+        d.find_matches(from)
+        d.write_block()
+        at = end
+    }
+}
+
+/// Ends at a byte boundary, as `Z_SYNC_FLUSH` does, but without the `00 00 ff ff` that rsync
+/// leaves for the reader to put back.
+pub fn Deflater.sync(mut d: Deflater) {
+    d.bits(0, 3)
+    if d.acc_bits > 0 { d.bits(0, 8 - d.acc_bits) }
+}
+
+@inline
+priv fn Deflater.bits(mut d: Deflater, value: u32, count: u32) {
+    d.acc = d.acc | (value.to_u64() << d.acc_bits.to_u64())
+    d.acc_bits += count
+    while d.acc_bits >= 8 {
+        d.out.push_byte((d.acc & 0xff).to_u8())
+        d.acc = d.acc >> 8
+        d.acc_bits -= 8
+    }
+}
+
+priv fn Deflater.find_matches(mut d: Deflater, from: u64) {
+    d.symbols.clear()
+    let data: [u8] = d.window
+    let end: u64 = data.len()
+    let at: u64 = from
+    while at < end {
+        let best: u64 = 0
+        let distance: u64 = 0
+        if at + 4 <= end {
+            let h: u64 = hash_at(data, at)
+            let pos: u64 = d.base + at
+            let most: u64 = std.num.min(MAX_MATCH, end - at)
+            let seen: u64 = d.head[h]
+            let tries: u64 = d.chain
+            while seen > d.base && pos + 1 - seen < HISTORY && tries > 0 {
+                let there: u64 = seen - 1 - d.base
+                if there >= at { break }
+                if best == 0 || (at + best < end && data[there + best] == data[at + best]) {
+                    let n: u64 = 0
+                    while n < most && data[there + n] == data[at + n] { n += 1 }
+                    if n > best { best = n; distance = at - there }
+                    if n == most { break }
+                }
+                let before: u64 = d.prev[(seen - 1) & (HISTORY - 1)]
+                if before >= seen { break }
+                seen = before
+                tries -= 1
+            }
+            d.prev[pos & (HISTORY - 1)] = d.head[h]
+            d.head[h] = pos + 1
+        }
+        if best >= MIN_MATCH {
+            d.symbols.push((distance.to_u32() << 16) | best.to_u32())
+            let to: u64 = at + best
+            at += 1
+            while at < to && at + 4 <= end {
+                let h: u64 = hash_at(data, at)
+                let pos: u64 = d.base + at
+                d.prev[pos & (HISTORY - 1)] = d.head[h]
+                d.head[h] = pos + 1
+                at += 1
+            }
+            at = to
+        } else {
+            d.symbols.push(data[at].to_u32())
+            at += 1
+        }
+    }
+}
+
+/// The symbol, extra bits and their count for a match length.
+priv fn length_code(len: u32) -> (u64, u32, u32) {
+    if len == 258 { return (285, 0, 0) }
+    if len < 11 { return ((254 + len).to_u64(), 0, 0) }
+    let x: u32 = len - 3
+    let extra: u32 = 29 - x.leading_zeros()
+    ((261 + 4 * extra + ((x >> extra) & 3)).to_u64(), x & ((1u32 << extra) - 1), extra)
+}
+
+priv fn distance_code(distance: u32) -> (u64, u32, u32) {
+    let x: u32 = distance - 1
+    if x < 4 { return (x.to_u64(), 0, 0) }
+    let extra: u32 = 30 - x.leading_zeros()
+    ((2 * extra + 2 + ((x >> extra) & 1)).to_u64(), x & ((1u32 << extra) - 1), extra)
+}
+
+/// A canonical Huffman code: each symbol's bits, already reversed for the stream, and length.
+priv struct Code { bits: Vec<u32>, lens: Vec<u8> }
+
+priv fn build_code(counts: [u32], limit: u64) -> Code {
+    let used: Vec<u64> = []
+    for i in 0..counts.len() { if counts[i] > 0 { used.push(i) } }
+    let lens: Vec<u8> = std.Vec.filled(counts.len(), 0u8)
+    // A decoder wants at least one code, and some want two.
+    let filler: u64 = 0
+    while used.len() < 2 {
+        if !used.contains(filler) { used.push(filler) }
+        filler += 1
+    }
+    used.sort_by { (a: u64, b: u64) -> std.Ordering => counts[a].cmp(counts[b]).then(a.cmp(b)) }
+    let n: u64 = used.len()
+    // Two queues: the sorted leaves and the inner nodes, which come out sorted too.
+    let weight: Vec<u64> = [counts[s].to_u64() for s in used]
+    let parent: Vec<u64> = std.Vec.filled(2 * n - 1, 0u64)
+    let leaf: u64 = 0
+    let inner: u64 = n
+    while weight.len() < 2 * n - 1 {
+        let total: u64 = 0
+        for _ in 0u64..2 {
+            let pick: u64 = if leaf < n && (inner >= weight.len() || weight[leaf] <= weight[inner]) { leaf } else { inner }
+            if pick == leaf && pick < n { leaf += 1 } else { inner += 1 }
+            total += weight[pick]
+            parent[pick] = weight.len()
+        }
+        weight.push(total)
+    }
+    let depth: Vec<u64> = std.Vec.filled(2 * n - 1, 0u64)
+    let per_len: Vec<u64> = std.Vec.filled(limit + 1, 0u64)
+    let i: u64 = 2 * n - 2
+    while i > 0 {
+        i -= 1
+        depth[i] = depth[parent[i]] + 1
+        if i < n { per_len[std.num.min(depth[i], limit)] += 1 }
+    }
+    // Codes cut at the limit overbook the code space: make room by splitting shorter ones.
+    let total: u64 = 0
+    for len in 1..=limit { total += per_len[len] << (limit - len) }
+    while total > 1u64 << limit {
+        per_len[limit] -= 1
+        let len: u64 = limit - 1
+        while per_len[len] == 0 { len -= 1 }
+        per_len[len] -= 1
+        per_len[len + 1] += 2
+        total -= 1
+    }
+    let at: u64 = 0
+    let len: u64 = limit
+    while len > 0 {
+        for _ in 0..per_len[len] { lens[used[at]] = len.to_u8(); at += 1 }
+        len -= 1
+    }
+    let next: Vec<u32> = std.Vec.filled(limit + 2, 0u32)
+    for l in 1..=limit { next[l + 1] = (next[l] + per_len[l].to_u32()) << 1 }
+    let bits: Vec<u32> = std.Vec.filled(counts.len(), 0u32)
+    for s in 0..counts.len() {
+        let l: u64 = lens[s].to_u64()
+        if l == 0 { continue }
+        bits[s] = std.compress.deflate.reverse_bits(next[l], l)
+        next[l] += 1
+    }
+    Code { bits, lens }
+}
+
+priv fn Deflater.write_block(mut d: Deflater) {
+    let symbols: Vec<u32> = std.mem.take(mut d.symbols)
+    let lit_counts: Vec<u32> = std.Vec.filled(286, 0u32)
+    let dist_counts: Vec<u32> = std.Vec.filled(30, 0u32)
+    lit_counts[END_OF_BLOCK] = 1
+    for s in symbols {
+        if s < 256 { lit_counts[s.to_u64()] += 1; continue }
+        let (l, _, _) = length_code(s & 0xffff)
+        let (t, _, _) = distance_code(s >> 16)
+        lit_counts[l] += 1
+        dist_counts[t] += 1
+    }
+    let lit: Code = build_code(lit_counts, 15)
+    let dist: Code = build_code(dist_counts, 15)
+    d.bits(0, 1)
+    d.bits(2, 2)
+    d.write_lengths(lit.lens, dist.lens)
+    for s in symbols {
+        if s < 256 {
+            d.bits(lit.bits[s.to_u64()], lit.lens[s.to_u64()].to_u32())
+            continue
+        }
+        let (l, l_extra, l_bits) = length_code(s & 0xffff)
+        d.bits(lit.bits[l], lit.lens[l].to_u32())
+        if l_bits > 0 { d.bits(l_extra, l_bits) }
+        let (t, t_extra, t_bits) = distance_code(s >> 16)
+        d.bits(dist.bits[t], dist.lens[t].to_u32())
+        if t_bits > 0 { d.bits(t_extra, t_bits) }
+    }
+    d.bits(lit.bits[END_OF_BLOCK], lit.lens[END_OF_BLOCK].to_u32())
+    d.symbols = move symbols
+}
+
+/// The two codes' lengths, run-length coded and Huffman coded in turn (RFC 1951, 3.2.7).
+priv fn Deflater.write_lengths(mut d: Deflater, lit: Vec<u8>, dist: Vec<u8>) {
+    let n_lit: u64 = lit.len()
+    while n_lit > 257 && lit[n_lit - 1] == 0 { n_lit -= 1 }
+    let n_dist: u64 = dist.len()
+    while n_dist > 1 && dist[n_dist - 1] == 0 { n_dist -= 1 }
+    let all: Vec<u8> = lit.slice(0, n_lit)
+    all.push_bytes(dist[0..n_dist])
+    // Pairs of symbol and extra value.
+    let runs: Vec<(u8, u32)> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let len: u8 = all[at]
+        let run: u64 = 1
+        while at + run < all.len() && all[at + run] == len { run += 1 }
+        at += run
+        if len == 0 {
+            while run >= 11 {
+                let take: u64 = std.num.min(run, 138)
+                runs.push((18, (take - 11).to_u32()))
+                run -= take
+            }
+            if run >= 3 { runs.push((17, (run - 3).to_u32())); run = 0 }
+        } else {
+            runs.push((len, 0))
+            run -= 1
+            while run >= 3 {
+                let take: u64 = std.num.min(run, 6)
+                runs.push((16, (take - 3).to_u32()))
+                run -= take
+            }
+        }
+        for _ in 0..run { runs.push((len, 0)) }
+    }
+    let counts: Vec<u32> = std.Vec.filled(19, 0u32)
+    for (s, _) in runs { counts[s.to_u64()] += 1 }
+    let code: Code = build_code(counts, 7)
+    let order: [u8; 19] = std.compress.deflate.CL_ORDER
+    let n_code: u64 = 19
+    while n_code > 4 && code.lens[order[n_code - 1].to_u64()] == 0 { n_code -= 1 }
+    d.bits((n_lit - 257).to_u32(), 5)
+    d.bits((n_dist - 1).to_u32(), 5)
+    d.bits((n_code - 4).to_u32(), 4)
+    for i in 0..n_code { d.bits(code.lens[order[i].to_u64()].to_u32(), 3) }
+    for (s, extra) in runs {
+        d.bits(code.bits[s.to_u64()], code.lens[s.to_u64()].to_u32())
+        if s == 16 { d.bits(extra, 2) } else if s == 17 { d.bits(extra, 3) } else if s == 18 { d.bits(extra, 7) }
+    }
+}
+
+// ---- the other direction
+
+/// Decompresses what a [[Deflater]], or zlib in rsync, writes.
+///
+/// Built on the streaming gzip decoder of `std`: it gets a header first, and data copied from
+/// the old file as stored blocks, which put it in the history without other effect.
+pub struct Inflater { priv inner: std.compress.gzip.Decoder }
+
+pub fn Inflater.new() -> Inflater fails { Fault } {
+    let f = Inflater { inner: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+    let none: Vec<u8> = []
+    f.push([0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8], mut none)?
+    f
+}
+
+/// Appends to `out` everything `data` completes.
+pub fn Inflater.push(mut f: Inflater, data: [u8], mut out: Vec<u8>) fails { Fault } {
+    try { let _ = f.inner.push_bounded(data, 0, mut out)? } catch { e => {
+        let _ = e
+        fail Fault.stream("corrupt compressed data")
+    } }
+}
+
+/// Puts back what [[Deflater.sync]] left out.
+pub fn Inflater.sync(mut f: Inflater, mut out: Vec<u8>) fails { Fault } {
+    f.push([0u8, 0u8, 0xffu8, 0xffu8], mut out)?
+}
+
+pub fn Inflater.remember(mut f: Inflater, data: [u8]) fails { Fault } {
+    let echo: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let len: u64 = std.num.min(data.len() - at, 0xffff)
+        let low: u8 = (len & 0xff).to_u8()
+        let high: u8 = (len >> 8).to_u8()
+        f.push([0u8, low, high, 255 - low, 255 - high], mut echo)?
+        f.push(data[at..at + len], mut echo)?
+        echo.clear()
+        at += len
+    }
+}

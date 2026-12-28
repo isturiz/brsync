@@ -466,7 +466,7 @@ pub fn Options.server_args(o: Options, sending: bool) -> Vec<Vec<u8>> {
         (o.numeric_ids, "--numeric-ids"), (o.size_only, "--size-only"),
         (o.partial, "--partial"), (o.force, "--force"), (o.ignore_errors, "--ignore-errors"),
         (sending && o.existing, "--existing"), (sending && o.ignore_existing, "--ignore-existing"),
-        (sending && o.inplace, "--inplace"), (o.safe_links, "--safe-links"),
+        (o.inplace, "--inplace"), (o.safe_links, "--safe-links"),
         (o.remove_source, "--remove-source-files"), (o.delete_excluded, "--delete-excluded"),
         (sending && o.itemize, "--log-format=%i"),
     ] {

@@ -1,0 +1,79 @@
+namespace brsync
+
+/// Text-like data with repeats near and far.
+priv fn sample_data(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x: u64 = seed * 2 + 1
+    while out.len() < len {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let pick: u64 = x >> 60
+        if pick < 6 && out.len() > 100 {
+            let back: u64 = 1 + ((x >> 20) % std.num.min(out.len(), 40000))
+            let run: u64 = 3 + ((x >> 40) & 63)
+            for _ in 0..run { let b: u8 = out[out.len() - back]; out.push(b) }
+        } else {
+            out.push(32 + ((x >> 33) & 63).to_u8())
+        }
+    }
+    out.truncate(len)
+    out
+}
+
+test "std decodes a finished stream" (seed: u64) {
+    let data = sample_data(seed * 30000 + 1, seed)
+    let d = Deflater.new((seed + 1).to_u8())
+    d.push(data)
+    d.sync()
+    // Close the stream: the withheld marker, then an empty final block.
+    d.out.push_bytes([0u8, 0u8, 0xffu8, 0xffu8, 3u8, 0u8])
+    let back = std.compress.deflate.inflate(d.out, std.compress.deflate.Options.default())?
+    assert back == data
+}
+
+test "data survives with flushes and copied blocks in between" (seed: u64) {
+    let d = Deflater.new(6)
+    let f = Inflater.new()?
+    for i in 0u64..12 {
+        let data = sample_data(1 + (seed + 1) * i * 1700, seed + i)
+        d.push(data)
+        d.sync()
+        let got: Vec<u8> = []
+        f.push(d.out, mut got)?
+        f.sync(mut got)?
+        assert got == data
+        d.out.clear()
+        // Repeats what went before, so later matches reach into it.
+        d.remember(data)
+        f.remember(data)?
+    }
+}
+
+test "degenerate inputs" {
+    let zeros: Vec<u8> = std.Vec.filled(100000, 0u8)
+    let inputs: Vec<Vec<u8>> = [b"a".to_vec(), b"aa".to_vec(), zeros, sample_data(70000, 3)]
+    for data in inputs {
+        let d = Deflater.new(1)
+        d.push(data)
+        d.sync()
+        let f = Inflater.new()?
+        let got: Vec<u8> = []
+        f.push(d.out, mut got)?
+        f.sync(mut got)?
+        assert got == data
+    }
+}
+
+test "repetitive data shrinks" {
+    let d = Deflater.new(6)
+    let xs: Vec<u8> = std.Vec.filled(1000000, 'x')
+    d.push(xs)
+    d.sync()
+    assert d.out.len() < 3000
+}
+
+test "garbage is an error, not a trap" (seed: u64) {
+    let f = Inflater.new()?
+    let out: Vec<u8> = []
+    let junk: Vec<u8> = [((i * 193 + seed * 71) & 0xff).to_u8() for i in 0u64..3000]
+    let _ = try f.push(junk, mut out)
+}

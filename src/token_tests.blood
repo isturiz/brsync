@@ -1,0 +1,52 @@
+namespace brsync
+
+/// Replays a mix of data and blocks and checks that the reader sees the same file.
+priv fn replay(level: Option<u8>, seed: u64) -> bool needs { std.os.Libc } fails { Fault } {
+    let block: u64 = 700
+    let old = sample_data(block * 200, seed)
+    let want: Vec<u8> = []
+    let c = Conn.new(-1, -1)
+    let w = TokenWriter.new(level)
+    let x: u64 = seed + 7
+    let at: u64 = 0
+    for _ in 0u64..60 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let kind: u64 = x >> 62
+        if kind == 0 {
+            let data = sample_data((x >> 40) & 0x7ff, x >> 50)
+            w.literal(mut c, data)?
+            want.push_bytes(data)
+        } else {
+            if kind == 1 { at = (x >> 30) % 190 }
+            for _ in 0..(1 + ((x >> 20) & 7)) {
+                let i: u64 = at % 200
+                w.block(mut c, i, old[i * block..(i + 1) * block])?
+                want.push_bytes(old[i * block..(i + 1) * block])
+                at += 1
+            }
+        }
+    }
+    w.finish(mut c)?
+    let back = Conn.over(c.queued())
+    let r = TokenReader.new(level.is_some())?
+    let got: Vec<u8> = []
+    loop {
+        match r.next(mut back)? {
+            .End => break,
+            .Data => got.push_bytes(r.data),
+            .Block { index } => {
+                let piece: [u8] = old[index * block..(index + 1) * block]
+                got.push_bytes(piece)
+                r.remember(piece)?
+            },
+        }
+    }
+    got == want && !back.has(1)?
+}
+
+test "contents survive, plain and compressed" (seed: u64) {
+    provide { std.os.Libc } {
+        assert replay(.None, seed)?
+        assert replay(.Some(6), seed)?
+    }
+}
