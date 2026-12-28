@@ -13,6 +13,8 @@ exec docker run --rm --cap-add SYS_ADMIN -v "$PWD:/src:ro" -v brsync-cache:/root
     python3 tests/hostile.py build/brsync --rounds 40
     python3 tests/interop.py build/brsync "$@" || failed=1
     python3 tests/daemon_conf.py build/brsync || failed=1
+    python3 tests/combinations.py build/brsync --cases 600 || failed=1
+    python3 tests/combinations.py build/brsync --cases 300 --daemon || failed=1
     # Again without the powers of root, which hide mistakes with permissions.
     useradd -m tester
-    su tester -c "python3 tests/interop.py build/brsync $* && python3 tests/daemon_conf.py build/brsync" && [ -z "${failed:-}" ]' sh "$@"
+    su tester -c "python3 tests/interop.py build/brsync $* && python3 tests/daemon_conf.py build/brsync && python3 tests/combinations.py build/brsync --cases 600 --seed 2 && python3 tests/combinations.py build/brsync --cases 300 --seed 2 --daemon" && [ -z "${failed:-}" ]' sh "$@"

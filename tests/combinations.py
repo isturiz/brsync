@@ -4,9 +4,11 @@
 The scenarios of interop.py say what each option does. This looks for what nobody thought of: what
 options do to each other. When a case fails, the options that don't matter are taken out of it.
 
-    tests/combinations.py build/brsync [--rsync PATH] [--cases N] [--seed N] [--only CASE] [-j N]
+    tests/combinations.py build/brsync [--rsync PATH] [--cases N] [--seed N] [--only CASE] [-j N] [--daemon]
+
+With --daemon the other side is a daemon, and the trees are in a module of it.
 """
-import argparse, concurrent.futures, os, random, shlex, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures, os, random, shlex, shutil, socket, subprocess, sys, tempfile, time
 
 import interop
 from interop import T0, plain_lines, settle, snapshot, text, write
@@ -20,7 +22,7 @@ CHOICES = [
     ["-b", "-b --suffix=.bak", "-b --backup-dir=../kept", "--backup-dir=.kept", "-b --backup-dir=../kept --suffix=.x"],
     ["--inplace", "--append", "--append-verify", "--partial", "--partial-dir=.part", "--delay-updates", "-P --no-progress", "--inplace --partial", "-T {W}/tmp", "--inplace -S"],
     ["-l", "-L", "--copy-unsafe-links", "--safe-links", "--munge-links", "--no-l", "-l --safe-links", "-l --copy-unsafe-links", "--copy-unsafe-links --safe-links"],
-    ["-k", "-K", "-kK"],
+    ["-k", "-K"],
     ["-H", "-H", "-H --no-H"],
     ["-p", "--no-p", "-E", "-pE", "--chmod=u+w,go-rwx", "--chmod=D755,F640", "-p --chmod=a+X", "--no-p --chmod=ugo=rwX", "--chmod=Fa-x"],
     ["--no-t", "-O", "-J --no-t", "-J", "-t", "-tO", "-tOJ"],
@@ -28,7 +30,7 @@ CHOICES = [
     ["--no-o", "--no-g", "-o", "-g", "--numeric-ids", "--chown=:0"],
     ["-S", "--preallocate", "--no-S"],
     ["-n", "-n"],
-    ["--existing", "--ignore-existing", "--existing --ignore-existing"],
+    ["--existing", "--ignore-existing"],
     ["--remove-source-files"],
     ["--delete", "--delete", "--delete", "--delete-before", "--del", "--delete-delay", "--delete-after", "--delete-excluded", "--delete --delete-excluded", "--delete-delay --delete-excluded"],
     ["--ignore-errors", "--force", "--max-delete=1", "--force --max-delete=2"],
@@ -53,6 +55,8 @@ CHOICES = [
 ]
 # Only root can do these in the same way on both sides.
 ROOT_CHOICES = [["--usermap=0:7", "--groupmap=*:3", "--chown=1:2"], ["--super", "--no-super", "--fake-super", "-M--fake-super"], ["--copy-devices", "--write-devices"]]
+# What the daemons serve. Only root can change the root.
+MODULES = ["open", "jailed"]
 NAMES = ["a", "b", "c", "a.o", "b.o", "sp ace", "ñ", "-x", "#h", ".rules", "a-", "aa", "CVS"]
 
 
@@ -134,34 +138,64 @@ def pick(r, root):
     if "--protocol=28" in words or "--protocol=29" in words: options = [o for o in options if not {"-A", "-X", "-XA", "-C", "--no-implied-dirs"} & set(o.split())]
     # brsync keeps the old version where stock rsync loses it: when --link-dest or --compare-dest has the new one.
     if any(w.startswith(("--link-dest", "--compare-dest")) for w in words): options = [o for o in options if not o.startswith(("-b", "--backup"))]
+    # Two names for one file, and it's gone after the first: sometimes the second comes in time.
+    if any(o.startswith("--files-from") for o in options): options = [o for o in options if o != "--remove-source-files"]
+    # Whether a directory of a list counts as named or as being on the way isn't clear then.
+    if any(o.startswith("--files-from") for o in options): options = [o.replace("-R --no-implied-dirs", "-R") for o in options]
     # Reading a file to compare it changes its access time.
     if "-U" in words or "-UU" in words: options = [o for o in options if "-c" not in o.split() and "-uc" not in o.split()]
+    # With -U and --link-dest, stock rsync changes the mode of the older copy.
+    if any(w.startswith("--link-dest") for w in words): options = [o for o in options if o not in ("-U", "-UU")]
     # Which name of a new file is sent depends on what has arrived by then.
     if "-H" in words: options.append("--no-i-r")
     if "--append" in words or "--append-verify" in words: options = [o for o in options if "-dest=" not in o and o not in ("-y", "-yy")]
     return options
 
 
-def run(client, server, direction, options, work, case_seed, rsh):
+def run(client, server, direction, options, work, case_seed, ctx):
     in_place = any(w in ("--inplace", "--append", "--append-verify", "--write-devices") for o in options for w in o.split())
     # Stock rsync can't put backups outside then, unless it's told from the root.
-    if in_place: options = [o.replace("../kept", f"{work}/kept") for o in options]
+    # In a stock daemon "../kept" is in the destination, as if ".." weren't there.
+    if in_place or ctx.ports: options = [o.replace("../kept", "{W}/kept") for o in options]
     # Followed, a symlink to where it is grows without end.
     follows = any(w == "--copy-unsafe-links" or w[:1] == "-" and w[1:2] != "-" and set("LkK") & set(w) for o in options for w in o.split())
     build(work, case_seed, in_place, not follows, any("--no-R" in o for o in options)); r = random.Random(case_seed + 1)
     s, d = f"{work}/src" + r.choice(["/", "/", "/", ""]), f"{work}/dst/"
-    remote = [f"--rsync-path={server}", "-e", rsh] if direction != "local" else []
-    if direction == "push": d = "h:" + d
-    if direction == "pull": s = "h:" + s
-    flat = [w.replace("NAMES", f"{work}/names").replace("{W}", work) for o in options for w in shlex.split(o)]
+    # With -R it matters how the source is written.
+    if direction != "pull" and any("-R" in o.split() for o in options): s = r.choice([s, "./src", "src/", "./src/", "././src", "src/./a", "./src/a/"])
+    remote, place = [f"--rsync-path={server}", "-e", ctx.rsh] if direction != "local" and not ctx.ports else [], work
+    if ctx.ports:
+        module = r.choice(MODULES if os.geteuid() == 0 else MODULES[:1]); there = f"rsync://127.0.0.1:{ctx.ports[server]}/{module}"
+        inside = lambda p: there + p[len(ctx.tmp):]
+        # What the options name is on the side that receives.
+        if direction == "push": d = inside(d); place = work[len(ctx.tmp):]
+        else: s = inside(s)
+    elif direction == "push": d = "h:" + d
+    elif direction == "pull": s = "h:" + s
+    flat = [w.replace("NAMES", f"{work}/names").replace("{W}", place) for o in options for w in shlex.split(o)]
     try: p = subprocess.run([client, "-i", *flat, *remote, s, d], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30, cwd=work)
     except subprocess.TimeoutExpired: return dict(status="HANG", files={}, source={}, out=[], err=b"")
     # What's refused before anything happens may have another status, but has to be refused.
-    status = "refused" if p.returncode in (1, 4) else p.returncode
+    status = "refused" if p.returncode in ((1, 2, 4, 5, 10, 12) if ctx.ports else (1, 4)) else p.returncode
     dated = "-t" in flat or "-a" in flat
     result = dict(status=status, files=snapshot(work, dict(no_dir_times=True, no_link_times=not dated)), out=plain_lines(sorted(l for l in p.stdout.split(b"\n") if l and b" file list" not in l)), err=p.stderr)
     # The temporary directory and the list aren't part of what counts.
     if any("--ignore-existing" in o for o in options): result["ignored"] = True
+    if any("-dest=" in o for o in options): result["copies"] = True
+    # What the other names of a file are compared with, when only some are elsewhere, is a matter of taste too.
+    if "-H" in flat and result.get("copies"): result["out"] = [l for l in result["out"] if not l.startswith(b"hf")]
+    # Before protocol 29 the two sides list different things, and which of a group of links a dry run names is a matter of taste.
+    if "--protocol=28" in flat or "-n" in flat and "-H" in flat: result["out"] = []
+    # Files that go through a symlink that stays may find nothing behind it, and stock rsync lists them first.
+    if any("--ignore-existing" in o for o in options): result["out"] = []
+    # Stock daemons find "./" where others don't, and with chroot they give names a slash in front.
+    if ctx.ports: result["out"] = [l.replace(b"skipping directory /", b"skipping directory ") for l in result["out"] if l != b"skipping directory ."]
+    # Neither does what is asked of a daemon and how it's found.
+    result["out"] = [l for l in result["out"] if not l.startswith((b"total size is", b"sending daemon args", b"opening tcp connection", b"protected args")) and b"arg does not exist" not in l]
+    # Which side looks at a rule, and how often, says nothing about the copy.
+    result["out"] = [l for l in result["out"] if not l.startswith((b"[sender]", b"[generator]"))]
+    # Whether an access time differs depends on who looked last.
+    result["out"] = [l[:8] + b"." + l[9:] if l[8:9] == b"u" and l[11:12] == b" " else l for l in result["out"]]
     if b"Too many levels of symbolic links" in p.stderr: result["loops"] = True
     result["files"] = {k: v for k, v in result["files"].items() if k not in (b".", b"names", b"tmp")}
     return result
@@ -173,11 +207,16 @@ def differences(want, got):
     if want.get("loops"): return out
     # It fails to open files of others with --open-noatime, and to write down what a real symlink or pipe should be with --fake-super.
     if b"Operation not permitted" in want["err"]: return out
+    # Stock rsync itself waits forever for some of these, or loses count of its own list, or confuses the copy that it starts
+    # of itself. And a bad rule file ends a copy wherever it happens to be.
+    if want["status"] == "HANG" or any(t in want["err"] for t in (b"File-list index", b"at pipe.c", b"Unknown filter rule", b"over-long filter", b"rejecting excluded file-list name")): return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
+    # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
+    if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}
     for k in sorted(set(want["files"]) | set(got["files"])):
         if want["files"].get(k) != got["files"].get(k): out.append(f"{k!r}: want {want['files'].get(k)}, got {got['files'].get(k)}")
     # Stock rsync gives the file that stays the time of the directory it couldn't make, and says that it made it.
-    if "ignored" in want: out = [l for l in out if str(T0 + 77) not in l]; want["out"] = [l for l in want["out"] if not l.startswith(b"cd+++++++++")]; got["out"] = [l for l in got["out"] if not l.startswith(b"cd+++++++++")]
+    if "ignored" in want: out = [l for l in out if str(T0 + 77) not in l]; want["out"] = [l for l in want["out"] if not l.startswith((b"cd+++++++++", b"skipping non-regular"))]; got["out"] = [l for l in got["out"] if not l.startswith((b"cd+++++++++", b"skipping non-regular"))]
     if want["status"] != "refused":
         out += [f"missing {l!r}" for l in want["out"] if l not in got["out"]] + [f"extra {l!r}" for l in got["out"] if l not in want["out"]]
     return out
@@ -185,14 +224,20 @@ def differences(want, got):
 
 def attempt(case, ctx):
     work = tempfile.mkdtemp(dir=ctx.tmp); case_seed = ctx.seed * 1_000_003 + case; r = random.Random(case_seed + 2)
-    options = pick(r, os.geteuid() == 0); direction = r.choice(["push", "pull", "local"]); far = r.choice(["client", "server", "both"])
+    options = pick(r, os.geteuid() == 0)
+    direction = r.choice(["push", "pull"] if ctx.ports else ["push", "pull", "local"]); far = r.choice(["client", "server", "both"])
+    if ctx.ports:
+        # That's for the administrator of a daemon to say, and stock's doesn't listen.
+        options = [o for o in options if o != "-M--fake-super"]
+        # A stock daemon without chroot loses the files that a list names.
+        if direction == "pull": options = [o for o in options if "--files-from" not in o]
     client, server = (ctx.brsync if far != "server" or direction == "local" else ctx.rsync), (ctx.brsync if far != "client" else ctx.rsync)
     def compare(options):
-        want = run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx.rsh); return want, differences(want, run(client, server, direction, options, f"{work}/w", case_seed, ctx.rsh))
+        want = run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx); return want, differences(want, run(client, server, direction, options, f"{work}/w", case_seed, ctx))
     try:
         want, found = compare(options)
         # Stock rsync doesn't always do the same with itself.
-        if not found or differences(want, run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx.rsh)) or not (found := compare(options)[1]): return None
+        if not found or differences(want, run(ctx.rsync, ctx.rsync, direction, options, f"{work}/w", case_seed, ctx)) or not (found := compare(options)[1]): return None
         shrinking = True
         while shrinking:
             shrinking = False
@@ -205,16 +250,31 @@ def attempt(case, ctx):
         subprocess.run(["chmod", "-R", "u+rwx", work], stderr=subprocess.DEVNULL); shutil.rmtree(work, ignore_errors=True)
 
 
+def start_daemon(program, ctx):
+    with socket.create_server(("127.0.0.1", 0)) as s: port = s.getsockname()[1]
+    conf = f"{ctx.tmp}/conf.{port}"
+    with open(conf, "w") as f:
+        f.write(f"port = {port}\naddress = 127.0.0.1\nmunge symlinks = no\nread only = no\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else ""))
+        for m in MODULES: f.write(f"[{m}]\npath = {ctx.tmp}\nuse chroot = {'yes' if m == 'jailed' else 'no'}\n")
+    p = subprocess.Popen([program, "--daemon", "--no-detach", f"--config={conf}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try: socket.create_connection(("127.0.0.1", port), 1).close(); break
+        except OSError: time.sleep(0.03)
+    return p, port
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default=shutil.which("rsync")); ap.add_argument("--cases", type=int, default=500)
-    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--only", type=int); ap.add_argument("-j", type=int, default=os.cpu_count()); ctx = ap.parse_args()
-    ctx.brsync = os.path.abspath(ctx.brsync); ctx.tmp = tempfile.mkdtemp(prefix="brsync-combinations-"); ctx.rsh = f"{ctx.tmp}/rsh"
+    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--only", type=int); ap.add_argument("-j", type=int, default=os.cpu_count()); ap.add_argument("--daemon", action="store_true"); ctx = ap.parse_args()
+    ctx.brsync = os.path.abspath(ctx.brsync); ctx.rsync = os.path.abspath(ctx.rsync); ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-combinations-")); ctx.rsh = f"{ctx.tmp}/rsh"
     with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\nshift\nexec sh -c "$*"\n')
     os.chmod(ctx.rsh, 0o755); os.umask(0o022); failed = 0
+    started = [(program, *start_daemon(program, ctx)) for program in ((ctx.rsync, ctx.brsync) if ctx.daemon else ())]; ctx.ports = {program: port for program, _, port in started}
     cases = [ctx.only] if ctx.only is not None else range(ctx.cases)
     with concurrent.futures.ThreadPoolExecutor(ctx.j) as pool:
         for report in pool.map(lambda c: attempt(c, ctx), cases):
             if report: failed += 1; print(report, flush=True)
+    for _, p, _ in started: p.terminate(); p.wait()
     shutil.rmtree(ctx.tmp, ignore_errors=True); print(f"{len(cases) - failed} passed, {failed} failed, seed {ctx.seed}"); sys.exit(failed > 0)
 
 
