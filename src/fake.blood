@@ -1,5 +1,6 @@
 /// `--fake-super`: what only root may give a file is written down in an attribute of it instead.
-/// Symlinks, devices, pipes and sockets are kept as plain files that say what they stand for.
+/// Devices, pipes and sockets are kept as plain files that say what they stand for, and so are
+/// symlinks where the system gives those no attributes.
 namespace brsync
 
 /// Where stock rsync keeps it too. A Mac has no `user.` before its attributes.
@@ -13,6 +14,11 @@ pub fn real_mode(mode: u32) -> u32 {
 /// What the open file `fd`, really `m`, stands for.
 pub fn apparent(fd: i32, m: Meta) -> Meta needs { XattrSys } {
     let text: Vec<u8> = try { get_value(fd, stat_name())? } catch { std.os.Errno { .. } => return m }
+    described(text, m)
+}
+
+/// `m` with what a note says of it.
+priv fn described(text: [u8], m: Meta) -> Meta {
     // "100644 0,0 1234:55": the mode in octal, major and minor, owner and group.
     let n: Vec<u64> = []
     let digits: bool = false
@@ -23,8 +29,8 @@ pub fn apparent(fd: i32, m: Meta) -> Meta needs { XattrSys } {
     }
     if n.len() != 5 || n.find_index({ x => x > 0xffff_ffff }).is_some() { return m }
     let out: Meta = m
-    // Only what is really a directory can stand for one.
-    if is_dir(n[0].to_u32()) != is_dir(m.mode) { return m }
+    // Only what is really a directory can stand for one, and a symlink for nothing else.
+    if is_dir(n[0].to_u32()) != is_dir(m.mode) || (is_link(m.mode) && !is_link(n[0].to_u32())) { return m }
     out.mode = n[0].to_u32()
     out.rdev = make_dev(n[1].to_u32(), n[2].to_u32())
     out.uid = n[3].to_u32()
@@ -37,13 +43,34 @@ pub fn set_apparent(fd: i32, wanted: Meta) needs { std.os.Libc, Posix, XattrSys 
     let m = Meta.of_open(fd)?
     let mode: u32 = real_mode(wanted.mode)
     if m.mode != mode { set_open_mode(fd, mode)? }
-    let numbered: bool = is_device(wanted.mode)
     if wanted.mode == mode && wanted.uid == m.uid && wanted.gid == m.gid {
         // It may not have been there.
         return set_value(fd, stat_name(), .None) ?? ()
     }
-    let (major, minor) = if numbered { (dev_major(wanted.rdev), dev_minor(wanted.rdev)) } else { (0u32, 0u32) }
-    set_value(fd, stat_name(), .Some(std.bytes.of_str("${octal(wanted.mode)} $major,$minor ${wanted.uid}:${wanted.gid}")))?
+    set_value(fd, stat_name(), .Some(note_of(wanted)))?
+}
+
+priv fn note_of(m: Meta) -> Vec<u8> {
+    let (major, minor) = if is_device(m.mode) { (dev_major(m.rdev), dev_minor(m.rdev)) } else { (0u32, 0u32) }
+    std.bytes.of_str("${octal(m.mode)} $major,$minor ${m.uid}:${m.gid}")
+}
+
+/// Gives the symlink `name` what it can have, and writes down the rest on it.
+pub fn set_apparent_link(dir: std.os.BorrowedDirFd, name: [u8], bits: Option<u32>, uid: Option<u32>, gid: Option<u32>) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
+    let real: Meta = Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    let now: Meta = apparent_link(dir, name, real)
+    let wanted: Meta = Meta { mode: S_IFLNK | ((bits ?? now.mode) & 0o7777), uid: uid ?? now.uid, gid: gid ?? now.gid, ..real }
+    if real.mode != wanted.mode & ~0o7000 { set_mode(dir, name, wanted.mode & 0o777)? }
+    with_holder(dir, name, S_IFLNK) { h =>
+        if wanted.mode & 0o7000 == 0 && wanted.uid == real.uid && wanted.gid == real.gid { h.set(stat_name(), .None) ?? () } else { h.set(stat_name(), .Some(note_of(wanted)))? }
+    }?
+}
+
+/// What the symlink `name`, really `m`, stands for.
+priv fn apparent_link(dir: std.os.BorrowedDirFd, name: [u8], m: Meta) -> Meta needs { std.os.Libc, XattrSys } {
+    let text: Vec<u8> = []
+    try { with_holder(dir, name, S_IFLNK) { h => text = h.get(stat_name())? }? } catch { std.os.Errno { .. } => return m }
+    described(text, m)
 }
 
 priv fn octal(x: u32) -> str {
@@ -68,6 +95,7 @@ pub fn Tree.stat_as(mut t: Tree, path: [u8], fake: bool) -> Option<Meta> needs {
     let found: Option<Meta> = t.stat(path)?
     if !fake { return found }
     let .Some(m) = found else { return .None }
+    if is_link(m.mode) && links_have_attributes() { return .Some(apparent_link(t.parent(path)?, leaf_of(path), m)) }
     if !is_reg(m.mode) && !is_dir(m.mode) { return found }
     let fd: std.os.Fd = try { open_to_look(mut t, path)? } catch { std.os.Errno { .. } => return found }
     defer std.os.close(move fd) ?? ()

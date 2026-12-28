@@ -1080,6 +1080,24 @@ def with_births(s, d):
     write(f"{s}/fine"); os.utime(f"{s}/fine", ns=((T0 + 1) * 10**9 + 123456789,) * 2); os.link(f"{s}/big", f"{s}/big2")
     write(f"{s}/later", mtime=T0 - 9); write(f"{d}/later", mtime=T0 - 9); shutil.copy2(f"{s}/a.txt", f"{d}/a.txt"); born(f"{d}/a.txt", T0 - 5000); write(f"{d}/sub.x/dot", "dot\n"); write(f"{d}/big", "old", T0 - 7)
 
+# The stock rsync of this run.
+REFERENCE = []
+
+def links_with_modes(s, d):
+    basic(s)
+    for n, m in (("one", 0o700), ("two", 0o4711), ("three", 0o644)): os.symlink("a.txt", f"{s}/{n}"); os.chmod(f"{s}/{n}", m, follow_symlinks=False); os.utime(f"{s}/{n}", (T0, T0), follow_symlinks=False)
+    os.makedirs(d, exist_ok=True); os.symlink("a.txt", f"{d}/one"); os.symlink("other", f"{d}/two")
+    for n in ("one", "two"): os.utime(f"{d}/{n}", (T0 + 9, T0 + 9), follow_symlinks=False)
+
+# A Mac's symlinks have permissions of their own, and attributes that anybody can write.
+for number, options in enumerate(("-a", "-rlt", "-a --chmod=D711,F600", "-a -M--fake-super --chown=7:8", "-a -M--fake-super", "-a -M--fake-super --groupmap=*:9")):
+    scenario(options, macos=True, xattrs=True)(type(links_with_modes)(links_with_modes.__code__, globals(), f"links_with_modes_{number}"))
+
+@scenario("-a --fake-super -M--fake-super", macos=True, xattrs=True)
+def links_faked_already(s, d):
+    links_with_modes(s, d); subprocess.run([REFERENCE[0], "-a", "--fake-super", "--chown=7:8", f"{s}/", f"{s}/kept/"], check=True); settle(f"{s}/kept")
+links_faked_already.sources = lambda s: [f"{s}/kept/"]
+
 CRTIMES = dict(births=True, macos=True)
 
 @scenario("-aN", **CRTIMES)
@@ -1453,7 +1471,11 @@ def snapshot(root, opts):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
                 if st.st_nlink > 1: rec.append(("links", inodes.setdefault(st.st_ino, os.path.relpath(p, os.fsencode(root)))))
-            if opts.get("xattrs"): rec.append(tuple((n, os.getxattr(p, n, follow_symlinks=False)) if n.startswith("user.rsync.%") else (n, hashlib.md5(os.getxattr(p, n, follow_symlinks=False)).hexdigest()) for n in sorted(os.listxattr(p, follow_symlinks=False))))
+            if opts.get("xattrs") and sys.platform == "darwin" and not stat.S_ISFIFO(st.st_mode):
+                # Python doesn't reach them here. The system adds its own to what a program creates.
+                names = subprocess.run(["/usr/bin/xattr", "-s", p], stdout=subprocess.PIPE).stdout.decode().splitlines()
+                rec.append(tuple((n, subprocess.run(["/usr/bin/xattr", "-s", "-p", n, p], stdout=subprocess.PIPE).stdout) for n in sorted(names) if n != "com.apple.provenance"))
+            elif opts.get("xattrs") and sys.platform == "linux": rec.append(tuple((n, os.getxattr(p, n, follow_symlinks=False)) if n.startswith("user.rsync.%") else (n, hashlib.md5(os.getxattr(p, n, follow_symlinks=False)).hexdigest()) for n in sorted(os.listxattr(p, follow_symlinks=False))))
             if stat.S_ISLNK(st.st_mode): rec.append(os.readlink(p))
             if kind in (stat.S_IFCHR, stat.S_IFBLK): rec.append(st.st_rdev)
             out[os.path.relpath(p, os.fsencode(root))] = tuple(rec)
@@ -2197,6 +2219,8 @@ OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
+OPENRSYNC_DIFFERS.update({"copy_links_by_checksum": "takes the checksum of the symlink"})
+OPENRSYNC_DIFFERS.update({s["name"]: "has no --fake-super, and leaves the permissions of symlinks" for s in SCENARIOS if s["name"].startswith("links_")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("secluded_args", "secluded_options", "secluded_wildcards", "old_args", "files_from_there", "files_from_there_flat", "files_from_there_secluded")})
 OPENRSYNC_DIFFERS.update({s["name"]: "speaks protocol 29, which has none" for s in SCENARIOS if s["name"].startswith("crtimes")})
@@ -2210,7 +2234,7 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default="rsync"); ap.add_argument("-k", default="")
     ap.add_argument("--protocols", default="27,28,29,30,31,32,33"); ap.add_argument("-v", action="store_true")
     ctx = ap.parse_args(); ours = os.path.abspath(ctx.brsync); ref = os.path.abspath(shutil.which(ctx.rsync))
-    ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-interop."))
+    REFERENCE.append(ref); ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-interop."))
     ctx.rsh = os.path.join(ctx.tmp, "rsh")
     with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\n[ "$1" = -l ] && shift 2\nshift\nexec sh -c "$*"\n')
     os.chmod(ctx.rsh, 0o755); os.umask(0o022)

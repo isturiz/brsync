@@ -709,7 +709,7 @@ priv fn Receiver.with_file<R>(r: Receiver, mut tree: Tree, path: [u8], i: u64, u
     let mode: u32 = r.list[i].mode
     if is_dir(mode) { return with_holder(tree.dir(path)?, b".", mode, use)? }
     // What stands for something else is a plain file.
-    with_holder(tree.parent(path)?, leaf_of(path), if r.fake { S_IFREG } else { mode }, use)?
+    with_holder(tree.parent(path)?, leaf_of(path), if r.fake && !(is_link(mode) && links_have_attributes()) { S_IFREG } else { mode }, use)?
 }
 
 /// Gives what's in place the attributes of its entry.
@@ -755,7 +755,7 @@ priv fn Receiver.differences(r: Receiver, o: Options, e: Entry, m: Meta) -> u32 
     if is_reg(e.mode) && e.size != m.size { flags = flags | ITEM_SIZE }
     if keeps_time(o, e.mode) && !same_mtime(o, e, m) { flags = flags | ITEM_TIME }
     let decides: bool = o.perms || !o.own_chmod.is_empty()
-    if decides && !is_link(e.mode) && (r.final_mode(o, e, .Some(m)) ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
+    if decides && (!is_link(e.mode) || links_have_attributes()) && (r.final_mode(o, e, .Some(m)) ^ m.mode) & 0o7777 != 0 { flags = flags | ITEM_PERMS }
     if !decides && o.executability && is_reg(e.mode) && (e.mode & 0o111 == 0) != (m.mode & 0o111 == 0) { flags = flags | ITEM_PERMS }
     if o.owner && r.root && e.uid != m.uid { flags = flags | ITEM_OWNER }
     if o.group && e.gid != m.gid && r.may_give(e.gid) { flags = flags | ITEM_GROUP }
@@ -948,7 +948,10 @@ priv fn Receiver.set_lists(r: Receiver, mut tree: Tree, path: [u8], i: u64, bits
 priv fn Receiver.dress(r: Receiver, dir: std.os.BorrowedDirFd, leaf: [u8], e: Entry, flags: u32, bits: Option<u32>) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
     if r.fake {
         if flags & (ITEM_OWNER | ITEM_GROUP) == 0 && bits.is_none() { return }
-        return change_apparent(dir, leaf, bits, if flags & ITEM_OWNER != 0 { .Some(e.uid) } else { .None }, if flags & ITEM_GROUP != 0 { .Some(e.gid) } else { .None })?
+        let uid: Option<u32> = if flags & ITEM_OWNER != 0 { .Some(e.uid) } else { .None }
+        let gid: Option<u32> = if flags & ITEM_GROUP != 0 { .Some(e.gid) } else { .None }
+        if is_link(e.mode) && links_have_attributes() { return set_apparent_link(dir, leaf, bits, uid, gid)? }
+        return change_apparent(dir, leaf, bits, uid, gid)?
     }
     change_owner(dir, leaf, e, flags)?
     if bits is .Some(mode) { set_mode(dir, leaf, mode)? }
@@ -961,7 +964,7 @@ priv fn Receiver.set_attributes(r: Receiver, o: Options, dir: std.os.BorrowedDir
 {
     let e: Entry = r.list[i]
     let perms: bool = flags & ITEM_PERMS != 0
-    if flags & (ITEM_OWNER | ITEM_GROUP) != 0 && o.perms && !is_link(e.mode) { perms = true }
+    if flags & (ITEM_OWNER | ITEM_GROUP) != 0 && o.perms && (!is_link(e.mode) || links_have_attributes()) { perms = true }
     let mode: u32 = e.mode
     if perms && (!o.perms || !o.own_chmod.is_empty()) {
         // Only --executability gets here: what it gives depends on what there is.
@@ -1082,7 +1085,7 @@ priv fn Receiver.place_special(
         let dir = tree.parent(path)?
         let owner: u32 = let_owner(r, o, e)
         let flags: u32 = owner | (if keeps_time(o, e.mode) { ITEM_TIME } else { 0 })
-        if r.fake {
+        if r.fake && !(is_link(e.mode) && links_have_attributes()) {
             let bits: u32 = r.final_mode(o, e, there)
             make_stand_in(dir, temp, Meta {
                 mode: (e.mode & S_IFMT) | bits, size: 0, mtime: 0, nsec: 0, dev: 0, ino: 0, nlink: 1, rdev: make_dev(e.major, e.minor),
@@ -1091,7 +1094,10 @@ priv fn Receiver.place_special(
             flags = flags & ITEM_TIME
         } else {
             if is_link(e.mode) { make_link(dir, temp, e.target)? } else { make_node(dir, temp, e.mode, make_dev(e.major, e.minor))? }
-            if !is_link(e.mode) { set_mode(dir, temp, r.final_mode(o, e, there))? }
+            if !is_link(e.mode) || links_have_attributes() {
+                let bits: u32 = r.final_mode(o, e, there)
+                if r.fake { set_apparent_link(dir, temp, .Some(bits), .None, .None)? } else { set_mode(dir, temp, bits)? }
+            }
         }
         r.set_attributes(o, dir, temp, i, flags)?
         // Before it has its name: until then the mode says more than the lists allow.
