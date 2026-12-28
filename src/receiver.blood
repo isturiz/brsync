@@ -2315,7 +2315,9 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
 
 priv fn Receiver.delete_everywhere(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree) needs { std.os.Libc, Posix } fails { Fault } {
     for i in 0..r.list.len() {
-        if is_dir(r.list[i].mode) && r.list[i].content && !r.list[i].skipped { r.delete_in(mut c, o, mut tree, i)? }
+        if !is_dir(r.list[i].mode) || !r.list[i].content || r.list[i].skipped { continue }
+        if r.list[i].top && c.debug.del > 0 { c.inform("deleting in ${shown(r.list[i].name)}")? }
+        r.delete_in(mut c, o, mut tree, i)?
     }
 }
 

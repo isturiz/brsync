@@ -1741,6 +1741,12 @@ for number, tail in enumerate(("./a", "././a", "./././a", "././a/f", "./a/", "a/
     for name, options in (("", "-aR"), ("_ruled", "-aR --exclude=*"), ("_some", "-aR --include=a/ --include=f --exclude=*")):
         setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s, tail=tail: [f"{s}/{tail}"]; setup.__name__ = f"dotted_path{name}_{number}"; scenario(options, push_only=name != "")(setup)
 
+def several_tops(s, d): write(f"{s}/a/f"); write(f"{s}/b/c/f"); write(f"{d}/a/gone"); write(f"{d}/b/c/gone"); write(f"{d}/b/gone")
+for when in ("during", "before", "after", "delay"):
+    for name, options in (("told", "-a -vv"), ("asked", "-a --debug=del -M--debug=del"), ("dry", "-an -vv"), ("shallow", "-dlt -vv"), ("relative", "-aR -vv")):
+        for number, sources in enumerate((("",), ("a", "b"), ("a/", "b"), ("b/c",))):
+            setup = lambda s, d: several_tops(s, d); setup.sources = lambda s, sources=sources: [f"{s}/{x}" for x in sources]; setup.__name__ = f"tops_{when}_{name}_{number}"; told(f"{options} --delete-{when}", push_only=number > 0 or name == "relative")(setup)
+
 def without_referent(s, d): write(f"{s}/a/f"); write(f"{s}/b/f"); os.symlink("nowhere", f"{s}/a/bad")
 for name, options in (("during", "-aL --delete"), ("before", "-aL --delete-before"), ("after", "-aL --delete-after"), ("ignored", "-aL --delete --ignore-errors")):
     for there in (False, True):
@@ -2661,7 +2667,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "without_referent", "backup_of_links", "nearly_as_old"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})

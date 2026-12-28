@@ -157,6 +157,8 @@ def pick(r, root):
     if {"-y", "-yy"} & set(words): options = [o for o in options if "--inplace" not in o]
     # Whether a directory of a list counts as named or as being on the way isn't clear then.
     if any(o.startswith("--files-from") for o in options): options = [o.replace("-R --no-implied-dirs", "-R") for o in options]
+    # The rules of a directory stay on for the next names of the list, in some orders.
+    if any(o.startswith("--files-from") for o in options): options = [o for o in options if ".rules" not in o and not {"-F", "-FF"} & set(o.split())]
     # Reading a file to compare it changes its access time.
     if "-U" in words or "-UU" in words: options = [o for o in options if "-c" not in o.split() and "-uc" not in o.split()]
     # With -U and --link-dest, stock rsync changes the mode of the older copy.
