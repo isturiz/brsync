@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, functools, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import argparse, functools, glob, hashlib, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -374,6 +374,37 @@ def xattrs_change(s, d):
 @scenario("-aXH", protocols=(30, 31), linux=True, xattrs=True, itemize=False)
 def xattrs_and_links(s, d): tagged(s, d); os.link(f"{s}/long", f"{s}/long2"); os.link(f"{s}/none", f"{s}/z")
 
+def nodes(d, devices=True):
+    os.makedirs(d, exist_ok=True); os.mkfifo(f"{d}/pipe"); os.symlink("pipe", f"{d}/link"); write(f"{d}/file", "f")
+    with socket.socket(socket.AF_UNIX) as s:
+        here = os.getcwd(); os.chdir(d); s.bind("socket"); os.chdir(here)
+    if os.geteuid() == 0 and devices: os.mknod(f"{d}/null", 0o20644, os.makedev(1, 3))
+    for n in ("pipe", "socket", "null"): os.path.exists(f"{d}/{n}") and os.utime(f"{d}/{n}", (T0, T0))
+    return [n for n in ("pipe", "link", "socket", "null", "file") if os.path.lexists(f"{d}/{n}")]
+
+def trust(path, **values):
+    for k, v in values.items(): os.setxattr(path, f"trusted.{k}", v, follow_symlinks=False)
+
+def tagged_nodes(s, d):
+    for n in nodes(s): trust(f"{s}/{n}", one=b"1", long=n.encode() * 100)
+
+@scenario("-aX", protocols=(30, 31), xattrs=True, trusted=True)
+def xattrs_of_nodes(s, d): tagged_nodes(s, d)
+
+@scenario("-aX", xattrs=True, trusted=True)
+def xattrs_of_nodes_change(s, d):
+    tagged_nodes(s, d)
+    for n in nodes(d): trust(f"{d}/{n}", one=b"other", extra=b"x")
+    os.unlink(f"{d}/link"); os.symlink("elsewhere", f"{d}/link")
+
+@scenario("-aXH", xattrs=True, trusted=True)
+def xattrs_of_linked_nodes(s, d):
+    tagged_nodes(s, d)
+    for n in ("pipe", "link"): os.link(f"{s}/{n}", f"{s}/{n}2", follow_symlinks=False)
+
+@scenario("-aXx --delete", xattrs=True, trusted=True)
+def xattrs_of_nodes_again(s, d): tagged_nodes(s, d); subprocess.run(["cp", "-a", f"{s}/.", d], check=True)
+
 @scenario("-aX -n", linux=True, xattrs=True)
 def xattrs_dry_run(s, d): tagged(s, d)
 
@@ -387,6 +418,19 @@ def acl(path, *entries, default=False):
     os.setxattr(path, "system.posix_acl_default" if default else "system.posix_acl_access", raw)
 
 U, USER, G, GROUP, MASK, O, NOID = 1, 2, 4, 8, 16, 32, 0xffffffff
+
+def listed_nodes(d, user=77):
+    for n in nodes(d):
+        if n != "link": acl(f"{d}/{n}", (U, 6, NOID), (USER, 7, user), (G, 4, NOID), (MASK, 7, NOID), (O, 0, NOID))
+
+@scenario("-aA", protocols=(30, 31), linux=True, xattrs=True)
+def acls_of_nodes(s, d): listed_nodes(s)
+
+@scenario("-aA", linux=True, xattrs=True)
+def acls_of_nodes_change(s, d): listed_nodes(s); listed_nodes(d, 88)
+
+@scenario("-aA", linux=True, xattrs=True)
+def acls_of_nodes_gone(s, d): nodes(s); listed_nodes(d)
 
 def guarded(s, d):
     for n in ("a", "same", "plain", "group", "tight"): write(f"{s}/{n}", n)
@@ -1054,6 +1098,24 @@ def crtimes_dry(s, d): with_births(s, d)
 def crtimes_without_support(s, d): basic(s)
 
 
+# ---- the environment
+
+def with_lists(name, value, args):
+    def setup(s, d): zipped(s, d)
+    setup.__name__ = f"env_{name}_" + (re.sub("[^a-z0-9]+", "_", value) or "empty")
+    scenario(args, told=True, env={f"RSYNC_{name.upper()}_LIST": value})(setup)
+
+for value in ("md5", "sha1 xxh3", "nosuch md5", "nosuch", "md5 & sha1", "& md5", "none", " "): with_lists("checksum", value, "-a --debug=nstr --no-whole-file")
+for value in ("zlib", "lz4 zstd", "nosuch", "zlib & zstd", "none"): with_lists("compress", value, "-az --debug=nstr")
+with_lists("checksum", "md5", "-a --checksum-choice=md5")
+
+@scenario("-a --partial --delete", env=dict(RSYNC_PARTIAL_DIR=".kept"))
+def env_partial_dir(s, d): delta(s, d); write(f"{d}/gone/.kept/x"); write(f"{d}/.kept/x")
+
+@scenario("-a --delete", env=dict(RSYNC_PARTIAL_DIR=".kept"))
+def env_partial_dir_unused(s, d): env_partial_dir(s, d)
+
+
 # ---- what is told: these compare everything that's printed
 
 def told(args, **kw): return scenario(args, told=True, **kw)
@@ -1324,7 +1386,7 @@ def snapshot(root, opts):
                 h = hashlib.md5(open(p, "rb").read() if os.access(p, os.R_OK) else b"?").hexdigest()
                 rec += [st.st_size, h]
                 if st.st_nlink > 1: rec.append(("links", inodes.setdefault(st.st_ino, os.path.relpath(p, os.fsencode(root)))))
-            if opts.get("xattrs") and not stat.S_ISLNK(st.st_mode): rec.append(tuple((n, os.getxattr(p, n)) if n.startswith("user.rsync.%") else (n, hashlib.md5(os.getxattr(p, n)).hexdigest()) for n in sorted(os.listxattr(p))))
+            if opts.get("xattrs"): rec.append(tuple((n, os.getxattr(p, n, follow_symlinks=False)) if n.startswith("user.rsync.%") else (n, hashlib.md5(os.getxattr(p, n, follow_symlinks=False)).hexdigest()) for n in sorted(os.listxattr(p, follow_symlinks=False))))
             if stat.S_ISLNK(st.st_mode): rec.append(os.readlink(p))
             if kind in (stat.S_IFCHR, stat.S_IFBLK): rec.append(st.st_rdev)
             out[os.path.relpath(p, os.fsencode(root))] = tuple(rec)
@@ -1367,7 +1429,7 @@ def run(sc, client, server, direction, protocol, ctx, itemize, url=None):
         with open(f"{ctx.tmp}/names", "w") as f: f.write(sc["files_from"])
     argv = [client] + [a.replace("NAMES", f"{ctx.tmp}/names").replace("{W}", work) for a in sc["args"]] + (["-i"] if itemize and not sc.get("told") else []) + ([f"--protocol={protocol}"] if protocol else []) + remote + sources + [target]
     try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60, env=dict(os.environ, **sc.get("env", {})))
         status, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
         status, out, err = "HANG", e.stdout or b"", e.stderr or b""
@@ -1479,6 +1541,35 @@ def start_daemon(program, port, ctx):
     raise SystemExit(f"{program} --daemon doesn't answer")
 
 
+def http_proxy(answer, port):
+    """A proxy for one connection, which leads to a daemon here wherever it's asked to go."""
+    srv = socket.create_server(("127.0.0.1", 0)); seen = []
+    def pump(a, b):
+        try:
+            while data := a.recv(65536): b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError: pass
+    def serve():
+        with srv, srv.accept()[0] as c:
+            asked = b""
+            while not asked.endswith(b"\r\n\r\n") and (data := c.recv(1)): asked += data
+            seen.append(asked); c.sendall(f"HTTP/1.0 {answer}\r\nVia: us\r\n\r\n".encode())
+            if answer[0] != "2": return
+            with socket.create_connection(("127.0.0.1", port)) as d:
+                t = threading.Thread(target=pump, args=(d, c), daemon=True); t.start(); pump(c, d); t.join(20)
+    threading.Thread(target=serve, daemon=True).start()
+    return srv.getsockname()[1], seen
+
+
+@functools.cache
+def may_trust(tmp):
+    """Whether this is root with all its powers. A container's usually isn't."""
+    if sys.platform != "linux": return False
+    with tempfile.TemporaryDirectory(dir=tmp) as d:
+        try: os.setxattr(d, "trusted.x", b""); return True
+        except OSError: return False
+
+
 def daemon_checks(ours, ref, ctx):
     """The same scenarios through rsync://, then what a daemon has to refuse."""
     with open(f"{ctx.tmp}/secrets", "w") as f: f.write("ann:wrong\nbob:tiger\n")
@@ -1505,8 +1596,8 @@ def daemon_checks(ours, ref, ctx):
         w = f"{ctx.tmp}/w"; shutil.rmtree(w, ignore_errors=True); os.makedirs(f"{w}/dir"); write(f"{w}/f", "f"); write(f"{ctx.tmp}/out/secret", "s")
         os.symlink(f"{ctx.tmp}/out", f"{w}/escape")
         write(f"{ctx.tmp}/early", "hello\nworld"); write(f"{ctx.tmp}/early-big", "x" * 5121)
-        def go(program, *args, password="tiger", stdin=None):
-            p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=20, env=dict(os.environ, RSYNC_PASSWORD=password))
+        def go(program, *args, password="tiger", stdin=None, **more):
+            p = subprocess.run([program, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=20, env=dict(os.environ, RSYNC_PASSWORD=password, **more))
             return p.returncode, p.stdout
         for client in (ours, ref):
             for server in (ours, ref):
@@ -1519,6 +1610,18 @@ def daemon_checks(ours, ref, ctx):
                 if os.geteuid() == 0:
                     code, out = go(client, "-a", f"{w}/f", f"{url}/dropped/root-only"); check(f"root becomes nobody {who}", code != 0 and not os.path.exists(f"{w}/root-only"), (code, out))
                 code, out = go(client, f"{url}/"); check(f"module list {who}", code == 0 and b"locked" in out and b"open" in out, (code, out))
+                conf = f"{ctx.tmp}/conf.{ports[server]}"; far = [f"--rsync-path={server} --config={conf}", "-e", ctx.rsh]
+                for name, args, expected in (("by a shell", [*far, "h::open/f"], 0), ("by a shell, as a user", [*far, "bob@h::locked/f"], 0), ("by a shell with its own user", [far[0], "-e", f"{ctx.rsh} -l ann", "bob@h::locked/f"], 0),
+                                             ("by a shell as an address", [*far, "rsync://bob@h:77/locked/f"], 0), ("by a shell, unknown", [*far, "h::nothing/f"], 5)):
+                    code, out = go(client, "-a", *args, f"{ctx.tmp}/got"); check(f"{name} {who}", code == expected, (code, out))
+                code, out = go(client, *far, "h::"); check(f"module list by a shell {who}", code == 0 and b"locked" in out, (code, out))
+                for how, command in (("a server", f"exec {server} --server --daemon --config={conf} ."), ("a daemon", f"test %H = far.example -a %% = % && exec {server} --config={conf} --daemon")):
+                    code, out = go(client, "-a", "bob@far.example::locked/f", f"{ctx.tmp}/got", RSYNC_CONNECT_PROG=command); check(f"by a program that is {how} {who}", code == 0, (code, out))
+                for answer, spec, expected in (("200 OK", "ann:se:cret@127.0.0.1", 0), ("200 OK", "127.0.0.1", 0), ("403 Forbidden", "127.0.0.1", 10)):
+                    port, seen = http_proxy(answer, ports[server]); code, out = go(client, "-a", "rsync://bob@far.example:8999/locked/f", f"{ctx.tmp}/got", RSYNC_PROXY=f"{spec}:{port}")
+                    asked = b"CONNECT far.example:8999 HTTP/1.0\r\n" + (b"Proxy-Authorization: Basic YW5uOnNlOmNyZXQ=\r\n" if "@" in spec else b"") + b"\r\n"
+                    check(f"by a proxy that says {answer} {who}", code == expected and seen == [asked], (code, out, seen))
+                code, out = go(client, "-a", f"{url}/open/f", f"{ctx.tmp}/got", RSYNC_PROXY="127.0.0.1"); check(f"proxy without port {who}", code == 10, (code, out))
                 code, out = go(client, f"{url}/nothing/"); check(f"unknown module {who}", code == 5, (code, out))
                 code, out = go(client, f"{url}/open/"); check(f"file list {who}", code == 0 and b" dir" in out and b" f" in out, (code, out))
                 for option, expected in (("-4", 0), ("-6", 10), ("--sockopts=SO_KEEPALIVE,SO_SNDBUF=65536,TCP_NODELAY=1", 0), ("--contimeout=5", 0), (f"--early-input={ctx.tmp}/early", 0), (f"--early-input={ctx.tmp}/early-big", 5), (f"--early-input={ctx.tmp}/none", 5)):
@@ -1710,6 +1813,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
@@ -1738,6 +1842,7 @@ def main():
     passed = failed = 0; start = time.time()
     for sc in SCENARIOS:
         if ctx.k not in sc["name"] or (sc.get("root") and os.geteuid() != 0): continue
+        if sc.get("trusted") and not may_trust(ctx.tmp): continue
         if sc.get("linux") and sys.platform != "linux" or sc.get("macos") and sys.platform != "darwin": continue
         if not stock and sc["name"] in OPENRSYNC_DIFFERS: continue
         asked = [int(p) for p in ctx.protocols.split(",") if int(p) <= newest and int(p) not in (32,) * (newest > 32)]

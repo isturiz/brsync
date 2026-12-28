@@ -4,7 +4,8 @@ set -e
 cd "$(dirname "$0")/.."
 docker build -q -t brsync-dev -f tests/Dockerfile tests >/dev/null
 docker volume create brsync-cache >/dev/null
-exec docker run --rm -v "$PWD:/src:ro" -v brsync-cache:/root/.cache brsync-dev sh -c '
+# The power is for attributes that only root may set, which containers usually lack.
+exec docker run --rm --cap-add SYS_ADMIN -v "$PWD:/src:ro" -v brsync-cache:/root/.cache brsync-dev sh -c '
     set -e
     cp -r /src/src /src/tests /src/package.blood /work/
     blood test >&2

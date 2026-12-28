@@ -23,6 +23,6 @@ test "a plain file stands for what only root could make" {
         change_apparent(t.root_dir(), b"plain", .Some(0o640), .Some(there.uid), .Some(there.gid))?
         let fd: std.os.Fd = t.root_dir().open_at_bytes(b"plain", O_RDONLY, 0)?
         defer std.os.close(move fd) ?? ()
-        for x in read_xattrs(fd.borrow().raw_fd(), Reach { root: true, all: true })? { assert !starts_with(x.name, b"user.rsync.") }
+        for x in read_xattrs(Holder.open(fd.borrow().raw_fd()), Reach { root: true, all: true })? { assert !starts_with(x.name, b"user.rsync.") }
     }
 }

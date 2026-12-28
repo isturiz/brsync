@@ -153,7 +153,7 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
         pieces: [Piece { from: 0, to: count, dir: .None, left: 0, opened: false }], piece: 0, at: 0, finished: 0, all_here: !c.recurses,
         dir_list, retried: std.Set.new(), lost: std.Set.new(),
         list, extras: move extras, seeding, tokens: TokenReader.new(seeding.zip), mask: current_umask(), root: o.super_user ?? (o.fake_super || Posix.geteuid() == 0), fake: o.fakes(), reach: o.reach(o.super_user ?? (Posix.geteuid() == 0)), unhindered: Posix.geteuid() == 0, groups: my_groups(),
-        rename_to: .None, fresh: false, nowhere: false, whole_file: o.whole_file ?? local, asked: Vec.new(), redo: Vec.new(),
+        rename_to: .None, fresh: false, nowhere: false, whole_file: seeding.kind is .Off || (o.whole_file ?? local), asked: Vec.new(), redo: Vec.new(),
         leaders: Map.new(), groups_of: Map.new(), ready: std.Set.new(), late_links: Vec.new(), linkable: false, dirs: Vec.new(),
         names, blocked: Vec.new(), filter: std.mem.replace(mut o.filter, Filter.new()), backup_root: Vec.new(), basis_of: Map.new(),
         alternatives: 0, partial_tree: .None, temp_tree: .None, delayed: Vec.new(), again: false,
@@ -663,10 +663,9 @@ priv fn Receiver.settle_batch(mut r: Receiver, mut c: Conn, mut totals: Totals) 
 /// Compares the extended attributes of what's at `path` with those of entry `i`. `.Some` when they
 /// differ, with the values to ask for.
 priv fn Receiver.xattr_change(mut r: Receiver, o: Options, mut tree: Tree, path: [u8], i: u64, exists: bool) -> Option<Vec<u64>> needs { std.os.Libc, XattrSys } {
-    let mode: u32 = r.list[i].mode
-    if !o.xattrs || !(is_reg(mode) || is_dir(mode) || r.fake) { return .None }
+    if !o.xattrs { return .None }
     let there: Vec<Xattr> = if !exists { Vec.new() } else {
-        try { with_file(mut tree, path, is_dir(mode)) { fd => read_xattrs(fd, r.reach)? }? } catch { std.os.Errno { .. } => Vec.new<Xattr>() }
+        try { r.with_file(mut tree, path, i) { h => read_xattrs(h, r.reach)? }? } catch { std.os.Errno { .. } => Vec.new<Xattr>() }
     }
     let at: u64 = r.list[i].xattrs ?? 0
     r.extras.xattrs.missing(at, there, r.reach)
@@ -681,8 +680,11 @@ priv fn Receiver.wanted_acls(r: Receiver, i: u64) -> AclPair {
 /// `ITEM_ACL` when what's at `path` has other access lists than entry `i`.
 priv fn Receiver.acl_change(r: Receiver, o: Options, mut tree: Tree, path: [u8], i: u64) -> u32 needs { std.os.Libc, XattrSys } {
     let mode: u32 = r.list[i].mode
-    if !o.acls || !(is_reg(mode) || is_dir(mode)) { return 0 }
-    let there: AclPair = try { with_file(mut tree, path, is_dir(mode)) { fd => read_acls(fd, if r.fake { apparent(fd, Meta.of_open(fd)?).mode } else { Meta.of_open(fd)?.mode }, r.fake)? }? } catch { std.os.Errno { .. } => return 0 }
+    if !o.acls || is_link(mode) { return 0 }
+    let there: AclPair = try {
+        let now: Meta = tree.stat_as(path, r.fake)? ?? return 0
+        r.with_file(mut tree, path, i) { h => read_acls(h, now.mode, r.fake)? }?
+    } catch { std.os.Errno { .. } => return 0 }
     if there == r.wanted_acls(i) { 0 } else { ITEM_ACL }
 }
 
@@ -693,29 +695,30 @@ priv fn Receiver.all_differences(r: Receiver, o: Options, mut tree: Tree, path: 
     if r.acl_change(o, mut tree, path, i) == 0 { flags } else { (flags & ~ITEM_PERMS) | ITEM_ACL }
 }
 
-/// Opens the file or directory at `path` for `use`. A directory is reached as one: with -K it may
-/// be a symlink, and it's what the symlink leads to that counts.
-priv fn with_file<R>(mut tree: Tree, path: [u8], dir: bool, use: |i32| -> R from {} fails E) -> R needs { std.os.Libc } fails { std.os.Errno, E } {
-    let within = if dir { tree.dir(path)? } else { tree.parent(path)? }
-    let leaf: Vec<u8> = if dir { b".".to_vec() } else { leaf_of(path).to_vec() }
-    let fd: std.os.Fd = within.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
-    defer std.os.close(move fd) ?? ()
-    use(fd.borrow().raw_fd())?
+/// Runs `use` with what holds the attributes of what's at `path`, which is like entry `i`. A
+/// directory is reached as one: with -K it may be a symlink, and it's what the symlink leads to that
+/// counts.
+priv fn Receiver.with_file<R>(r: Receiver, mut tree: Tree, path: [u8], i: u64, use: |Holder| -> R from {} fails E) -> R needs { std.os.Libc } fails { std.os.Errno, E } {
+    let mode: u32 = r.list[i].mode
+    if is_dir(mode) { return with_holder(tree.dir(path)?, b".", mode, use)? }
+    // What stands for something else is a plain file.
+    with_holder(tree.parent(path)?, leaf_of(path), if r.fake { S_IFREG } else { mode }, use)?
 }
 
-/// Gives a file or directory that's in place the attributes of its entry.
+/// Gives what's in place the attributes of its entry.
 priv fn Receiver.set_xattrs(r: Receiver, mut c: Conn, mut tree: Tree, i: u64) needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     let path: Vec<u8> = r.path(i)
     let at: u64 = r.list[i].xattrs ?? 0
     let trouble: i32 = 0
     for try_with_write in [false, true] {
         trouble = try {
-            with_file(mut tree, path, is_dir(r.list[i].mode)) { fd =>
+            r.with_file(mut tree, path, i) { h =>
+                let .Some(fd) = h.open_fd() else { return r.extras.xattrs.apply(at, h, r.reach)? }
                 // Setting them takes write permission, which a read-only file denies its own owner.
                 let m = Meta.of_open(fd)?
                 if try_with_write { set_open_mode(fd, m.mode | 0o200)? }
                 defer if try_with_write { set_open_mode(fd, m.mode) ?? () }
-                r.extras.xattrs.apply(at, fd, r.reach)?
+                r.extras.xattrs.apply(at, h, r.reach)?
             }?
             0
         } catch { std.os.Errno { code } => code }
@@ -854,7 +857,8 @@ priv fn Receiver.generate(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         if there is .Some(m) && (m.mode & S_IFMT) == (mode & S_IFMT) {
             flags = ITEM_LOCAL | ITEM_CHANGE | r.differences(o, r.list[i], m)
         }
-        r.announce(mut c, o, i, flags, Vec.new(), .None)?
+        // Whatever the old one had goes with it.
+        r.announce(mut c, o, i, flags, Vec.new(), r.xattr_change(o, mut tree, path, i, false))?
         if !o.dry_run && !r.place_special(mut c, o, mut tree, i, path, there)? { return }
     }
     confirm(mut c, o, i)?
@@ -912,11 +916,11 @@ priv fn change_owner(dir: std.os.BorrowedDirFd, leaf: [u8], e: Entry, flags: u32
 /// Gives what's at `path` its access lists and the mode that goes with them.
 priv fn Receiver.set_lists(r: Receiver, mut tree: Tree, path: [u8], i: u64, bits: u32) needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
     let kind: u32 = r.list[i].mode & S_IFMT
-    with_file(mut tree, path, kind == S_IFDIR) { fd =>
-        if r.fake {
+    r.with_file(mut tree, path, i) { h =>
+        if r.fake && h.open_fd() is .Some(fd) {
             set_apparent(fd, Meta { mode: kind | bits, ..apparent(fd, Meta.of_open(fd)?) })?
             note_acls(fd, kind | bits, r.wanted_acls(i))?
-        } else { set_acls(fd, kind | bits, r.wanted_acls(i))? }
+        } else { set_acls(h, kind | bits, r.wanted_acls(i))? }
     }?
 }
 
@@ -1070,7 +1074,10 @@ priv fn Receiver.place_special(
             if !is_link(e.mode) { set_mode(dir, temp, r.final_mode(o, e, there))? }
         }
         r.set_attributes(o, dir, temp, i, flags)?
-        dir.rename_at_bytes(temp, dir, leaf_of(path))?
+        // Before it has its name: until then the mode says more than the lists allow.
+        if o.acls && !is_link(e.mode) { r.set_lists(mut tree, join_path(parent_of(path), temp), i, r.final_mode(o, e, there))? }
+        let home = tree.parent(path)?
+        home.rename_at_bytes(temp, home, leaf_of(path))?
         true
     } catch {
         std.os.Errno { code } => {
@@ -1728,13 +1735,13 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
     }
     // While the mode still lets us.
     if o.xattrs {
-        try { r.extras.xattrs.apply(e.xattrs ?? 0, fd, r.reach)? } catch {
+        try { r.extras.xattrs.apply(e.xattrs ?? 0, Holder.open(fd), r.reach)? } catch {
             std.os.Errno { code } => c.complain("can't set the attributes of \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?,
         }
     }
     // After the owner: changing it can clear bits of the mode.
     if r.fake { if o.acls { note_acls(fd, S_IFREG | bits, r.wanted_acls(i))? } }
-    else if o.acls { set_acls(fd, S_IFREG | bits, r.wanted_acls(i))? } else { set_open_mode(fd, bits)? }
+    else if o.acls { set_acls(Holder.open(fd), S_IFREG | bits, r.wanted_acls(i))? } else { set_open_mode(fd, bits)? }
     set_open_times(fd, if keeps_time(o, e.mode) { .Some((e.mtime, e.nsec)) } else { .None }, new_atime(o, e))?
     if o.crtimes { set_open_birth(fd, e.birth)? }
     if o.fsync { let _ = std.os.Libc.fsync(fd)? }

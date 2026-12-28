@@ -105,23 +105,23 @@ priv const DEFAULT: str = "system.posix_acl_default"
 /// Linux's `ENODATA`: the attribute isn't there.
 priv const NO_DATA: i32 = 61
 
-/// The two lists of an open file, without what `mode` says.
+/// The two lists of a file, without what `mode` says.
 @derive(Eq)
 pub struct AclPair { pub access: Acl, pub default: Acl }
 
-pub fn read_acls(fd: i32, mode: u32, fake: bool) -> AclPair needs { XattrSys } fails { std.os.Errno } {
+pub fn read_acls(h: Holder, mode: u32, fake: bool) -> AclPair needs { XattrSys } fails { std.os.Errno } {
     if fake {
-        let access: Acl = read_noted(fd, "%aacl")
+        let access: Acl = read_noted(h, "%aacl")
         access.strip(mode)
-        return AclPair { access, default: if is_dir(mode) { read_noted(fd, "%dacl") } else { Acl.empty() } }
+        return AclPair { access, default: if is_dir(mode) { read_noted(h, "%dacl") } else { Acl.empty() } }
     }
-    let access: Acl = read_one(fd, ACCESS)?
+    let access: Acl = read_one(h, ACCESS)?
     access.strip(mode)
-    AclPair { access, default: if is_dir(mode) { read_one(fd, DEFAULT)? } else { Acl.empty() } }
+    AclPair { access, default: if is_dir(mode) { read_one(h, DEFAULT)? } else { Acl.empty() } }
 }
 
-priv fn read_one(fd: i32, name: str) -> Acl needs { XattrSys } fails { std.os.Errno } {
-    let raw: Vec<u8> = try { get_value(fd, name)? } catch {
+priv fn read_one(h: Holder, name: str) -> Acl needs { XattrSys } fails { std.os.Errno } {
+    let raw: Vec<u8> = try { h.get(name)? } catch {
         std.os.Errno { code } => {
             // None, or a file system that has no such thing.
             if code == NO_DATA || code == std.os.ENOTSUP { return Acl.empty() }
@@ -131,18 +131,18 @@ priv fn read_one(fd: i32, name: str) -> Acl needs { XattrSys } fails { std.os.Er
     try { Acl.parse(raw)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
 }
 
-/// Gives an open file its mode and its lists. A list the file inherited and shouldn't have goes
+/// Gives a file its mode and its lists. A list the file inherited and shouldn't have goes
 /// first: while it's there, the mode's group bits are its mask.
-pub fn set_acls(fd: i32, mode: u32, pair: AclPair) needs { Posix, XattrSys } fails { std.os.Errno } {
+pub fn set_acls(h: Holder, mode: u32, pair: AclPair) needs { Posix, XattrSys } fails { std.os.Errno } {
     let access: Option<Vec<u8>> = pair.access.for_mode(mode)
-    if access.is_none() { set_one(fd, ACCESS, .None)? }
-    set_open_mode(fd, mode)?
-    if access.is_some() { set_one(fd, ACCESS, access)? }
-    if is_dir(mode) { set_one(fd, DEFAULT, pair.default.as_default())? }
+    if access.is_none() { set_one(h, ACCESS, .None)? }
+    h.set_mode(mode)?
+    if access.is_some() { set_one(h, ACCESS, access)? }
+    if is_dir(mode) { set_one(h, DEFAULT, pair.default.as_default())? }
 }
 
-priv fn set_one(fd: i32, name: str, value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
-    try { set_value(fd, name, value)? } catch {
+priv fn set_one(h: Holder, name: str, value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
+    try { h.set(name, value)? } catch {
         std.os.Errno { code } => if value.is_some() || (code != NO_DATA && code != std.os.ENOTSUP) { fail std.os.Errno { code } },
     }
 }
@@ -154,9 +154,9 @@ priv const NOTED_USER: u32 = 0x8000_0000
 
 /// Four words with the permissions of the owner, the group, the mask and others. Then an id and
 /// the permissions for each name.
-priv fn read_noted(fd: i32, which: str) -> Acl needs { XattrSys } {
+priv fn read_noted(h: Holder, which: str) -> Acl needs { XattrSys } {
     let a = Acl.empty()
-    let raw: Vec<u8> = get_value(fd, noted_name(which)) ?? return a
+    let raw: Vec<u8> = h.get(noted_name(which)) ?? return a
     if raw.len() < 16 || raw.len() % 8 != 0 { return a }
     a.user = noted_perms(raw, 0)
     a.group = noted_perms(raw, 4)

@@ -453,20 +453,20 @@ priv fn Walker.add(mut w: Walker, mut c: Conn, o: Options, mut tree: Tree, path:
         w.groups.insert(key, group)
         e.hard = .Some(group)
     }
-    // With --fake-super anything may be a plain file underneath.
-    let plain: bool = is_reg(m.mode) || is_dir(m.mode) || (o.fakes() && (tree.stat(path) ?? .None) is .Some(real) && is_reg(real.mode))
-    if (o.xattrs || o.acls) && plain {
+    if o.xattrs || (o.acls && !is_link(m.mode)) {
         try {
-            let dir = if std.bytes.eq(path, b".") { tree.root_dir() } else { tree.parent(path)? }
-            let leaf: Vec<u8> = if std.bytes.eq(path, b".") { b".".to_vec() } else { leaf_of(path).to_vec() }
-            let fd: std.os.Fd = dir.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
-            defer std.os.close(move fd) ?? ()
-            let raw: i32 = fd.borrow().raw_fd()
-            if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(raw, o.reach(Posix.geteuid() == 0))?)) }
-            if o.acls {
-                let AclPair { access, default } = read_acls(raw, m.mode, o.fakes())?
-                e.acls = .Some((w.extras.acls.access.add(move access), w.extras.acls.default.add(move default)))
-            }
+            let root: bool = std.bytes.eq(path, b".")
+            // With --fake-super anything may be a plain file underneath.
+            let real: u32 = if o.fakes() { (tree.stat(path)? ?? m).mode } else { m.mode }
+            let reach: Reach = o.reach(Posix.geteuid() == 0)
+            let dir = if root { tree.root_dir() } else { tree.parent(path)? }
+            with_holder(dir, if root { b".".to_vec() } else { leaf_of(path).to_vec() }, real) { h =>
+                if o.xattrs { e.xattrs = .Some(w.extras.xattrs.add(read_xattrs(h, reach)?)) }
+                if o.acls && !is_link(m.mode) {
+                    let AclPair { access, default } = read_acls(h, m.mode, o.fakes())?
+                    e.acls = .Some((w.extras.acls.access.add(move access), w.extras.acls.default.add(move default)))
+                }
+            }?
         } catch {
             std.os.Errno { code } => {
                 w.io_error = w.io_error | IOERR_GENERAL

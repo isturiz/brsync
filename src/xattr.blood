@@ -15,7 +15,111 @@ pub shareable extern service XattrSys {
     @target(os: "macos") fn set_macos(fd: i32, name: std.ffi.CStr, value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "fsetxattr";
     @target(os: "linux") fn remove_linux(fd: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "fremovexattr";
     @target(os: "macos") fn remove_macos(fd: i32, name: std.ffi.CStr, options: i32) -> i32 fails { std.os.Errno } = "fremovexattr";
+    // The same by name, without following a symlink.
+    @target(os: "linux") fn list_name_linux(file: std.ffi.CStr, mut names: [u8]) -> i64 fails { std.os.Errno } = "llistxattr";
+    @target(os: "macos") fn list_name_macos(file: std.ffi.CStr, mut names: [u8], options: i32) -> i64 fails { std.os.Errno } = "listxattr";
+    @target(os: "linux") fn get_name_linux(file: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8]) -> i64 fails { std.os.Errno } = "lgetxattr";
+    @target(os: "macos") fn get_name_macos(file: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr";
+    @target(os: "linux") fn set_name_linux(file: std.ffi.CStr, name: std.ffi.CStr, value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr";
+    @target(os: "macos") fn set_name_macos(file: std.ffi.CStr, name: std.ffi.CStr, value: [u8], position: u32, options: i32) -> i32 fails { std.os.Errno } = "setxattr";
+    @target(os: "linux") fn remove_name_linux(file: std.ffi.CStr, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "lremovexattr";
+    @target(os: "macos") fn remove_name_macos(file: std.ffi.CStr, name: std.ffi.CStr, options: i32) -> i32 fails { std.os.Errno } = "removexattr";
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir";
 }
+
+/// What has attributes: an open file, or something that can't be opened to get at them, such as a
+/// symlink or a pipe, by its name in an open directory.
+///
+/// No system can be asked for the attributes of a name in a directory that's only open, so each
+/// question goes there first. Nothing else depends on the current directory meanwhile.
+pub struct Holder {
+    /// The file, or the directory.
+    fd: i32
+    /// Empty for an open file.
+    leaf: Vec<u8>
+    /// The current directory, to come back to.
+    back: i32
+}
+
+pub fn Holder.open(fd: i32) -> Holder { Holder { fd, leaf: Vec.new(), back: -1 } }
+
+/// Not to follow, on a Mac.
+priv const NO_FOLLOW: i32 = 1
+/// Linux's `O_PATH`: a directory needs no permission to be read for this.
+priv const O_PATH: i32 = 0o1000_0000
+
+/// Runs `use` with what holds the attributes of `leaf`, whose type is in `mode`.
+pub fn with_holder<R>(dir: std.os.BorrowedDirFd, leaf: [u8], mode: u32, use: |Holder| -> R from {} fails E) -> R needs { std.os.Libc } fails { std.os.Errno, E } {
+    if is_reg(mode) || is_dir(mode) {
+        let fd: std.os.Fd = dir.open_at_bytes(leaf, O_RDONLY | nonblock_flag() | cloexec_flag() | std.os.o_nofollow(), 0)?
+        defer std.os.close(move fd) ?? ()
+        return use(Holder.open(fd.borrow().raw_fd()))?
+    }
+    let back: std.os.Fd = std.os.open_bytes(b".", if std.os.linux() { O_PATH | cloexec_flag() } else { O_RDONLY | cloexec_flag() }, 0)?
+    defer std.os.close(move back) ?? ()
+    use(Holder { fd: dir.raw_fd(), leaf: leaf.to_vec(), back: back.borrow().raw_fd() })?
+}
+
+/// Goes where the name is, once it's sure that there's a way back.
+priv fn Holder.enter(h: Holder) needs { XattrSys } fails { std.os.Errno } {
+    let _ = XattrSys.fchdir(h.back)?
+    let _ = XattrSys.fchdir(h.fd)?
+}
+
+/// Comes back with what was found.
+priv fn Holder.leave<T: std.Copy>(h: Holder, move found: Result<T, std.os.Errno>) -> T needs { XattrSys } fails { std.os.Errno } {
+    let _ = XattrSys.fchdir(h.back)?
+    match found { .Ok(x) => x, .Err(e) => fail std.os.Errno { code: e.code } }
+}
+
+priv fn Holder.list(h: Holder, mut names: [u8]) -> i64 needs { XattrSys } fails { std.os.Errno } {
+    if h.leaf.is_empty() { return if std.os.linux() { XattrSys.list_linux(h.fd, mut names)? } else { XattrSys.list_macos(h.fd, mut names, 0)? } }
+    h.enter()?
+    let found: Result<i64, std.os.Errno> = try { provide { std.mem.Arena } {
+        if std.os.linux() { XattrSys.list_name_linux(c_name(h.leaf)?, mut names)? } else { XattrSys.list_name_macos(c_name(h.leaf)?, mut names, NO_FOLLOW)? }
+    } }
+    h.leave(move found)?
+}
+
+priv fn Holder.read(h: Holder, name: [u8], mut value: [u8]) -> i64 needs { XattrSys } fails { std.os.Errno } {
+    if h.leaf.is_empty() {
+        return provide { std.mem.Arena } {
+            if std.os.linux() { XattrSys.get_linux(h.fd, c_name(name)?, mut value)? } else { XattrSys.get_macos(h.fd, c_name(name)?, mut value, 0, 0)? }
+        }
+    }
+    h.enter()?
+    let found: Result<i64, std.os.Errno> = try { provide { std.mem.Arena } {
+        if std.os.linux() { XattrSys.get_name_linux(c_name(h.leaf)?, c_name(name)?, mut value)? }
+        else { XattrSys.get_name_macos(c_name(h.leaf)?, c_name(name)?, mut value, 0, NO_FOLLOW)? }
+    } }
+    h.leave(move found)?
+}
+
+/// Sets one attribute, or removes it.
+pub fn Holder.set(h: Holder, name: [u8], value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
+    if !h.leaf.is_empty() { h.enter()? }
+    let done: Result<i32, std.os.Errno> = try { provide { std.mem.Arena } {
+        let c: std.ffi.CStr = c_name(name)?
+        let open: bool = h.leaf.is_empty()
+        let file: std.ffi.CStr = c_name(h.leaf)?
+        if value is .Some(v) {
+            if std.os.linux() { if open { XattrSys.set_linux(h.fd, c, v, 0)? } else { XattrSys.set_name_linux(file, c, v, 0)? } }
+            else if open { XattrSys.set_macos(h.fd, c, v, 0, 0)? } else { XattrSys.set_name_macos(file, c, v, 0, NO_FOLLOW)? }
+        } else if std.os.linux() { if open { XattrSys.remove_linux(h.fd, c)? } else { XattrSys.remove_name_linux(file, c)? } }
+        else if open { XattrSys.remove_macos(h.fd, c, 0)? } else { XattrSys.remove_name_macos(file, c, NO_FOLLOW)? }
+    } }
+    if !h.leaf.is_empty() { let _ = h.leave(move done)?; return }
+    match done { .Ok(_) => {}, .Err(e) => fail std.os.Errno { code: e.code } }
+}
+
+/// Sets the mode of anything but a symlink.
+pub fn Holder.set_mode(h: Holder, mode: u32) needs { Posix } fails { std.os.Errno } {
+    if h.leaf.is_empty() { return set_open_mode(h.fd, mode)? }
+    provide { std.mem.Arena } { let _ = Posix.fchmodat(h.fd, c_name(h.leaf)?, mode & 0o7777, 0)? }
+}
+
+/// The open file, if it is one.
+pub fn Holder.open_fd(h: Holder) -> Option<i32> { if h.leaf.is_empty() { .Some(h.fd) } else { .None } }
 
 /// Values up to this long are sent in the list.
 priv const SHORT: u64 = 32
@@ -59,14 +163,12 @@ pub struct XattrStore {
 
 pub fn XattrStore.new() -> XattrStore { XattrStore { lists: Vec.new(), known: Map.new(), sent: Map.new() } }
 
-/// Files up here the list of attributes of an open file. Sorted by name, as the wire has it.
-pub fn read_xattrs(fd: i32, reach: Reach) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errno } {
+/// The attributes there are, sorted by name, as the wire has them.
+pub fn read_xattrs(h: Holder, reach: Reach) -> Vec<Xattr> needs { XattrSys } fails { std.os.Errno } {
     let names: Vec<u8> = std.Vec.filled(LIST_MAX, 0u8)
-    let len: i64 = try {
-        if std.os.linux() { XattrSys.list_linux(fd, mut names)? } else { XattrSys.list_macos(fd, mut names, 0)? }
-    } catch {
-        // A file system without them has none.
-        std.os.Errno { code } => { if code == std.os.ENOTSUP { return Vec.new() }; fail std.os.Errno { code } },
+    let len: i64 = try { h.list(mut names)? } catch {
+        // A file system without them has none. Neither has a pipe on a Mac, which says it like this.
+        std.os.Errno { code } => { if code == std.os.ENOTSUP || (code == std.os.EPERM && !h.leaf.is_empty()) { return Vec.new() }; fail std.os.Errno { code } },
     }
     let out: Vec<Xattr> = []
     let at: u64 = 0
@@ -81,7 +183,7 @@ pub fn read_xattrs(fd: i32, reach: Reach) -> Vec<Xattr> needs { XattrSys } fails
             if !starts_with(name, b"user.") { continue }
             if starts_with(name, REPLACED) { name = name[REPLACED.len()..name.len()].to_vec() }
         }
-        let value: Vec<u8> = get_value(fd, local)?
+        let value: Vec<u8> = h.get(local)?
         out.push(Xattr { name, len: value.len(), value, full: true })
     }
     out.sort_by { (a: Xattr, b: Xattr) -> std.Ordering => std.bytes.cmp(a.name, b.name) }
@@ -90,16 +192,13 @@ pub fn read_xattrs(fd: i32, reach: Reach) -> Vec<Xattr> needs { XattrSys } fails
 
 pub fn starts_with(text: [u8], head: [u8]) -> bool { text.len() >= head.len() && std.bytes.eq(text[0..head.len()], head) }
 
-pub fn get_value(fd: i32, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } {
+pub fn get_value(fd: i32, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } { Holder.open(fd).get(name)? }
+
+pub fn Holder.get(h: Holder, name: [u8]) -> Vec<u8> needs { XattrSys } fails { std.os.Errno } {
     let size: u64 = 256
     loop {
         let value: Vec<u8> = std.Vec.filled(size, 0u8)
-        let got: i64 = try {
-            provide { std.mem.Arena } {
-                if std.os.linux() { XattrSys.get_linux(fd, c_name(name)?, mut value)? }
-                else { XattrSys.get_macos(fd, c_name(name)?, mut value, 0, 0)? }
-            }
-        } catch { std.os.Errno { code } => { if code != std.os.ERANGE || size >= VALUE_MAX { fail std.os.Errno { code } }; -1 } }
+        let got: i64 = try { h.read(name, mut value)? } catch { std.os.Errno { code } => { if code != std.os.ERANGE || size >= VALUE_MAX { fail std.os.Errno { code } }; -1 } }
         // A Mac fills the buffer and says nothing when there's more.
         if got >= 0 && (got.to_u64() < size || size >= VALUE_MAX) {
             value.truncate(got.to_u64())
@@ -203,9 +302,9 @@ pub fn XattrStore.missing(mut s: XattrStore, at: u64, there: Vec<Xattr>, reach: 
     if differs || matched != ours { .Some(ask) } else { .None }
 }
 
-/// Makes the attributes of an open file those of list `at`. Fails at the end if some couldn't be.
-pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, reach: Reach) needs { XattrSys } fails { std.os.Errno } {
-    let there: Vec<Xattr> = read_xattrs(fd, reach)?
+/// Makes the attributes of `h` those of list `at`. Fails at the end if some couldn't be.
+pub fn XattrStore.apply(s: XattrStore, at: u64, h: Holder, reach: Reach) needs { XattrSys } fails { std.os.Errno } {
+    let there: Vec<Xattr> = read_xattrs(h, reach)?
     let trouble: i32 = 0
     for x in s.lists[at] {
         if !is_ours(x.name, reach) { continue }
@@ -216,33 +315,21 @@ pub fn XattrStore.apply(s: XattrStore, at: u64, fd: i32, reach: Reach) needs { X
         if same { continue }
         // A long value that was asked for and never came.
         if !x.full { fail std.os.Errno { code: std.os.EIO } }
-        try { set_value(fd, local_name(x.name, reach.fake), .Some(x.value.clone()))? } catch {
+        try { h.set(local_name(x.name, reach.fake), .Some(x.value.clone()))? } catch {
             // Without the right to it, the file has to be opened up first, and then all of this repeated.
             std.os.Errno { code } => { if code == std.os.EACCES { fail std.os.Errno { code } }; trouble = code },
         }
     }
     for y in there {
         if !is_ours(y.name, reach) || s.lists[at].find_index({ x => x.name == y.name }).is_some() { continue }
-        provide { std.mem.Arena } {
-            let name = c_name(local_name(y.name, reach.fake))?
-            // A Mac keeps some to itself, and says so in many ways.
-            let _ = if std.os.linux() { XattrSys.remove_linux(fd, name)? } else { XattrSys.remove_macos(fd, name, 0) ?? 0 }
-        }
+        // A Mac keeps some to itself, and says so in many ways.
+        try { h.set(local_name(y.name, reach.fake), .None)? } catch { std.os.Errno { code } => if std.os.linux() { fail std.os.Errno { code } } }
     }
     if trouble != 0 { fail std.os.Errno { code: trouble } }
 }
 
 /// Sets one attribute of an open file, or removes it.
-pub fn set_value(fd: i32, name: [u8], value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } {
-    provide { std.mem.Arena } {
-        let c: std.ffi.CStr = c_name(name)?
-        if value is .Some(v) {
-            let _ = if std.os.linux() { XattrSys.set_linux(fd, c, v, 0)? } else { XattrSys.set_macos(fd, c, v, 0, 0)? }
-        } else {
-            let _ = if std.os.linux() { XattrSys.remove_linux(fd, c)? } else { XattrSys.remove_macos(fd, c, 0)? }
-        }
-    }
-}
+pub fn set_value(fd: i32, name: [u8], value: Option<Vec<u8>>) needs { XattrSys } fails { std.os.Errno } { Holder.open(fd).set(name, value)? }
 
 priv fn local_name(name: [u8], fake: bool) -> Vec<u8> {
     let here: Vec<u8> = if fake && !starts_with(name, b"user.") { join_bytes(REPLACED, name) } else { name.to_vec() }
