@@ -262,12 +262,14 @@ pub fn remote_command(o: Options, shell: Vec<u8>, address: str, named: bool) -> 
     argv
 }
 
+priv fn watch(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fault } {
+    try { std.sys.Signals.open(signals)? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") } }
+}
+
 /// Turns the signals that ask a process to end into a failure of the connection. Stock rsync sends
 /// SIGUSR1 to the server that it started.
 pub fn watch_signals(mut c: Conn) -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fault } {
-    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup, .Usr1])? } catch {
-        e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") },
-    }
+    let w: std.sys.SignalWatcher = watch([.Int, .Term, .Hup, .Usr1])?
     if std.sys.Signals.poll_fd(w) is .Some(fd) { c.signal_fd = fd.raw_fd() }
     w
 }
@@ -637,6 +639,10 @@ pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -
     copy_as(o)?
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
+    // On its own, to know that it was this one.
+    let dismissal: std.sys.SignalWatcher = watch([.Usr1])?
+    defer std.sys.Signals.close(move dismissal) ?? ()
+    if std.sys.Signals.poll_fd(dismissal) is .Some(fd) { c.dismissal_fd = fd.raw_fd() }
     c.is_server = true
     set_nonblocking(in_fd)
     set_nonblocking(out_fd)
@@ -696,7 +702,14 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: Option<Fault>)
     } catch {
         Fault { code, message } => {
             c.log.keep("brsync: $message (code $code)")
+            let dismissed: bool = has_signal(c.dismissal_fd)
             c.last_words()
+            if dismissed {
+                // The client knows why it ends. A part of it may still be writing, and would take a broken
+                // connection for the reason, so this waits for the end of all of it.
+                c.outlast()
+                return code
+            }
             try {
                 // An interruption usually reaches both ends at once, and the client reports it.
                 if code != EXIT_SIGNAL { c.write_message(MSG_ERROR, "brsync: $message\n")? }

@@ -100,6 +100,8 @@ pub struct Conn {
     /// Readable once a signal asked this process to stop, or -1. Noticing it here, instead of
     /// dying, leaves time to remove temporary files.
     pub signal_fd: i32
+    /// Where a server hears that its client doesn't need it any more, which is SIGUSR1.
+    pub dismissal_fd: i32
     pub progress: Progress
     pub log: Logger
     pub tape: Tape
@@ -173,7 +175,7 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         bwlimit: 0,
         paced_from: 0,
         paced_bytes: 0,
-        signal_fd: -1,
+        signal_fd: -1, dismissal_fd: -1,
         progress: Progress {},
         log: Logger.new(),
         tape: Tape.none(),
@@ -479,7 +481,7 @@ priv fn Conn.show_life(mut c: Conn) needs { std.os.Libc } fails { Fault } {
 }
 
 /// Whether a signal waits at `fd`, which is negative when nobody watches.
-priv fn has_signal(fd: i32) -> bool needs { std.os.Libc } {
+pub fn has_signal(fd: i32) -> bool needs { std.os.Libc } {
     if fd < 0 { return false }
     let one = std.os.poll_batch(fd, std.os.POLLIN)
     (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
@@ -739,6 +741,19 @@ pub fn Conn.last_words(mut c: Conn) {
     c.signal_fd = -1
     c.deadline = 0
     c.limit_silence(1, false)
+}
+
+/// Reads on until the other side is gone, for a second at most, and doesn't answer.
+pub fn Conn.outlast(mut c: Conn) needs { std.os.Libc } {
+    let until: u64 = std.perf.now_ns() + 1_000_000_000
+    let chunk: Vec<u8> = std.Vec.filled(65536, 0u8)
+    while std.perf.now_ns() < until {
+        let got: i64 = try { std.os.Libc.read(c.in_fd, mut chunk)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { return },
+        }
+        if got == 0 { return }
+        if got < 0 { let _ = c.hears_within(((std.num.max(until, std.perf.now_ns()) - std.perf.now_ns()) / 1_000_000 + 1).to_i32()) ?? false }
+    }
 }
 
 /// Whether something arrives, be it a signal, within some milliseconds.
