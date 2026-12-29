@@ -4,11 +4,12 @@ test "a client's path stays inside its module" {
     let cases = [
         ("mod/a/b", "a/b"), ("mod/", "./"), ("mod", "./"), ("mod/a/", "a/"), ("mod/../x", "x"),
         ("mod/a/../../../etc/passwd", "etc/passwd"), ("mod//a/./b", "a/b"), ("/etc", "etc"), ("mod/..", "./"),
+        ("mod/a/.", "a/"), ("mod/a/b/..", "a/"), ("mod/.", "./"), ("mod/a.", "a."),
     ]
     for (path, want) in cases { assert shown(path_in_module(path, "mod", false)) == want }
     assert shown(path_in_module(b"mod/a/./b", "mod", true)) == "a/./b"
     assert shown(path_in_module(b"mod/a/./../../x", "mod", true)) == "x"
-    assert shown(path_in_module(b"mod/./x/.", "mod", true)) == "x"
+    assert shown(path_in_module(b"mod/./x/.", "mod", true)) == "x/"
 }
 
 test "remote places" {

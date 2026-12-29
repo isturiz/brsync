@@ -769,18 +769,21 @@ priv fn claim_place(m: Module) -> bool needs { std.os.Libc, Posix, std.sys.Env }
     false
 }
 
-/// `module/a/../b/` as `b/`. A path can't climb above the module: there's nothing there. With
-/// `marks`, a `/./` stays: `--relative` starts the kept part there.
+/// `module/a/../b/` as `b/`. A path can't climb above the module: there's nothing there. One that
+/// ends in `/.` or `/..` is about what's in a directory, as one that ends in a slash. With `marks`,
+/// a `/./` stays: `--relative` starts the kept part there.
 pub fn path_in_module(path: [u8], module: str, marks: bool) -> Vec<u8> {
     let rest: [u8] = path
     if path.len() >= module.len() && std.bytes.eq(path[0..module.len()], module) { rest = path[module.len()..path.len()] }
     let parts: Vec<Vec<u8>> = []
+    let inside: bool = rest.len() > 0 && rest[rest.len() - 1] == '/'
     let at: u64 = 0
     while at < rest.len() {
         let end: u64 = std.bytes.find_byte(rest, at, rest.len(), '/')
         let part: [u8] = rest[at..end]
         at = end + 1
         let mark: bool = std.bytes.eq(part, b".")
+        if end == rest.len() && (mark || std.bytes.eq(part, b"..")) { inside = true }
         if part.is_empty() || (mark && !(marks && !parts.is_empty() && at < rest.len())) { continue }
         if std.bytes.eq(part, b"..") {
             // Marks aren't directories to climb out of.
@@ -796,7 +799,7 @@ pub fn path_in_module(path: [u8], module: str, marks: bool) -> Vec<u8> {
         out.push_bytes(p)
     }
     if out.is_empty() { return b"./".to_vec() }
-    if rest.len() > 0 && rest[rest.len() - 1] == '/' { out.push('/') }
+    if inside { out.push('/') }
     out
 }
 
