@@ -2731,6 +2731,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("atimes", "atimes_alone", "atimes_of_other_names", "after_other_names", "after_other_names_at_once", "confine_backups", "confine_root", "munge_links", "munge_links_there", "munge_safe_links", "trust_sender")})
+OPENRSYNC_DIFFERS.update({s["name"]: "puts the directory in the new one, and has no --mkpath" for s in SCENARIOS if s["name"].startswith("beside_")})
 OPENRSYNC_DIFFERS.update({"copy_links_by_checksum": "takes the checksum of the symlink"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has no --fake-super, and leaves the permissions of symlinks" for s in SCENARIOS if s["name"].startswith("links_")})
 OPENRSYNC_DIFFERS.update({"files_from_through_links": "reads names its own way", "relative_through_links": "has no /./", "relative_through_links_outside": "the same"})

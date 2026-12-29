@@ -10,4 +10,5 @@ stock="${RSYNC:-$(brew --prefix 2>/dev/null)/bin/rsync}"
 if [ -x "$stock" ]; then
     python3 tests/interop.py build/brsync --rsync "$stock"
     python3 tests/daemon_conf.py build/brsync --rsync "$stock"
+    python3 tests/shapes.py build/brsync --rsync "$stock" --step 43
 fi
