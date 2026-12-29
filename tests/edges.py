@@ -7,7 +7,7 @@ Names of 255 bytes, paths that no system call takes, times before 1970 and after
 around the sizes where blocks change. Then signals to each side, and whether a second run completes the copy. At last
 --timeout, with work that takes longer and with servers that are dead.
 """
-import argparse, hashlib, os, random, shutil, signal, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, hashlib, itertools, os, random, shutil, signal, subprocess, sys, tempfile, time
 
 NS = 10**9; LINUX = sys.platform == "linux"; ROOT = os.geteuid() == 0
 LONG = "a-directory-with-a-rather-long-name-to-get-there-soon"
@@ -191,12 +191,75 @@ def limits(ours, ref, word):
         yield frozen and status == 30, f"limits, a dead server, {way}: {status}"
 
 
+# What makes a program slow without giving the machine anything to do: looking at a file or deleting one takes 5 ms, and
+# reading 40 MB of one or writing them takes 8 s. On a Mac the system swaps the functions, and elsewhere the first one with the name counts.
+SLOW = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static void lag(char what, unsigned us) { const char *s = getenv("SLOW"); if (s && strchr(s, what)) usleep(us); }
+static int file(int fd) { struct stat st; return fstat(fd, &st) == 0 && S_ISREG(st.st_mode); }
+#ifdef __APPLE__
+#define SLOWER(type, f, args, names, what, us) static type slow_##f args { lag(what, us); return f names; } \
+  __attribute__((used, section("__DATA,__interpose"))) static struct { const void *ours, *theirs; } swap_##f = { slow_##f, f };
+#else
+#define SLOWER(type, f, args, names, what, us) type f args { static type (*real) args; if (!real) real = dlsym(RTLD_NEXT, #f); lag(what, us); return real names; }
+#endif
+SLOWER(int, fstatat, (int d, const char *p, struct stat *b, int f), (d, p, b, f), 's', 5000)
+SLOWER(int, lstat, (const char *p, struct stat *b), (p, b), 's', 5000)
+SLOWER(int, unlink, (const char *p), (p), 'u', 5000)
+SLOWER(int, unlinkat, (int d, const char *p, int f), (d, p, f), 'u', 5000)
+SLOWER(ssize_t, read, (int fd, void *b, size_t n), (fd, b, n), 'r', n > 1000 && file(fd) ? n / 5 : 0)
+SLOWER(ssize_t, pread, (int fd, void *b, size_t n, off_t o), (fd, b, n, o), 'r', n > 1000 && file(fd) ? n / 5 : 0)
+SLOWER(ssize_t, write, (int fd, const void *b, size_t n), (fd, b, n), 'w', n > 1000 && file(fd) ? n / 5 : 0)
+SLOWER(ssize_t, pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o), 'w', n > 1000 && file(fd) ? n / 5 : 0)
+"""
+
+
+def slow(ours, ref, word):
+    """The same with --timeout for work that has nothing to do with the contents that come and go."""
+    if word not in "slow": return
+    top = os.getcwd()
+    with open("slow.c", "w") as f: f.write(SLOW)
+    if not shutil.which("cc") or subprocess.run(["cc", "-w", "-shared", "-fPIC", "-o", "slow.so", "slow.c", "-ldl"]).returncode: print("skip slow: there's no C compiler that works"); return
+    for d in ("many", "same", "none", "big", "old", "prev"): os.makedirs(f"{top}/slow/{d}")
+    for i in range(1800): put(f"slow/many/{i}"); put(f"slow/same/{i}")
+    for d, text, when in (("big", "\0", 1.6e9), ("prev", "\0", 1.6e9), ("old", "x", 1.5e9)): put(f"slow/{d}/f", text * 40_000_000, int(when) * NS)
+    def prepare(job):
+        n, (what, options, source, there), (who, client, server, way) = job; w = f"{top}/slow/{n}"; os.makedirs(w); subprocess.run(["cp", "-Rp", f"{top}/slow/{there}", f"{w}/d"], check=True)
+        # The one that works a lot is the receiver, or the sender for the first of these, and the other waits for it.
+        sends = what in ("lists", "matches"); lazy = {"client": (way == "pull") != sends, "server": (way == "push") != sends}; letter = {"lists": "s", "looks": "s", "deletes": "u", "matches": "r", "sums": "r"}.get(what, "w")
+        for name, program in (("client", client), ("server", server)):
+            with open(f"{w}/{name}", "w") as f: f.write(f"#!/bin/sh\nexport SLOW={letter} {'DYLD_INSERT_LIBRARIES' if sys.platform == 'darwin' else 'LD_PRELOAD'}={top}/slow.so\n" * lazy[name] or "#!/bin/sh\nunset SLOW\n"); f.write(f'exec {program} "$@"\n')
+            os.chmod(f"{w}/{name}", 0o755)
+        s, d = f"{top}/slow/{source}/", f"{w}/d/"; line = [f"{w}/client", *options.replace("PREV", f"{top}/slow/prev").split(), "--timeout=4", "-e", f"{top}/rsh", f"--rsync-path={w}/server", ("h:" if way == "pull" else "") + s, ("h:" if way == "push" else "") + d]
+        return line
+    def attempt(line):
+        start = time.time(); p = subprocess.run(line, stdin=subprocess.DEVNULL, capture_output=True, timeout=120); return p.returncode, time.time() - start, p.stderr[-200:]
+    cases = [("lists", "-a --no-i-r", "many", "none"), ("looks", "-a", "many", "same"), ("deletes", "-a --delete", "none", "same"), ("deletes", "-a --delete-before", "none", "same"), ("deletes", "-a --delete-delay", "none", "same"),
+             ("copies", "-a --copy-dest=PREV", "big", "none"), ("backups", "-ab --inplace", "big", "old"),
+             ("matches", "-aI --no-W", "big", "prev"), ("sums", "-aI --no-W", "big", "prev")]
+    ways = [("stock", ref, ref), ("ours", ours, ours), ("stock->ours", ref, ours), ("ours->stock", ours, ref)]
+    jobs = [(n, case, (who, c, s, way)) for n, (case, way, (who, c, s)) in enumerate(itertools.product(cases, ("push", "pull"), ways))]
+    # They only sleep, so they can all do it at once. No script may be open for writing by then: the system refuses to run those.
+    lines = [prepare(j) for j in jobs]
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool: results = list(pool.map(attempt, lines))
+    for (n, case, (who, _, _, way)), (status, took, err) in zip(jobs, results):
+        stock = results[n - n % len(ways)][0]
+        # With stock on both sides some of these fail, and then one of them may be to blame.
+        if who != "stock": yield took > 5 and (status == 0 or who != "ours" and stock != 0) or status == stock != 0 and who != "ours", f"slow, {who} {way} {case}: {status} after {took:.1f} s, stock {stock}, {err}"
+    clean("slow")
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default=shutil.which("rsync")); ap.add_argument("-k", default="", help="only what has this in its name")
     ctx = ap.parse_args(); ours, ref = os.path.abspath(ctx.brsync), os.path.abspath(ctx.rsync); top = os.path.realpath(tempfile.mkdtemp(prefix="brsync-edges-")); os.chdir(top); os.umask(0o022)
     with open("rsh", "w") as f: f.write('#!/bin/sh\nshift\nexec sh -c "$*"\n')
     os.chmod("rsh", 0o755); passed = failed = 0
-    for part in (copies, stops, waits, limits):
+    for part in (copies, stops, waits, limits, slow):
         for ok, what in part(ours, ref, ctx.k):
             if ok: passed += 1
             else: failed += 1; print(f"FAIL {what[:1500]}", flush=True)

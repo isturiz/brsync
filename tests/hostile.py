@@ -163,7 +163,7 @@ class Prey:
 
     def run(self, *args, port=None, **more):
         words = [a.replace("{m}", f"rsync://127.0.0.1:{port or self.port}/m").replace("{t}", self.top) for a in args]
-        try: return subprocess.run([self.ours, "--timeout=10", *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40, **({} if "input" in more else {"stdin": subprocess.DEVNULL}), **more).returncode
+        try: return subprocess.run([self.ours, "--timeout=10", *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100 if "-c" in words else 40, **({} if "input" in more else {"stdin": subprocess.DEVNULL}), **more).returncode
         except subprocess.TimeoutExpired: return "HANG"
 
     def calm(self):
@@ -226,7 +226,8 @@ def disturbed(ours, tmp, rounds, seed):
             with near, socket.create_connection(("127.0.0.1", prey.port)) as far:
                 t = threading.Thread(target=carry, args=(far, near, "o"), daemon=True); t.start(); carry(near, far, "i"); t.join(20)
         t = threading.Thread(target=relay, daemon=True); t.start()
-        args = r.choice([["-aHL"], ["-a", "-z"], ["-aH", "--delete"], ["-a", "-c"], ["-aK", "--inplace"], ["-rn"], ["-aX", "--backup", "--backup-dir=old"], ["-a", f"--protocol={r.choice([27, 28, 29, 30, 31])}"]])
+        # With -c both sides wait for 60 times the limit, as the other one may be reading a whole file.
+        args = r.choice([["-aHL"], ["-a", "-z"], ["-aH", "--delete"], ["-a", "-c", "--timeout=1"], ["-aK", "--inplace"], ["-rn"], ["-aX", "--backup", "--backup-dir=old"], ["-a", f"--protocol={r.choice([27, 28, 29, 30, 31])}"]])
         ends = r.choice([["{t}/src/", "{m}/"], ["{m}/", "{t}/dst/"]]); code = prey.run(*args, *ends, port=door.getsockname()[1]); door.close(); t.join(20); codes[code] = codes.get(code, 0) + 1
         if code == "HANG" or prey.around() != before or prey.leaked() or not prey.calm(): bad += 1; print(f"FAIL garbled client, seed {seed + n}: {args} {ends}: exit {code}")
     ok = prey.end(); bad += not ok

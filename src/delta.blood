@@ -418,6 +418,7 @@ priv fn find_block(
 pub fn send_sums(mut c: Conn, mut w: FileWindow, s: Sums, seeding: Seeding) needs { std.os.Libc } fails { Fault } {
     write_sum_head(mut c, s)?
     for i in 0..s.count {
+        if i & 7 == 0 { c.step()? }
         let from: u64 = i * s.block
         let data: [u8] = w.view(from, from + s.block_len(i))
         c.write_i32(Rolling.of(data).sum().to_i32())?

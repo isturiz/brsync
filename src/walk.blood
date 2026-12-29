@@ -427,6 +427,7 @@ priv fn Walker.walk_dir(mut w: Walker, mut c: Conn, mut o: Options, mut tree: Tr
     }
     o.filter.enter(mut tree, dir)?
     for item in names {
+        c.step()?
         let path: Vec<u8> = join_path(dir, item.name)
         let through: u32 = hops
         let found: Option<Meta> = try { w.find(mut c, o, mut tree, path, mut through)? } catch {

@@ -39,6 +39,8 @@ pub fn run_sender(mut c: Conn, mut o: Options, seeding: Seeding, mut totals: Tot
     }
     if c.protocol < 30 { c.write_i32(w.io_error)? }
     c.flush()?
+    // A server isn't told what its client deletes or copies there.
+    if o.server || o.keeps_receiver_busy() { c.expect_silence(true) }
     c.io_error = c.io_error | w.io_error
     totals.list_size = c.bytes_out - before
     totals.list_made = std.num.max((made - started) / 1_000_000, 1).to_i64()

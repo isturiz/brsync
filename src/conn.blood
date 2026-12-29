@@ -79,7 +79,7 @@ pub struct Conn {
     pub varint_flags: bool
     pub timeout_ms: i32
     /// Silence for longer than that isn't the end. See [[Conn.limit_silence]].
-    priv reads_first: bool
+    priv patient: bool
     /// Whether anything came since this side last said, while waiting, that it's there. And how often
     /// the limit has passed since then.
     priv heard: bool
@@ -164,7 +164,7 @@ pub fn Conn.new(in_fd: i32, out_fd: i32) -> Conn {
         unsent: Vec.new(),
         converts_targets: false,
         varint_flags: false,
-        timeout_ms: -1, reads_first: false, heard: false, silent: 0,
+        timeout_ms: -1, patient: false, heard: false, silent: 0,
         bytes_in: 0,
         bytes_out: 0,
         io_error: 0,
@@ -496,11 +496,11 @@ priv fn Conn.wait(mut c: Conn, read: bool, write: bool) needs { std.os.Libc } fa
     if c.wait_for(read, write, c.timeout_ms - c.timeout_ms / 2)? { return }
     if !write { c.answer_with_life()? }
     if c.wait_for(read, write, std.num.max(c.timeout_ms / 2, 1))? { return }
-    if write || !c.reads_first || c.silent >= READING_MAX { fail Fault.new(EXIT_TIMEOUT, "the other side has been silent for too long") }
+    if write || !c.patient || c.silent >= READING_MAX { fail Fault.new(EXIT_TIMEOUT, "the other side has been silent for too long") }
     c.silent += 1
 }
 
-/// How many times the limit may pass while the other side reads a file.
+/// How many times the limit may pass while the other side is busy.
 priv const READING_MAX: u32 = 60
 
 priv fn Conn.hear(mut c: Conn) { c.heard = true; c.silent = 0 }
@@ -509,8 +509,12 @@ priv fn Conn.hear(mut c: Conn) { c.heard = true; c.silent = 0 }
 /// nothing while it reads a whole file for that, and neither end of it gives up on the other then.
 pub fn Conn.limit_silence(mut c: Conn, seconds: u64, reads_first: bool) {
     c.timeout_ms = if seconds > 0 { (std.num.min(seconds, 2_000_000) * 1000).to_i32() } else { -1 }
-    c.reads_first = reads_first
+    c.patient = reads_first
 }
+
+/// Has this side wait for longer than the limit while the other one may be busy: stock rsync says
+/// little or nothing while it deletes, copies what it has already or looks for blocks that match.
+pub fn Conn.expect_silence(mut c: Conn, on: bool) { c.patient = on }
 
 /// Waits up to `patience` milliseconds, or for good if that's negative. Answers whether there's
 /// something to do.

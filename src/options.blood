@@ -959,6 +959,12 @@ pub struct Word {
     pub value: Option<Vec<u8>>
 }
 
+/// Whether the receiver may have much to do that nobody sees: deleting, copying what it has, or
+/// reading it for the sums of its blocks.
+pub fn Options.keeps_receiver_busy(o: Options) -> bool {
+    o.whole_file != Option.Some(true) || !(o.delete is .Never) || !o.alt_dirs.is_empty() || o.backup && o.inplace || !o.temp_dir.is_empty()
+}
+
 pub fn Options.uses_batch(o: Options) -> bool { !o.write_batch.is_empty() || !o.read_batch.is_empty() || o.only_batch }
 
 /// Reads the arguments after the program's name.
