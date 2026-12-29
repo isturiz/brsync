@@ -1213,6 +1213,8 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     // The destination that was made for this counts as new.
     let made: bool = r.fresh && e.is_root()
     let wanted: u32 = r.final_mode(o, e, if made { .None } else { there })
+    // Its files are to belong to the same group as its parent's, as below.
+    if made && !o.perms && there is .Some(m) { wanted = wanted | (m.mode & 0o2000) }
     let content: bool = e.content
     let timely: bool = there is .Some(m) && m.mtime == e.mtime
     if there is .Some(m) {
