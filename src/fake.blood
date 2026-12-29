@@ -104,6 +104,15 @@ pub fn Tree.stat_as(mut t: Tree, path: [u8], fake: bool) -> Option<Meta> needs {
     .Some(apparent(fd.borrow().raw_fd(), m))
 }
 
+/// What the open directory `dir` is, or with `fake` what it stands for.
+pub fn stat_dir_as(dir: std.os.BorrowedDirFd, fake: bool) -> Meta needs { std.os.Libc, Posix, XattrSys } fails { std.os.Errno } {
+    let found = Meta.from_stat(dir.fstatat_bytes(b".", 0)?)
+    if !fake { return found }
+    let fd: std.os.Fd = try { dir.open_at_bytes(b".", O_RDONLY | cloexec_flag(), 0)? } catch { std.os.Errno { .. } => return found }
+    defer std.os.close(move fd) ?? ()
+    apparent(fd.borrow().raw_fd(), found)
+}
+
 /// Where the symlink `name` leads, or with `fake` the file that stands for one.
 pub fn read_link_as(dir: std.os.BorrowedDirFd, name: [u8], fake: bool) -> Vec<u8> needs { std.os.Libc, Posix } fails { std.os.Errno } {
     if fake && is_reg(Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?).mode) {

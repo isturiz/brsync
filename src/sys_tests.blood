@@ -50,6 +50,25 @@ test "a module's symlinks are followed inside it, and never by the system" {
     }
 }
 
+test "a directory that can't be listed can be gone through" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("brsync")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all(tmp.join("closed/in"))?
+        std.sys.write_text(tmp.join("closed/in/f"), "x")?
+        let t = Tree.open(tmp.path())?
+        defer Tree.close(move t)
+        set_mode(t.root_dir(), b"closed", 0o311)?
+        assert t.stat(b"closed/in/f")?.is_some()
+        // Root lists what it wants.
+        if Posix.geteuid() != 0 { assert (try list_names(t.dir(b"closed")?)).is_err() }
+        make_link(t.root_dir(), b"alias", b"closed")?
+        let followed: bool = try { std.os.DirFd.close_quiet(open_dir_in(t.root_dir(), b"alias", false)?); true } catch { std.os.Errno { .. } => false }
+        assert !followed
+        set_mode(t.root_dir(), b"closed", 0o755)?
+    }
+}
+
 test "names that are not UTF-8 are listed" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         // APFS refuses such names, so there they can't exist.

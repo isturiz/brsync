@@ -21,13 +21,6 @@ pub linear struct Spot {
     priv leaf: Vec<u8>
 }
 
-/// How to open a directory only to go through it, which takes no permission to list it.
-priv fn passage_flags() -> i32 { (if std.os.linux() { 0o1000_0000 } else { 0x4000_0000 }) | std.os.o_directory() | cloexec_flag() }
-
-priv fn open_passage(dir: std.os.BorrowedDirFd, name: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, passage_flags() | std.os.o_nofollow(), 0)?))
-}
-
 /// Finds where `path` leads.
 pub fn Spot.find(trust: Trust, path: [u8]) -> Spot needs { std.os.Libc, Posix } fails { std.os.Errno } {
     Spot.find_from(open_start(if path.len() > 0 && path[0] == '/' { "/" } else { "." })?, trust, path)?
@@ -144,7 +137,7 @@ pub fn Spot.open(s: Spot, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Lib
 }
 
 pub fn Spot.open_dir(s: Spot) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    s.dir.borrow_dir().open_dir_at_nofollow_bytes(s.leaf)?
+    open_dir_in(s.dir.borrow_dir(), s.leaf, false)?
 }
 
 /// What is at `path`, behind the symlinks that lead there.

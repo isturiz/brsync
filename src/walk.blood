@@ -29,7 +29,7 @@ pub struct Base {
 
 pub fn Base.open(b: Base, o: Options) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
     let tree: Tree = if o.confined && o.follows_links() { Tree.open_module(b.path, o.own_root, o.filter.hidden)? } else if o.confined { Tree.open_confined(b.path, o.own_root, o.filter.hidden)? } else if b.given is .Some(at) {
-        let given: std.os.DirFd = std.os.DirFd.open_path_bytes(if at == 0 { b".".to_vec() } else { b.path[0..at].to_vec() }, true)?
+        let given: std.os.DirFd = open_dir_at_path(if at == 0 { b".".to_vec() } else { b.path[0..at].to_vec() })?
         let s: Spot = Spot.find_from(move given, o.trust(), b.path[at..b.path.len()])?
         defer Spot.close(move s)
         Tree.of(s.open_dir()?)
@@ -37,7 +37,7 @@ pub fn Base.open(b: Base, o: Options) -> Tree needs { std.os.Libc, Posix } fails
     errdefer Tree.close(move tree)
     if !o.confine_root.is_empty() && !o.files_from.is_empty() {
         // Whatever the list names has to be inside.
-        Spot.close(Spot.find_from(tree.root_dir().open_dir_at_bytes(b".")?, o.trust(), b".")?)
+        Spot.close(Spot.find_from(open_dir_in(tree.root_dir(), b".", true)?, o.trust(), b".")?)
     }
     tree.follow = o.follows_links()
     for link in b.through { b.pass(mut tree, o, link)? }
@@ -373,12 +373,7 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
         for at in 0..s.name.len() {
             if s.name[at] != '/' { continue }
             let above: Vec<u8> = s.name[0..at].to_vec()
-            let m: Meta = try {
-                let fd: std.os.Fd = tree.dir(above)?.open_at_bytes(b".", O_RDONLY | cloexec_flag(), 0)?
-                defer std.os.close(move fd) ?? ()
-                let found = Meta.from_stat(fd.fstat()?)
-                if o.fakes() { apparent(fd.borrow().raw_fd(), found) } else { found }
-            } catch { std.os.Errno { .. } => continue }
+            let m: Meta = try { stat_dir_as(tree.dir(above)?, o.fakes())? } catch { std.os.Errno { .. } => continue }
             let e = Entry.new(move above, m)
             e.root = index
             e.implied = true

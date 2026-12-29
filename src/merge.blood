@@ -382,7 +382,7 @@ priv fn read_rule_file(dir: std.os.BorrowedDirFd, name: [u8], path: [u8], trust:
     try {
         let flags: i32 = O_RDONLY | nonblock_flag()
         let fd: std.os.Fd = if confined { dir.open_at_bytes(name, flags | std.os.o_nofollow() | cloexec_flag(), 0)? } else {
-            let s: Spot = Spot.find_from(dir.open_dir_at_bytes(b".")?, trust, name)?
+            let s: Spot = Spot.find_from(open_dir_in(dir, b".", true)?, trust, name)?
             defer Spot.close(move s)
             s.open(flags, 0)?
         }

@@ -384,10 +384,39 @@ pub linear struct Tree {
     priv rooms_at: Vec<Vec<u8>>
 }
 
+/// How to open a directory only to go through it, which takes no permission to list it.
+pub fn passage_flags() -> i32 { (if std.os.linux() { 0o1000_0000 } else { 0x4000_0000 }) | std.os.o_directory() | cloexec_flag() }
+
+/// Opens the directory `name` only to go through it, and not if it's a symlink.
+pub fn open_passage(dir: std.os.BorrowedDirFd, name: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, passage_flags() | std.os.o_nofollow(), 0)?))
+}
+
+/// Opens the directory `name`, through a symlink only with `follow`. One that this user can't list
+/// may still be on the way to something, so it's opened to go through it.
+pub fn open_dir_in(dir: std.os.BorrowedDirFd, name: [u8], follow: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    try { if follow { dir.open_dir_at_bytes(name)? } else { dir.open_dir_at_nofollow_bytes(name)? } } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EACCES { fail std.os.Errno { code } }
+            std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, passage_flags() | (if follow { 0 } else { std.os.o_nofollow() }), 0)?))
+        },
+    }
+}
+
+/// The same for a `path` from the current directory, through symlinks.
+pub fn open_dir_at_path(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.DirFd.open_path_bytes(path, true)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EACCES { fail std.os.Errno { code } }
+            std.os.DirFd.from_raw(std.os.into_raw(std.os.open_bytes(path, passage_flags(), 0)?))
+        },
+    }
+}
+
 /// Opens `path`, which may itself be a symlink to a directory.
 pub fn Tree.open(path: [u8]) -> Tree needs { std.os.Libc } fails { std.os.Errno } {
     let here: [u8] = b"."
-    Tree.of(std.os.DirFd.open_path_bytes(if path.is_empty() { here } else { path }, true)?)
+    Tree.of(open_dir_at_path(if path.is_empty() { here } else { path })?)
 }
 
 pub fn Tree.of(move root: std.os.DirFd) -> Tree {
@@ -453,7 +482,7 @@ pub fn open_dir_confined(path: [u8], own_root: bool, hidden: Vec<Rule>) -> (std.
     let here = Tree.open_inside(own_root, hidden)?
     defer Tree.close(move here)
     let real: Vec<u8> = here.resolve(path)?
-    (here.walk(real)?.open_dir_at_bytes(b".")?, real)
+    (open_dir_in(here.walk(real)?, b".", true)?, real)
 }
 
 pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
@@ -465,7 +494,7 @@ pub fn Tree.close(move t: Tree) needs { std.os.Libc } {
 
 /// Makes the symlink at `path` stand for the directory it leads to, if `trust` lets it.
 pub fn Tree.pass(mut t: Tree, path: [u8], trust: Trust) needs { std.os.Libc, Posix } fails { std.os.Errno } {
-    let here: std.os.DirFd = t.walk(parent_of(path))?.open_dir_at_bytes(b".")?
+    let here: std.os.DirFd = open_dir_in(t.walk(parent_of(path))?, b".", true)?
     let s: Spot = Spot.find_from(move here, trust, leaf_of(path))?
     defer Spot.close(move s)
     t.stand_for(path, s.open_dir()?, Vec.new())
@@ -589,11 +618,11 @@ pub fn Tree.walk(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } nee
         // In a module the symlinks in `path` were already replaced. One that's here now has just
         // taken the place of a directory, and could lead anywhere.
         let next: std.os.DirFd = if t.follow && t.base.is_none() {
-            from.open_dir_at_bytes(part)?
+            open_dir_in(from, part, true)?
         } else if t.doors.find_index({ d => std.bytes.eq(d, so_far) }) is .Some(k) {
-            t.rooms[k].open_dir_at_bytes(b".")?
+            open_dir_in(t.rooms[k].borrow_dir(), b".", true)?
         } else {
-            from.open_dir_at_nofollow_bytes(part)?
+            open_dir_in(from, part, false)?
         }
         t.names.push(part.to_vec())
         t.dirs.push_linear(move next)

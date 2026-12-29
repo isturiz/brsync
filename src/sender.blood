@@ -269,7 +269,7 @@ priv fn Pieces.forget(mut p: Pieces, mut list: Vec<Entry>) {
 priv fn is_at(m: Meta, place: [u8], name: [u8]) -> bool needs { std.os.Libc } {
     for path in [join_path(place, name), place.to_vec()] {
         let there: Meta = try {
-            let here: std.os.DirFd = std.os.DirFd.open_path_bytes(b".", true)?
+            let here: std.os.DirFd = open_dir_at_path(b".")?
             defer std.os.DirFd.close_quiet(move here)
             Meta.from_stat(here.borrow_dir().fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?)
         } catch { std.os.Errno { .. } => continue }

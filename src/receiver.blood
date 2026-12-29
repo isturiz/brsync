@@ -502,7 +502,13 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
         r.filter.start(root, listed, o.confined)
         r.filter.locate(b".")
     }
-    try { if o.confined { Tree.open_confined(folder, o.own_root, r.filter.hidden)? } else { Tree.open_trusted(o.trust_dest(), folder)? } } catch {
+    try {
+        let tree: Tree = if o.confined { Tree.open_confined(folder, o.own_root, r.filter.hidden)? } else { Tree.open_trusted(o.trust_dest(), folder)? }
+        errdefer Tree.close(move tree)
+        // One that can't be entered may open all the same.
+        let _ = tree.root_dir().fstatat_bytes(b".", 0)?
+        tree
+    } catch {
         e => fail Fault.os(EXIT_FILE_SELECT, "can't enter ${shown(folder)}", e),
     }
 }
@@ -1979,7 +1985,7 @@ priv fn Receiver.move_temp(r: Receiver, mut tree: Tree, mut others: Vec<Tree>, p
     let (which, target) = place
     if which.is_none() { let _ = make_dirs(mut tree, parent_of(target), 0o077)? }
     // A descriptor of its own for the first directory: a tree lends one at a time.
-    let from: std.os.DirFd = if r.temp_tree is .Some(k) { others[k].root_dir().open_dir_at_bytes(b".")? } else { tree.parent(path)?.open_dir_at_bytes(b".")? }
+    let from: std.os.DirFd = open_dir_in(if r.temp_tree is .Some(k) { others[k].root_dir() } else { tree.parent(path)? }, b".", true)?
     defer std.os.DirFd.close_quiet(move from)
     let to = if which is .Some(k) { others[k].parent(target)? } else { tree.parent(target)? }
     try { from.borrow_dir().rename_at_bytes(temp, to, leaf_of(target))? } catch {
@@ -2050,7 +2056,7 @@ priv fn Receiver.release_delayed(mut r: Receiver, mut c: Conn, o: Options, mut t
         let (which, held) = r.partial_place(o, path)
         try {
             if o.backup && tree.stat(path)?.is_some() && !r.back_up(mut c, o, mut tree, path, true)? { continue }
-            let from: std.os.DirFd = if which is .Some(k) { others[k].parent(held)?.open_dir_at_bytes(b".")? } else { tree.parent(held)?.open_dir_at_bytes(b".")? }
+            let from: std.os.DirFd = open_dir_in(if which is .Some(k) { others[k].parent(held)? } else { tree.parent(held)? }, b".", true)?
             defer std.os.DirFd.close_quiet(move from)
             from.borrow_dir().rename_at_bytes(leaf_of(held), tree.parent(path)?, leaf_of(path))?
         } catch {
@@ -2412,7 +2418,7 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
     try {
         let _ = make_dirs(mut tree, parent_of(to), r.mask)?
         // Two directories at once, and a tree lends one: the second gets its own.
-        let source: std.os.DirFd = tree.parent(from)?.open_dir_at_bytes(b".")?
+        let source: std.os.DirFd = open_dir_in(tree.parent(from)?, b".", true)?
         defer std.os.DirFd.close_quiet(move source)
         let dir = tree.parent(to)?
         source.borrow_dir().link_at_bytes(leaf_of(from), dir, temp, 0)?
@@ -2453,7 +2459,16 @@ priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
         if r.list[i].top || r.home_dev.is_none() { r.home_dev = .Some(dev) }
         if r.home_dev != Option.Some(dev) { return }
     }
-    let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch { std.os.Errno { .. } => return }
+    let names: Vec<DirItem> = try { list_names(tree.dir(dir)?)? } catch {
+        std.os.Errno { code } => {
+            // A directory that couldn't be made, or that a dry run didn't make, has nothing to delete.
+            let there: Meta = (tree.stat(dir) ?? .None) ?? return
+            if !is_dir(there.mode) { return }
+            c.complain("can't read \"${shown(dir)}\": ${std.os.Errno { code }.message()} ($code)")?
+            c.io_error = c.io_error | IOERR_GENERAL
+            return
+        },
+    }
     last_first(mut names)
     r.filter.enter(mut tree, dir)?
     for item in names {
@@ -2491,9 +2506,15 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         return false
     }
     if is_dir(m.mode) {
+        // Whoever owns a directory that can't be written may change that.
+        if !o.dry_run && m.mode & 0o200 == 0 && m.uid == Posix.geteuid() && !r.root {
+            // If that fails, so does what comes next, and tells why.
+            try { set_mode(tree.dir(path)?, b".", m.mode | 0o200)? } catch { std.os.Errno { .. } => () }
+        }
         let names: Vec<DirItem> = try { list_names(tree.dir(path)?)? } catch {
             std.os.Errno { code } => {
                 c.complain("can't read \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
+                c.io_error = c.io_error | IOERR_GENERAL
                 return false
             },
         }
@@ -2560,7 +2581,10 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
             if m.mode & 0o7777 != d.mode { r.dress(dir, leaf, e, 0, .Some(d.mode))? }
             // As close as the user wants it, or else exact.
             let close: bool = o.modify_window > 0 && same_mtime(o, e, m)
-            if d.time && !close && (m.mtime != e.mtime || m.nsec != e.nsec) { set_times(dir, leaf, .Some((e.mtime, e.nsec)), .None)? }
+            if d.time && !close && (m.mtime != e.mtime || m.nsec != e.nsec) {
+                // In somebody else's directory only a whole second is worth an error.
+                try { set_times(dir, leaf, .Some((e.mtime, e.nsec)), .None)? } catch { std.os.Errno { code } => if m.mtime != e.mtime { fail std.os.Errno { code } } }
+            }
             // An older modification time moves it, so it's never left as it was.
             if o.crtimes { set_birth(dir, leaf, e.birth)? }
         } catch {
