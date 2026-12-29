@@ -153,6 +153,8 @@ def pick(r, root):
     # Two names for one file, and it's gone after the first: sometimes the second comes in time.
     if any(o.startswith("--files-from") for o in options): options = [o for o in options if o != "--remove-source-files"]
     if {"-L", "-k", "--copy-unsafe-links"} & set(words): options = [o for o in options if o != "--remove-source-files"]
+    # Now and then it takes a device for one that has changed, and leaves it.
+    if "--copy-devices" in words: options = [o for o in options if o != "--remove-source-files"]
     # A similar file that's written in place can change while it's still read.
     if {"-y", "-yy"} & set(words): options = [o for o in options if "--inplace" not in o]
     # With some names of a file in --compare-dest and others not, stock rsync waits forever or leaves the file out.
@@ -235,6 +237,8 @@ def run(client, server, direction, options, work, case_seed, ctx):
     result["files"] = {k: v for k, v in result["files"].items() if not (k == b"kept" or k.startswith(b"kept/")) or not v[0].startswith("0o4") or any(n.startswith(k + b"/") and not w[0].startswith("0o4") for n, w in result["files"].items())}
     # A dry run only tells of backups that it doesn't make.
     if "-n" in flat: result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
+    # With -R the directories around the trees count as well, and other cases change them meanwhile.
+    result["out"] = [l for l in result["out"] if not (l[1:2] == b"d" and l.endswith(b"/") and l[12:].strip(b"/") and b"/" + l[12:].strip(b"/") + b"/" in os.fsencode(work) + b"/")]
     # Which side looks at a rule, and how often, says nothing about the copy.
     result["out"] = [l for l in result["out"] if not l.startswith((b"[sender]", b"[generator]"))]
     # Whether an access time differs depends on who looked last.

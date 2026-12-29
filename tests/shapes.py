@@ -19,7 +19,8 @@ SOURCES = ["s/f", "s/f s/g", "s/dir", "s/dir/", "s/dir s/f", "s/dir/ s/empty/", 
 DESTINATIONS = ["d/", "d", "new", "new/", "new/deep", "new/deep/", "file", "file/", "file/x", "dl", "dl/", "gone", "gone/", "d/f", "d/dir", "d/fresh", "."]
 OPTIONS = ["", "-r", "-a", "-d", "-rR", "-aR --no-implied-dirs", "-an", "-a --mkpath", "-an --mkpath", "-a --delete", "-a --delete-before", "-a --delete-after", "-ab", "-ab --backup-dir={W}/bk", "-aH",
            "-a --link-dest={W}/prev", "-an --link-dest={W}/prev", "-aH --copy-dest={W}/prev", "-au", "-a --existing", "-a --ignore-existing", "-a --remove-source-files", "-a --inplace --no-W",
-           "-a --partial-dir=.p --delay-updates", "-aK", "-aL", "-ac --no-W", "-a -m", "-rv"]
+           "-a --partial-dir=.p --delay-updates", "-aK", "-aL", "-ac --no-W", "-a -m", "-rv",
+           "-ab --backup-dir={W}/bk --suffix=~ --delete", "-aH --delay-updates --copy-dest={W}/prev"]
 
 
 def build(w):

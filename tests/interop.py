@@ -2767,7 +2767,7 @@ OPENRSYNC_DIFFERS.update({s["name"]: "speaks protocol 29, which has none" for s 
 OPENRSYNC_DIFFERS.update({n: "has no --no-inc-recursive" for n in ("hard_links_listed", "hard_links_here", "hard_links_ignoring", "hard_links_existing", "hard_links_again", "hard_links_dry")})
 OPENRSYNC_DIFFERS.update({"in_one_piece": "has no such option", "piecewise_damaged": "not checked: its --append differs"})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
-OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file", "ruled_above"))})
 
 
 def main():
