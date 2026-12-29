@@ -65,27 +65,27 @@ Copies aren't atomic as a set, only file by file, as in rsync.
 
 ## Compared with rsync
 
-brsync does what people use rsync for, at about the same speed. Median of 7
+brsync does what people use rsync for, at about the same speed. Median of 15
 runs of each, copying between two directories of one machine:
 
 | | rsync 3.5.0 | brsync | brsync takes |
 |---|---|---|---|
-| New 500 MB file | 0.25 s | 0.25 s | 0.98x |
-| 20,000 new small files (82 MB) | 0.63 s | 0.82 s | 1.29x |
-| 20,000 files, nothing to do | 0.11 s | 0.07 s | 0.61x |
-| 20,000 files, compared by checksum (`-c`) | 0.23 s | 0.27 s | 1.16x |
-| 200 MB file with 41 edits, delta | 0.15 s | 0.17 s | 1.14x |
-| 200 MB of text, compressed (`-z`) | 0.78 s | 0.68 s | 0.87x |
+| New 500 MB file | 0.24 s | 0.23 s | 0.96x |
+| 20,000 new small files (82 MB) | 0.42 s | 0.48 s | 1.13x |
+| 20,000 files, nothing to do | 0.10 s | 0.07 s | 0.64x |
+| 20,000 files, compared by checksum (`-c`) | 0.19 s | 0.20 s | 1.09x |
+| 200 MB file with 41 edits, delta | 0.15 s | 0.16 s | 1.10x |
+| 200 MB of text, compressed (`-z`) | 0.74 s | 0.66 s | 0.89x |
 
 Both send about the same: 0.7 MB for the delta, and 71.4 MB (rsync) against
 70.5 MB (brsync) for the compressed text. The largest process peaked at 7 to
 11 MiB of memory in rsync and 7 to 15 MiB in brsync. The gap grows with the
-number of files: with 200,000 of them it was 12 MiB against 82.
+number of files: with 200,000 of them it was 8 MiB against 88.
 
-Measured at commit 5b963f7 on an Apple M5 Pro, in an arm64 Debian container,
-with the defaults, which are the same in both: XXH128 and zstd. The machine had
-other work, so runs alternated between the two. No
-network was involved, and over one it usually sets the pace.
+Measured at commit 9e4c9ca on an Apple M5 Pro, in an arm64 Debian container,
+with the defaults, which are the same in both: XXH128 and zstd. Runs alternated
+between the two, with little else going on. No network was involved, and over
+one it usually sets the pace.
 `tests/bench.py build/brsync` repeats it.
 
 | | rsync 3.5.0 | brsync |
@@ -94,7 +94,7 @@ network was involved, and over one it usually sets the pace.
 | Newest protocol | 32 (33 in 3.5.2) | 33 |
 | Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
 | Memory for the file list | freed as it goes | mostly kept until the end |
-| Program size, arm64 Linux | 0.7 MB | 1.7 MB |
+| Program size, arm64 Linux | 0.7 MB | 1.9 MB |
 | Age | since 1996 | since December 2026 |
 
 A few things differ on purpose, besides those of [the daemon](#a-daemon):
@@ -108,6 +108,9 @@ A few things differ on purpose, besides those of [the daemon](#a-daemon):
   ends with status 23, where rsync stops with 11.
 - `--backup` doesn't delete a directory of yours that has the name a backup is
   to get, such as `f~`, unless it's empty. rsync deletes it with all it has.
+- With `--timeout`, a server that hangs ends the copy, after 60 times the limit
+  at most if it may only be busy with a big file. rsync goes on waiting for one
+  that it receives from.
 - When names of a `--files-from` list share directories, `--stats` counts those
   more often than rsync, which sends some of them only once.
 
