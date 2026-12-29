@@ -12,4 +12,5 @@ if [ -x "$stock" ]; then
     python3 tests/daemon_conf.py build/brsync --rsync "$stock"
     python3 tests/shapes.py build/brsync --rsync "$stock" --step 43
     python3 tests/scale.py build/brsync --rsync "$stock"
+    python3 tests/permissions.py build/brsync --rsync "$stock" --step 197
 fi
