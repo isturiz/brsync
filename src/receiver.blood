@@ -404,11 +404,7 @@ priv fn Receiver.look_elsewhere(r: Receiver, mut others: Vec<Tree>, k: u64, path
 /// How many directories `path` lacks, itself included.
 priv fn Receiver.count_missing(r: Receiver, o: Options, path: Vec<u8>) -> u64 needs { std.os.Libc, Posix } fails { std.os.Errno } {
     if path.is_empty() { return 0 }
-    let there: Option<Meta> = if o.confined {
-        let here = Tree.open_inside(o.own_root, r.filter.hidden)?
-        defer Tree.close(move here)
-        here.stat(path)?
-    } else { stat_trusted(o.trust_dest(), path)? }
+    let there: Option<Meta> = if o.confined { stat_confined(path, o.own_root, r.filter.hidden)? } else { stat_trusted(o.trust_dest(), path)? }
     if there.is_some() { 0 } else { r.count_missing(o, parent_of(path).to_vec())? + 1 }
 }
 
@@ -429,14 +425,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     }
     for dir in o.alt_dirs { if o.confined && r.hides_option(dest, dir, true) { fail Fault.new(EXIT_SYNTAX, "this daemon refuses the directory ${shown(dir)}") } }
     let there: Option<Meta> = try {
-        if o.confined {
-            let here = Tree.open_inside(o.own_root, r.filter.hidden)?
-            defer Tree.close(move here)
-            let m: Option<Meta> = here.stat(bare)?
-            if m is .Some(l) && is_link(l.mode) && here.linked_dir(bare) is .Some(d) { .Some(d) } else { m }
-        } else {
-            stat_trusted(o.trust_dest(), dest)?
-        }
+        if o.confined { stat_confined(bare, o.own_root, r.filter.hidden)? } else { stat_trusted(o.trust_dest(), dest)? }
     } catch {
         // There's no making a path through a file.
         e => fail Fault.os(if o.mkpath && e.code == std.os.ENOTDIR { EXIT_FILE_IO } else { EXIT_FILE_SELECT }, "can't look at ${shown(dest)}", e),

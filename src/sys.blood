@@ -418,6 +418,26 @@ pub fn Tree.open_inside(own_root: bool, hidden: Vec<Rule>) -> Tree needs { std.o
     t
 }
 
+/// What is at `path` below the current directory, at the end of its symlinks. `.None` when nothing
+/// is, and the symlink itself when it leads out to a file, which can take its place. A symlink that
+/// leads out to a directory is an error, and so is one on the way, or a file there. `own_root` and
+/// `hidden` are the same as for [[Tree.open_module]].
+pub fn stat_confined(path: [u8], own_root: bool, hidden: Vec<Rule>) -> Option<Meta> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    let here = Tree.open_inside(own_root, hidden)?
+    defer Tree.close(move here)
+    let real: Vec<u8> = here.lead(path)? ?? {
+        let link: Meta = here.stat(path)? ?? fail std.os.Errno { code: std.os.ELOOP }
+        let behind: Meta = try { Meta.from_stat(here.parent(path)?.fstatat_bytes(leaf_of(path), 0)?) } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { return .None } else { fail std.os.Errno { code } },
+        }
+        return if is_dir(behind.mode) { fail std.os.Errno { code: std.os.ELOOP } } else { .Some(link) }
+    }
+    let leaf: Vec<u8> = if real.is_empty() { b".".to_vec() } else { leaf_of(real).to_vec() }
+    try { .Some(Meta.from_stat(here.hold(real)?.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?)) } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail std.os.Errno { code } },
+    }
+}
+
 /// Opens `path` below the current directory. A symlink on the way has to stay there. `own_root` and
 /// `hidden` are the same as for [[Tree.open_module]].
 pub fn Tree.open_confined(path: [u8], own_root: bool, hidden: Vec<Rule>) -> Tree needs { std.os.Libc, Posix } fails { std.os.Errno } {
@@ -469,23 +489,29 @@ pub fn Tree.dir(mut t: Tree, path: [u8]) -> std.os.BorrowedDirFd from { t } need
     t.walk(path)?
 }
 
-/// Replaces the symlinks in `path` with where they lead. One that leads out of the tree, or
-/// starts at the root of the file system when that isn't the tree's, fails as a loop would.
+/// Replaces the symlinks in `path` with where they lead. One that leads out of the tree fails as a
+/// loop would.
 pub fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    t.lead(path)? ?? fail std.os.Errno { code: std.os.ELOOP }
+}
+
+/// The same, with `.None` for a path that leads out of the tree, or starts at the root of the file
+/// system when that isn't the tree's.
+priv fn Tree.lead(mut t: Tree, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, Posix } fails { std.os.Errno } {
     let done: Vec<u8> = []
     let rest: Vec<u8> = if t.base is .Some(b) { join_bytes(join_bytes(b, b"/"), path) } else { path.to_vec() }
     let hops: u64 = 0
     loop {
         let start: u64 = 0
         while start < rest.len() && rest[start] == '/' { start += 1 }
-        if start == rest.len() { return done }
+        if start == rest.len() { return .Some(done) }
         let end: u64 = std.bytes.find_byte(rest, start, rest.len(), '/')
         let part: Vec<u8> = rest[start..end].to_vec()
         rest = rest[end..rest.len()].to_vec()
         if std.bytes.eq(part, b".") { continue }
         if std.bytes.eq(part, b"..") {
             // Above the root there's only the root.
-            if done.is_empty() && !t.own_root { fail std.os.Errno { code: std.os.ELOOP } }
+            if done.is_empty() && !t.own_root { return .None }
             done = parent_of(done).to_vec()
             continue
         }
@@ -501,7 +527,8 @@ pub fn Tree.resolve(mut t: Tree, path: [u8]) -> Vec<u8> needs { std.os.Libc, Pos
             continue
         }
         hops += 1
-        if hops > 40 || (target[0] == '/' && !t.own_root) { fail std.os.Errno { code: std.os.ELOOP } }
+        if hops > 40 { fail std.os.Errno { code: std.os.ELOOP } }
+        if target[0] == '/' && !t.own_root { return .None }
         if target[0] == '/' { done = Vec.new() }
         rest = join_bytes(target, rest)
     }
