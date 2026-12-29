@@ -187,7 +187,7 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if direction != "pull" and any("-R" in o.split() for o in options): s = r.choice([s, "./src", "src/", "./src/", "././src", "src/./a", "./src/a/"])
     if r.random() < 0.15 and not any("--files-from" in o for o in options):
         # Not a tree: a directory without anything, one file, or nothing at all.
-        os.makedirs(f"{work}/bare"); alone = [p for p in files_of(f"{work}/src") if os.path.isfile(p) and not os.path.islink(p)] or [f"{work}/bare"]
+        os.makedirs(f"{work}/bare"); os.utime(f"{work}/bare", (T0, T0)); alone = [p for p in files_of(f"{work}/src") if os.path.isfile(p) and not os.path.islink(p)] or [f"{work}/bare"]
         s = r.choice([f"{work}/bare", f"{work}/bare/", r.choice(alone), f"{work}/src/none"])
     remote, place = [f"--rsync-path={server}", "-e", ctx.rsh] if direction != "local" and not ctx.ports else [], work
     if ctx.ports:
@@ -235,6 +235,13 @@ def run(client, server, direction, options, work, case_seed, ctx):
     # for more that has no backup, when it writes in place.
     if any("--safe-links" in o for o in options): result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
     result["files"] = {k: v for k, v in result["files"].items() if not (k == b"kept" or k.startswith(b"kept/")) or not v[0].startswith("0o4") or any(n.startswith(k + b"/") and not w[0].startswith("0o4") for n, w in result["files"].items())}
+    # Stock rsync makes a directory for backups inside the destination when that has its time already, and lists it for that
+    # the next time.
+    if any("--backup-dir=." in w for w in flat): result["out"] = [l for l in result["out"] if l != b".d..t...... ./"]
+    # With an old protocol and a name that sorts before ".", it doesn't apply --chmod to a new destination.
+    if "--protocol=28" in flat and any(w.startswith("--chmod") for w in flat): result["files"] = {k: v for k, v in result["files"].items() if k != b"new"}
+    # In a dry run under "fake super" it lists directories as new that --compare-dest has, and that a real run doesn't list.
+    if "-n" in flat and any(w.startswith("fake super") for w in settings) and any("-dest=" in w for w in flat): result["out"] = [l for l in result["out"] if not l.startswith(b"cd+++++++++")]
     # A dry run only tells of backups that it doesn't make.
     if "-n" in flat: result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
     # With -R the directories around the trees count as well, and other cases change them meanwhile.
@@ -268,6 +275,12 @@ def differences(want, got):
     # It refuses some options with old protocols that brsync has no trouble with.
     if b"requires protocol" in want["err"] and got["status"] == 0: return out
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
+    # After an error at the source, stock rsync still deletes in the directories that it was through with. Ours stops when
+    # it hears of the error, so it may leave more than that, but never less.
+    stopped = b"IO error encountered -- skipping file deletion"
+    if stopped in got["out"]:
+        got["files"] = {k: v for k, v in got["files"].items() if k in want["files"]}
+        want["out"], got["out"] = ([l for l in r["out"] if l != stopped and not l.startswith(b"*deleting")] for r in (want, got))
     # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
     if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}
     # With a list of names, ours may take more `..` away from where a symlink leads.
