@@ -965,7 +965,7 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     }
     if o.ignore_existing && there is .Some(m) && !(is_dir(mode) && (is_dir(m.mode) || is_link(m.mode))) {
         if o.info.skip > 0 {
-            let same: bool = if is_reg(mode) { r.is_current(o, mut tree, i, path, m) } else { is_same_special(mut tree, path, r.list[i], m, r.fake) }
+            let same: bool = if is_reg(mode) { r.is_current(mut c, o, mut tree, i, path, m)? } else { is_same_special(mut tree, path, r.list[i], m, r.fake) }
             let how: str = if (m.mode & S_IFMT) != (mode & S_IFMT) { "type change" } else if !same { "file change" }
                 else if r.differences(o, r.list[i], m) != 0 { "attr change" } else { "uptodate" }
             c.inform("${shown(path)} exists${if o.info.skip > 1 { " ($how)" } else { "" }}")?
@@ -998,9 +998,9 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         if o.info.skip > 0 { c.inform("${shown(path)} is newer")? }
         return
     }
-    if !settled && there is .Some(m) && r.is_complete(o, i, m) && r.list[i].hard.is_some() && !r.is_current(o, mut tree, i, path, m) { return }
-    if r.list[i].hard is .Some(group) && !(r.alternatives > 0 && o.alt_use is .Skip && r.has_whole_group(o, mut tree, mut others, group)) {
-        if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(o, mut tree, mut others, group, i)) }
+    if !settled && there is .Some(m) && r.is_complete(o, i, m) && r.list[i].hard.is_some() && !r.is_current(mut c, o, mut tree, i, path, m)? { return }
+    if r.list[i].hard is .Some(group) && !(r.alternatives > 0 && o.alt_use is .Skip && r.has_whole_group(mut c, o, mut tree, mut others, group)?) {
+        if r.leaders.lookup(group).is_none() { r.leaders.insert(group, r.choose_leader(mut c, o, mut tree, mut others, group, i)?) }
         if r.leaders.lookup(group) != Option.Some(i) {
             // Another name of a file handled before. It may still be on its way.
             if r.ready.contains(group) || o.dry_run { r.link_to_leader(mut c, o, mut tree, mut others, i, true, false)? } else {
@@ -1023,8 +1023,8 @@ priv fn Receiver.handle(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
         if o.info.name > 0 { c.inform("ignoring unsafe symlink \"${shown(path)}\" -> \"${shown(e.target)}\"")? }
         return
     }
-    let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(o, mut others, i, path) } else { .None }
-    if other is .Some(f) && f.exact() && r.settles_elsewhere(o, mut tree, mut others, i) && (o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut others[f.tree], path)?) {
+    let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(mut c, o, mut others, i, path)? } else { .None }
+    if other is .Some(f) && f.exact() && r.settles_elsewhere(mut c, o, mut tree, mut others, i)? && (o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut others[f.tree], path)?) {
         r.announce_found(mut c, o, mut others, i, path, f, if o.alt_use is .Link { ITEM_LOCAL | ITEM_NAME_FOLLOWS } else { 0 })?
         if o.alt_use is .Link { r.mark_ready(i) }
         return
@@ -1209,7 +1209,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         there = .None
     }
     let e: Entry = r.list[i]
-    let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(o, mut others, i, path) } else { .None }
+    let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(mut c, o, mut others, i, path)? } else { .None }
     // The destination that was made for this counts as new.
     let made: bool = r.fresh && e.is_root()
     let wanted: u32 = r.final_mode(o, e, if made { .None } else { there })
@@ -1221,7 +1221,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
         let flags: u32 = r.all_differences(o, mut tree, path, i, m)
         let told: u32 = if made { ITEM_LOCAL | ITEM_NEW } else { flags }
         let wants: Option<Vec<u64>> = r.xattr_change(o, mut tree, path, i, true)
-        if made && r.alternatives > 0 && r.best_elsewhere(o, mut others, i, path) is .Some(f) { r.announce_found(mut c, o, mut others, i, path, f, ITEM_LOCAL)? }
+        if made && r.alternatives > 0 && r.best_elsewhere(mut c, o, mut others, i, path)? is .Some(f) { r.announce_found(mut c, o, mut others, i, path, f, ITEM_LOCAL)? }
         else if told != 0 || wants.is_some() || (o.itemize && (o.itemize_all || o.info.name > 1)) { r.announce(mut c, o, i, told, Vec.new(), wants)? }
         if !o.dry_run {
             if r.fake { drop_privileges(mut tree, path) }
@@ -1395,7 +1395,7 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
     if there is .Some(m) {
         if is_reg(m.mode) {
             if r.replaced_from_elsewhere(mut c, o, mut tree, mut others, i, path, m)? { return }
-            if r.is_current(o, mut tree, i, path, m) {
+            if r.is_current(mut c, o, mut tree, i, path, m)? {
                 r.settle(mut c, o, mut tree, i, path, m)?
                 confirm(mut c, o, i)?
                 r.mark_ready(i)
@@ -1421,8 +1421,8 @@ priv fn Receiver.check_file(mut r: Receiver, mut c: Conn, o: Options, mut tree: 
         if o.checksum { flags = flags | ITEM_CHANGE }
         if !o.times { flags = flags | ITEM_TIME }
     } else {
-        if r.best_elsewhere(o, mut others, i, path) is .Some(f) {
-            if f.exact() && r.settles_elsewhere(o, mut tree, mut others, i) && (o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut others[f.tree], path)?) {
+        if r.best_elsewhere(mut c, o, mut others, i, path)? is .Some(f) {
+            if f.exact() && r.settles_elsewhere(mut c, o, mut tree, mut others, i)? && (o.alt_use is .Skip || o.dry_run || r.link_from(mut c, o, mut tree, mut others[f.tree], path)?) {
                 r.announce_found(mut c, o, mut others, i, path, f, if o.alt_use is .Link { ITEM_LOCAL | ITEM_NAME_FOLLOWS } else { 0 })?
                 confirm(mut c, o, i)?
                 if o.alt_use is .Link { r.mark_ready(i) }
@@ -1465,14 +1465,14 @@ priv fn Found.exact(f: Found) -> bool {
 
 /// The version to use of what's at `path` in those directories: the first that's right in every
 /// way, or else the first with the right contents, or else the first at all.
-priv fn Receiver.best_elsewhere(mut r: Receiver, o: Options, mut others: Vec<Tree>, i: u64, path: Vec<u8>) -> Option<Found> needs { std.os.Libc, Posix, XattrSys } {
+priv fn Receiver.best_elsewhere(mut r: Receiver, mut c: Conn, o: Options, mut others: Vec<Tree>, i: u64, path: Vec<u8>) -> Option<Found> needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     let best: Option<Found> = .None
     let mode: u32 = r.list[i].mode
     for k in 0..r.alternatives {
         let .Some(m) = r.look_elsewhere(mut others, k, path) else { continue }
         if (m.mode & S_IFMT) != (mode & S_IFMT) { continue }
         let differs: u32 = r.differences(o, r.list[i], m) | (if r.xattr_change(o, mut others[k], path, i, true).is_some() { ITEM_XATTR } else { 0 }) | r.acl_change(o, mut others[k], path, i)
-        let current: bool = if is_dir(mode) { true } else if is_reg(mode) { r.is_current(o, mut others[k], i, path, m) } else { is_same_special(mut others[k], path, r.list[i], m, r.fake) }
+        let current: bool = if is_dir(mode) { true } else if is_reg(mode) { r.is_current(mut c, o, mut others[k], i, path, m)? } else { is_same_special(mut others[k], path, r.list[i], m, r.fake) }
         let found = Found { tree: k, meta: m, differs, current }
         if found.exact() { return .Some(found) }
         if best is .Some(b) && (b.current || !current) { continue }
@@ -1482,24 +1482,24 @@ priv fn Receiver.best_elsewhere(mut r: Receiver, o: Options, mut others: Vec<Tre
 }
 
 /// Whether `--compare-dest` has all the names of a file with several. If not, they are all made.
-priv fn Receiver.has_whole_group(mut r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64) -> bool needs { std.os.Libc, Posix, XattrSys } {
+priv fn Receiver.has_whole_group(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64) -> bool needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     if r.whole_groups.lookup(group) is .Some(known) { return known }
     let whole: bool = true
     for k in r.groups_of.lookup(group) ?? Vec.new() {
         // What's here is nobody's business with --ignore-existing.
         if o.ignore_existing && (try { tree.stat(r.path(k))? } catch { std.os.Errno { .. } => .None }).is_some() { continue }
-        if !(r.best_elsewhere(o, mut others, k, r.path(k)) is .Some(f) && f.exact()) { whole = false; break }
+        if !(r.best_elsewhere(mut c, o, mut others, k, r.path(k))? is .Some(f) && f.exact()) { whole = false; break }
     }
     r.whole_groups.insert(group, whole)
     whole
 }
 
 /// Whether finding an exact version of entry `i` elsewhere is all there is to do.
-priv fn Receiver.settles_elsewhere(mut r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, i: u64) -> bool needs { std.os.Libc, Posix, XattrSys } {
+priv fn Receiver.settles_elsewhere(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, i: u64) -> bool needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     match o.alt_use {
         .Copy => false,
         .Link => true,
-        .Skip => if r.list[i].hard is .Some(group) { r.has_whole_group(o, mut tree, mut others, group) } else { true },
+        .Skip => if r.list[i].hard is .Some(group) { r.has_whole_group(mut c, o, mut tree, mut others, group)? } else { true },
     }
 }
 
@@ -1607,8 +1607,8 @@ priv fn Receiver.replaced_from_elsewhere(mut r: Receiver, mut c: Conn, o: Option
     needs { std.os.Libc, Posix, XattrSys } fails { Fault }
 {
     if r.alternatives == 0 || o.alt_use is .Copy { return false }
-    let .Some(f) = r.best_elsewhere(o, mut others, i, path) else { return false }
-    if !f.exact() || !r.settles_elsewhere(o, mut tree, mut others, i) { return false }
+    let .Some(f) = r.best_elsewhere(mut c, o, mut others, i, path)? else { return false }
+    if !f.exact() || !r.settles_elsewhere(mut c, o, mut tree, mut others, i)? { return false }
     let link: bool = o.alt_use is .Link
     if link && f.meta.dev == m.dev && f.meta.ino == m.ino { return false }
     if !o.dry_run {
@@ -1617,7 +1617,7 @@ priv fn Receiver.replaced_from_elsewhere(mut r: Receiver, mut c: Conn, o: Option
             if link { others[f.tree].parent(path)?.link_at_bytes(leaf_of(path), tree.parent(path)?, temp, 0)? }
         } catch { std.os.Errno { .. } => return false }
         // Stock rsync loses the old version here, even with --backup.
-        let keeps: bool = o.backup && !r.is_current(o, mut tree, i, path, m)
+        let keeps: bool = o.backup && !r.is_current(mut c, o, mut tree, i, path, m)?
         if keeps && !r.back_up(mut c, o, mut tree, path, link)? { r.drop_name(mut tree, path, temp); return true }
         try {
             let dir = tree.parent(path)?
@@ -1754,12 +1754,13 @@ priv fn without_climbing(path: [u8]) -> Vec<u8> {
     if out.is_empty() { b".".to_vec() } else { out }
 }
 
-priv fn Receiver.is_current(r: Receiver, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc, Posix } {
+priv fn Receiver.is_current(r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64, path: Vec<u8>, m: Meta) -> bool needs { std.os.Libc, Posix } fails { Fault } {
     let e: Entry = r.list[i]
     if m.size != e.size { return false }
     if o.checksum {
-        return try { file_digest(tree.parent(path)?, leaf_of(path), r.seeding.list_kind, o.open_noatime)? == e.digest } catch {
+        return try { file_digest(mut c, tree.parent(path)?, leaf_of(path), r.seeding.list_kind, o.open_noatime)? == e.digest } catch {
             std.os.Errno { .. } => false,
+            Fault { code, message } => fail Fault { code, message },
         }
     }
     if o.size_only { return true }
@@ -1937,11 +1938,11 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
             if trouble != 0 { .Failed } else if good { .Good } else { .Damaged }
         }
     } catch {
-        // The connection died. What arrived is only worth keeping if the user said so.
+        // The connection died. What arrived is only worth keeping if the user said so, or if it has a place of its own.
         Fault { code, message } => {
             close_raw(basis_raw)
             close_raw(out_raw)
-            if out_raw >= 0 && !o.inplace { let _ = r.need_partial_dir(o, mut others) ?? (); r.drop_temp(o, o.partial, mut tree, mut others, path, temp) }
+            if out_raw >= 0 && !o.inplace { let _ = r.need_partial_dir(o, mut others) ?? (); r.drop_temp(o, o.partial || o.delay_updates, mut tree, mut others, path, temp) }
             fail Fault { code, message }
         },
     }
@@ -2094,6 +2095,7 @@ priv fn rebuild_contents(
         // What's here stays, and only what comes after it arrives.
         let had: u64 = std.num.min(head.file_len(), basis_size)
         while append is .Verify && written < had {
+            c.step()?
             let to: u64 = std.num.min(written + 262144, had)
             hasher.update(basis.view(written, to))
             written = to
@@ -2103,6 +2105,8 @@ priv fn rebuild_contents(
     }
     loop {
         c.show_progress(written, size, false)
+        // What's copied from the old file needs nothing from the other side.
+        c.step()?
         match tokens.next(mut c)? {
             .End => break,
             .Data => {
@@ -2363,7 +2367,7 @@ priv fn Receiver.finish_links(mut r: Receiver, mut c: Conn, o: Options, mut tree
 
 /// Which name of a group gets the contents, and the others a link to it. The first that's here
 /// already is the one to update, or not even that. Entry `i` is the first of the group to come.
-priv fn Receiver.choose_leader(mut r: Receiver, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64, i: u64) -> u64 needs { std.os.Libc, Posix, XattrSys } {
+priv fn Receiver.choose_leader(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, mut others: Vec<Tree>, group: u64, i: u64) -> u64 needs { std.os.Libc, Posix, XattrSys } fails { Fault } {
     let last: u64 = i
     for k in r.groups_of.lookup(group) ?? Vec.new() {
         if k < i { continue }
@@ -2372,7 +2376,7 @@ priv fn Receiver.choose_leader(mut r: Receiver, o: Options, mut tree: Tree, mut 
         // The daemon doesn't take this one, so the others can't wait for it.
         if r.filter.hides(r.path(k), false) { continue }
         // What's here is nobody's business with --ignore-existing, and what isn't, with --existing.
-        if here && !o.ignore_existing && !(there is .Some(m) && (r.is_newer(o, k, m) || r.is_complete(o, k, m) && !r.is_current(o, mut tree, k, r.path(k), m))) { let _ = r.updating.insert(group); return k }
+        if here && !o.ignore_existing && !(there is .Some(m) && (r.is_newer(o, k, m) || r.is_complete(o, k, m) && !r.is_current(mut c, o, mut tree, k, r.path(k), m)?)) { let _ = r.updating.insert(group); return k }
         if here || o.existing || o.ignore_existing && there.is_some() { continue }
         // It can come from --link-dest and its relatives.
         for n in 0..r.alternatives { if is_reg(r.list[k].mode) && r.look_elsewhere(mut others, n, r.path(k)) is .Some(m) && is_reg(m.mode) { let _ = r.updating.insert(group); return k } }
@@ -2400,11 +2404,11 @@ priv fn Receiver.link_to_leader(mut r: Receiver, mut c: Conn, o: Options, mut tr
     }
     if there is .Some(m) && is_dir(m.mode) && !r.clear_way(mut c, o, mut tree, to, m)? { return }
     if announce {
-        let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(o, mut others, i, to) } else { .None }
+        let other: Option<Found> = if there.is_none() && r.alternatives > 0 { r.best_elsewhere(mut c, o, mut others, i, to)? } else { .None }
         let timeless: u32 = if is_timeless(o, r.list[i].mode) { ITEM_TIME } else { 0 }
         // With --link-dest, a link that was there in that other directory as well isn't news.
         let known: bool = if o.alt_use is .Link && other is .Some(f) && f.exact() {
-            let source: Option<Meta> = if o.dry_run && r.best_elsewhere(o, mut others, leader, from) is .Some(g) && g.exact() { .Some(g.meta) } else { old }
+            let source: Option<Meta> = if o.dry_run && r.best_elsewhere(mut c, o, mut others, leader, from)? is .Some(g) && g.exact() { .Some(g.meta) } else { old }
             source is .Some(a) && a.dev == f.meta.dev && a.ino == f.meta.ino
         } else { false }
         let flags: u32 = ITEM_NEW

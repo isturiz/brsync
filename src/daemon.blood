@@ -162,7 +162,7 @@ pub fn run_with_daemon(
     let peer: Option<Peer> = reach_daemon(mut c, o, address, port)?
     let watcher: std.sys.SignalWatcher = watch_signals(mut c)?
     defer std.sys.Signals.close(move watcher) ?? ()
-    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    c.limit_silence(o.timeout, o.checksum)
     let result: Result<Option<u8>, Fault> = try talk_to_daemon(mut c, mut o, address, sending, far_paths, local, dest)
     if peer is .Some(p) {
         match result {
@@ -719,7 +719,7 @@ priv fn Guest.host(v: Guest, mut c: Conn, vars: Vec<(str, str)>, before: Option<
     o.munge_links = munge
     o.tame_links = !munge && !o.own_root
     try { v.module.settle(mut o, jailed, vars)? } catch { e => { refusal = .Some(e) } }
-    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() } else { c.timeout_ms = -1 }
+    c.limit_silence(o.timeout, o.checksum)
     serve(mut c, mut o, true, refusal)
 }
 

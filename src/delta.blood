@@ -305,6 +305,7 @@ priv fn send_rest(
     let stats = DeltaStats {}
     let done: u64 = 0
     while done < w.size {
+        c.step()?
         let to: u64 = std.num.min(done + LITERAL_HIGH, w.size)
         if done < had { to = std.num.min(to, had) }
         if done >= had || verify {
@@ -335,6 +336,7 @@ priv fn send_matches(
     // The block after the last match is the likeliest next one.
     let hope: u64 = 0
     while at + shortest <= size {
+        c.step()?
         let first_len: u64 = std.num.min(s.block, size - at)
         let to: u64 = std.num.min(size, std.num.max(at + first_len, done + LITERAL_HIGH) + 65536)
         let data: [u8] = w.view(done, to)
@@ -372,7 +374,7 @@ priv fn send_matches(
             stats.blocks += 1
             at = done + i + len
             done = at
-            if block & 63 == 0 { c.show_progress(done, size, false) }
+            if block & 63 == 0 { c.show_progress(done, size, false); c.step()? }
             hope = block + 1
         } else {
             at = done + i

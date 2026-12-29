@@ -512,7 +512,7 @@ priv fn ListReader.next_entry(mut r: ListReader, mut c: Conn, flags: u32, f: Fie
     e.size = c.read_varlong(3)?
     if e.size < 0 { fail Fault.stream("a file of negative size") }
     if flags & X_SAME_TIME == 0 {
-        r.last.mtime = if modern { c.read_varlong(4)? } else { c.read_i32()?.to_i64() }
+        r.last.mtime = if modern { c.read_varlong(4)? } else { c.read_i32()?.to_u32().to_i64() }
     }
     e.mtime = r.last.mtime
     if c.protocol >= 31 && flags & X_NSEC != 0 {

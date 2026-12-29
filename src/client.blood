@@ -187,6 +187,30 @@ priv fn c_text(text: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.o
     try { std.ffi.CStr.from_bytes(text)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
 }
 
+/// How long a process may take to end once a copy has failed, and then after it was told to.
+priv const LEAVE_MS: u64 = 10_000
+priv const LEAVE_NOW_MS: u64 = 1_000
+
+/// Waits for the process to end, up to `patience` milliseconds, and then ends it. A remote shell
+/// whose connection is dead wouldn't do it by itself. Answers its exit status.
+priv fn Peer.wait_or_end(p: Peer, patience: u64) -> u8 needs { std.os.Libc, std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    for (signal, limit) in [(std.os.SIGTERM, patience), (std.sys.SIGKILL, LEAVE_NOW_MS)] {
+        let until: u64 = std.perf.now_ns() + limit * 1_000_000
+        loop {
+            // Not ended yet is 0.
+            if (std.sys.ProcSys.wait(p.pid, mut status, std.sys.WNOHANG) ?? 0) == p.pid { return ended_with(status) }
+            if std.perf.now_ns() >= until { break }
+            let none = std.os.poll_batch(-1, 0)
+            let _ = std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), 5) ?? 0
+        }
+        let _ = std.sys.ProcSys.kill(p.pid, signal)
+    }
+    p.wait()
+}
+
+priv fn ended_with(status: std.sys.SpawnStatus) -> u8 { if status.value & 0x7f != 0 { EXIT_SIGNAL } else { ((status.value >> 8) & 0xff).to_u8() } }
+
 /// Waits for the process to end. Answers its exit status.
 pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
     let status = std.sys.SpawnStatus { value: 0 }
@@ -195,7 +219,7 @@ pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
             std.os.Errno { code } => if code != std.os.EINTR { return EXIT_IPC },
         }
     }
-    if status.value & 0x7f != 0 { 20 } else { ((status.value >> 8) & 0xff).to_u8() }
+    ended_with(status)
 }
 
 /// Closes the connection to a process and waits for it. Answers the status of the whole run, which
@@ -203,7 +227,10 @@ pub fn Peer.wait(p: Peer) -> u8 needs { std.sys.ProcSys } {
 pub fn Peer.finish(p: Peer, mut c: Conn, result: Result<u8, Fault>) -> u8 needs { std.os.Libc, std.sys.ProcSys } fails { Fault } {
     // After a failure the pipes may still be open, and the peer waiting for more.
     c.abandon()
-    let status: u8 = p.wait()
+    let status: u8 = match result {
+        .Ok(_) => p.wait(),
+        .Err(e) => p.wait_or_end(if e.code == EXIT_SIGNAL || e.code == EXIT_TIMEOUT { LEAVE_NOW_MS } else { LEAVE_MS }),
+    }
     match result {
         .Ok(code) => if code == 0 { status } else { code },
         .Err(e) => {
@@ -235,9 +262,10 @@ pub fn remote_command(o: Options, shell: Vec<u8>, address: str, named: bool) -> 
     argv
 }
 
-/// Turns the signals that ask a process to end into a failure of the connection.
+/// Turns the signals that ask a process to end into a failure of the connection. Stock rsync sends
+/// SIGUSR1 to the server that it started.
 pub fn watch_signals(mut c: Conn) -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fault } {
-    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([.Int, .Term, .Hup, .Usr1])? } catch {
         e => { let _ = e; fail Fault.new(EXIT_IPC, "can't watch for signals") },
     }
     if std.sys.Signals.poll_fd(w) is .Some(fd) { c.signal_fd = fd.raw_fd() }
@@ -490,7 +518,7 @@ pub fn run_role(mut c: Conn, mut o: Options, sending: bool, greeted: bool, dest:
         set_nonblocking(c.in_fd)
         set_nonblocking(c.out_fd)
     }
-    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    c.limit_silence(o.timeout, o.checksum)
     c.tape.fd = o.tape_fd
     c.quiet = o.quiet
     c.info = o.info
@@ -612,7 +640,7 @@ pub fn run_server(mut o: Options, args: Vec<Vec<u8>>, in_fd: i32, out_fd: i32) -
     c.is_server = true
     set_nonblocking(in_fd)
     set_nonblocking(out_fd)
-    if o.timeout > 0 { c.timeout_ms = (o.timeout * 1000).to_i32() }
+    c.limit_silence(o.timeout, o.checksum)
     serve(mut c, mut o, false, .None)
 }
 
@@ -668,6 +696,7 @@ pub fn serve(mut c: Conn, mut o: Options, greeted: bool, refusal: Option<Fault>)
     } catch {
         Fault { code, message } => {
             c.log.keep("brsync: $message (code $code)")
+            c.last_words()
             try {
                 // An interruption usually reaches both ends at once, and the client reports it.
                 if code != EXIT_SIGNAL { c.write_message(MSG_ERROR, "brsync: $message\n")? }

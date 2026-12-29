@@ -9,6 +9,7 @@ rsync's wire protocol in Blood. One package, sources and unit tests in `src/`.
   and `tests/shapes.py build/brsync --step 17` for sources and destinations of every kind, also through a daemon.
   `tests/scale.py build/brsync` copies thousands of files: do it after touching who waits for whom.
   `tests/permissions.py build/brsync --step 197` copies as a user who may not list, enter or write some directories.
+  `tests/edges.py build/brsync` has the longest names, the oldest times, and copies that are stopped or time out.
   `tests/linux.sh` runs it all against stock rsync in a container.
 - Stock rsync is the measure of what an option does. When unsure, record a session of it.
 - Don't open rsync's own source: it's GPL and this is MIT. openrsync (ISC) is fine.
