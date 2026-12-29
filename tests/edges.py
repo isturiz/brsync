@@ -154,6 +154,14 @@ def waits(ours, ref, word):
         try: status = p.wait(15)
         except subprocess.TimeoutExpired: p.kill(); status = p.wait()
         yield running and status == 20 and time.time() - start < 3, f"waits, {name}: {status} after {time.time() - start:.1f} s"
+    # Work on one side only, which has to clean up after itself.
+    clean("s", "d", "p"); os.makedirs("s"); os.makedirs("d"); os.makedirs("p")
+    with open("p/huge", "wb") as f: f.truncate(60 << 30)
+    os.link("p/huge", "s/huge"); p = subprocess.Popen(command(ours, ours, "local", "-aS --copy-dest=../p"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(1); servers = [pid for pid, text in children(p.pid) if "--server" in text]
+    for pid in servers: os.kill(pid, signal.SIGTERM)
+    try: status = p.wait(15)
+    except subprocess.TimeoutExpired: p.kill(); status = p.wait()
+    yield servers and status == 20 and not os.listdir("d"), f"waits, a copy from --copy-dest: {status}, left {os.listdir('d')}"; clean("p")
 
 
 def takes(seconds):

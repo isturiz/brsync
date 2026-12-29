@@ -1545,7 +1545,11 @@ priv fn Receiver.copy_from_elsewhere(mut r: Receiver, mut c: Conn, o: Options, m
             r.put_in_place(mut c, o, mut tree, mut others, i, path, temp, raw, .None, .None)?
             true
         } catch {
-            Fault { code, message } => { close_raw(raw); fail Fault { code, message } },
+            Fault { code, message } => {
+                close_raw(raw)
+                if raw >= 0 && !o.inplace { r.drop_temp(mut c, o, false, mut tree, mut others, path, temp) }
+                fail Fault { code, message }
+            },
             std.os.Errno { code } => {
                 c.complain("can't copy \"${shown(path)}\" from another directory: ${std.os.Errno { code }.message()} ($code)")?
                 false
@@ -1963,7 +1967,11 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
     if outcome is .Good {
         try { r.put_in_place(mut c, o, mut tree, mut others, i, path, temp, out_raw, there, like)? } catch {
             std.os.Errno { code } => { trouble = code; outcome = .Failed },
-            Fault { code, message } => fail Fault { code, message },
+            Fault { code, message } => {
+                close_raw(out_raw)
+                if out_raw >= 0 && !o.inplace { r.drop_temp(mut c, o, o.partial || o.delay_updates, mut tree, mut others, path, temp) }
+                fail Fault { code, message }
+            },
         }
     }
     close_raw(out_raw)
