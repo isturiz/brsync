@@ -265,6 +265,19 @@ priv fn Pieces.forget(mut p: Pieces, mut list: Vec<Entry>) {
     p.done += 1
 }
 
+/// Whether the file `m` is the one that a copy to `place` has as `name`, or as `place` itself.
+priv fn is_at(m: Meta, place: [u8], name: [u8]) -> bool needs { std.os.Libc } {
+    for path in [join_path(place, name), place.to_vec()] {
+        let there: Meta = try {
+            let here: std.os.DirFd = std.os.DirFd.open_path_bytes(b".", true)?
+            defer std.os.DirFd.close_quiet(move here)
+            Meta.from_stat(here.borrow_dir().fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?)
+        } catch { std.os.Errno { .. } => continue }
+        if there.dev == m.dev && there.ino == m.ino { return true }
+    }
+    false
+}
+
 /// `--remove-source-files`: deletes what the receiver says it has.
 priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: Vec<Tree>) needs { std.os.Libc, Posix } fails { Fault } {
     if c.confirmed.is_empty() { return }
@@ -291,6 +304,10 @@ priv fn remove_confirmed(mut c: Conn, o: Options, list: Vec<Entry>, mut trees: V
             }
             if m.size != e.size && is_reg(e.mode) || m.mtime != e.mtime || (m.mode & S_IFMT) != (e.mode & S_IFMT) {
                 c.complain("not removing \"$name\", which has changed")?
+                continue
+            }
+            if o.lands_in is .Some(place) && is_at(m, place, e.name) {
+                c.complain("not removing \"$name\": it's also the file at the destination")?
                 continue
             }
             dir.unlink_at_bytes(leaf_of(e.name), 0)?

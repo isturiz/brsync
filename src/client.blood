@@ -322,6 +322,7 @@ pub fn run_client(mut o: Options) -> u8
     } else {
         // Both ends are here: the other one is another copy of this program.
         o.local = true
+        if sending && dest is .Local { path } { o.lands_in = .Some(if path.is_empty() { b".".to_vec() } else { path.clone() }) }
         let me: str = try { std.sys.Process.self_path()? } catch { e => { let _ = e; fail Fault.new(EXIT_IPC, "can't find this program's own file") } }
         argv.push(std.bytes.of_str(me))
         if o.whole_file.is_none() { o.whole_file = .Some(true) }
