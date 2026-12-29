@@ -126,6 +126,8 @@ priv struct DirFix {
     time: bool
     /// Really a symlink to one, kept by `--keep-dirlinks`.
     linked: bool
+    /// Its time was already the right one, before anything went in.
+    timely: bool
 }
 
 /// How far reading and writing one file got.
@@ -1203,7 +1205,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     needs { std.os.Libc, Posix, XattrSys } fails { Fault }
 {
     if there is .Some(m) && !is_dir(m.mode) {
-        if !r.clear_way(mut c, o, mut tree, path, m)? { return }
+        if !r.clear_way(mut c, o, mut tree, path, m)? { r.blocked.push(path.clone()); return }
         there = .None
     }
     let e: Entry = r.list[i]
@@ -1212,6 +1214,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
     let made: bool = r.fresh && e.is_root()
     let wanted: u32 = r.final_mode(o, e, if made { .None } else { there })
     let content: bool = e.content
+    let timely: bool = there is .Some(m) && m.mtime == e.mtime
     if there is .Some(m) {
         let flags: u32 = r.all_differences(o, mut tree, path, i, m)
         let told: u32 = if made { ITEM_LOCAL | ITEM_NEW } else { flags }
@@ -1251,13 +1254,15 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             Fault { code, message } => fail Fault { code, message },
             std.os.Errno { code } => {
                 c.complain("can't create directory \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
+                // Nothing below it can be written either.
+                r.blocked.push(path.clone())
                 return
             },
         }
     }
     // There's nothing to delete in a new one, but this may be the time to say that nothing will be.
     if there.is_none() && content && (o.delete is .During || o.delete is .Delay) && c.io_error & IOERR_GENERAL != 0 { r.delete_in(mut c, o, mut tree, i)? }
-    if !o.dry_run { r.dirs.push(DirFix { index: i, mode: wanted, time: keeps_time(o, e.mode), linked }) }
+    if !o.dry_run { r.dirs.push(DirFix { index: i, mode: wanted, time: keeps_time(o, e.mode), linked, timely }) }
 }
 
 /// What a directory's owner needs while it's being filled. With `fake` it always has it.
@@ -1956,7 +1961,8 @@ priv fn Receiver.receive_file(mut r: Receiver, mut c: Conn, o: Options, mut tree
 /// With --inplace the file may be there, and its owner may only be allowed to read it.
 priv fn open_to_write(dir: std.os.BorrowedDirFd, name: [u8], flags: i32) -> std.os.Fd needs { std.os.Libc, Posix } fails { std.os.Errno } {
     try { return dir.open_at_bytes(name, flags, 0o600)? } catch { std.os.Errno { code } => if code != std.os.EACCES { fail std.os.Errno { code } } }
-    let m = Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    // What isn't there couldn't be created, and the reason is still the same.
+    let m: Meta = try { Meta.from_stat(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { .. } => fail std.os.Errno { code: std.os.EACCES } }
     if !is_reg(m.mode) || m.mode & 0o200 != 0 { fail std.os.Errno { code: std.os.EACCES } }
     set_mode(dir, name, m.mode & 0o7777 | 0o200)?
     dir.open_at_bytes(name, flags, 0o600)?
@@ -2582,8 +2588,9 @@ priv fn Receiver.finish_dirs(mut r: Receiver, mut c: Conn, o: Options, mut tree:
             // As close as the user wants it, or else exact.
             let close: bool = o.modify_window > 0 && same_mtime(o, e, m)
             if d.time && !close && (m.mtime != e.mtime || m.nsec != e.nsec) {
-                // In somebody else's directory only a whole second is worth an error.
-                try { set_times(dir, leaf, .Some((e.mtime, e.nsec)), .None)? } catch { std.os.Errno { code } => if m.mtime != e.mtime { fail std.os.Errno { code } } }
+                // In somebody else's directory only a whole second is worth an error, and not if it was
+                // right until something went in.
+                try { set_times(dir, leaf, .Some((e.mtime, e.nsec)), .None)? } catch { std.os.Errno { code } => if m.mtime != e.mtime && !d.timely { fail std.os.Errno { code } } }
             }
             // An older modification time moves it, so it's never left as it was.
             if o.crtimes { set_birth(dir, leaf, e.birth)? }
