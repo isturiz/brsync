@@ -267,7 +267,12 @@ pub fn Walker.start(mut c: Conn, mut o: Options, paths: Vec<Vec<u8>>, names: Vec
         // The names are inside of it, so without it there's nothing to look for.
         let base: Vec<u8> = if paths.is_empty() || paths[0].is_empty() { b".".to_vec() } else { paths[0].clone() }
         let there = Base { path: base, given: .None, through: Vec.new() }
-        try { Tree.close(there.open(o)?) } catch {
+        try {
+            let tree: Tree = there.open(o)?
+            defer Tree.close(move tree)
+            // One that can't be entered may open all the same.
+            let _ = tree.root_dir().fstatat_bytes(b".", 0)?
+        } catch {
             std.os.Errno { code } => fail Fault.new(EXIT_FILE_SELECT, "change_dir \"${shown(there.path)}\" failed: ${std.os.Errno { code }.message()} ($code)"),
         }
     }

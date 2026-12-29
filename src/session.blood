@@ -260,7 +260,9 @@ pub fn read_from_names(mut o: Options, pulling: bool) needs { std.os.Libc, Posix
         let bad = Fault.new(EXIT_FILE_IO, "can't read ${shown(o.files_from)}")
         if o.filter.hides_in_module(path, false) { fail bad }
         read_in_module(path, o.filter.hidden)? ?? fail bad
-    } else { read_patterns(o.trust(), o.files_from)? }
+    } else {
+        try { read_patterns(o.trust(), o.files_from)? } catch { Fault { message, .. } => fail Fault.new(EXIT_SYNTAX, message) }
+    }
     o.from_names = .Some(split_names(text, o.from0, !pulling))
 }
 
