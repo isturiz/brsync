@@ -100,7 +100,8 @@ one it usually sets the pace.
 A few things differ on purpose, besides those of [the daemon](#a-daemon):
 
 - Directories get their exact time. rsync leaves one that is less than a second
-  off.
+  off. With `--keep-dirlinks` it gives the time to the symlink, and brsync to
+  the directory that it leads to.
 - `--fuzzy` has its own idea of how alike two names are.
 - If one of several sources doesn't exist, `--delete` deletes nothing, as after
   any error while reading. rsync deletes what came from that source before.

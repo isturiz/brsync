@@ -242,6 +242,8 @@ def run(client, server, direction, options, work, case_seed, ctx):
     if "--protocol=28" in flat and any(w.startswith("--chmod") for w in flat): result["files"] = {k: v for k, v in result["files"].items() if k != b"new"}
     # In a dry run under "fake super" it lists directories as new that --compare-dest has, and that a real run doesn't list.
     if "-n" in flat and any(w.startswith("fake super") for w in settings) and any("-dest=" in w for w in flat): result["out"] = [l for l in result["out"] if not l.startswith(b"cd+++++++++")]
+    # With -K stock rsync gives a directory's time to the symlink that's in its place, and ours to the directory behind it.
+    if "-K" in flat: result["files"] = {k: v[:3] + v[3 + (isinstance(v[3], int) or v[3] == "now"):] if v[0].startswith(("0o4", "0o12")) and len(v) > 3 else v for k, v in result["files"].items()}
     # A dry run only tells of backups that it doesn't make.
     if "-n" in flat: result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
     # With -R the directories around the trees count as well, and other cases change them meanwhile.
