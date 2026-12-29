@@ -355,7 +355,11 @@ priv fn Walker.walk_source(mut w: Walker, mut c: Conn, mut o: Options, s: Source
     let skips: bool = is_dir(meta.mode) && !o.recursive && !o.dirs
     if skips && root { c.inform("skipping directory .")?; return }
     o.filter.enter(mut tree, if root || parent_of(s.name).is_empty() { b".".to_vec() } else { parent_of(s.name).to_vec() })?
-    if !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)? { return }
+    // The rules of the directory that holds it are for what is in it, not for what the user names.
+    o.filter.plain = parent_of(s.name).is_empty()
+    let left_out: bool = !root && c.filtered(o.filter, s.name, is_dir(meta.mode), .Sending)?
+    o.filter.plain = false
+    if left_out { return }
     if skips {
         c.inform("skipping directory ${if o.relative && std.bytes.eq(s.base, b"/") { "/" } else { "" }}${shown(s.name)}")?
         return

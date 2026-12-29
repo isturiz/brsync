@@ -288,7 +288,7 @@ pub fn Filter.enter(mut f: Filter, mut tree: Tree, dir: [u8]) needs { std.os.Lib
     let above: Vec<Vec<Rule>> = []
     let parent_set: Option<u64> = .None
     if is_root {
-        for m in f.merges { above.push(if m.from_root { f.rules_above(m)? } else { Vec.new() }) }
+        for m in f.merges { above.push(if m.from_root && m.inherit { f.rules_above(m)? } else { Vec.new() }) }
     } else {
         let parent: [u8] = parent_of(dir)
         let name: Vec<u8> = if parent.is_empty() { b".".to_vec() } else { parent.to_vec() }

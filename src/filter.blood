@@ -67,10 +67,12 @@ pub struct Filter {
     pub real_dirs: Map<Vec<u8>, Vec<u8>>
     /// Absolute symlinks start at the module's root.
     pub own_root: bool
+    /// Leaves out the rules of directories, for what the user names.
+    pub plain: bool
 }
 
 pub fn Filter.new() -> Filter {
-    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new(), hidden: Vec.new(), real_dirs: Map.new(), own_root: false }
+    Filter { rules: Vec.new(), merges: Vec.new(), scopes: Scopes.new(), sender_only: false, trust: Trust.new(), hidden: Vec.new(), real_dirs: Map.new(), own_root: false, plain: false }
 }
 
 priv fn ends_with(text: [u8], tail: [u8]) -> bool {
@@ -161,7 +163,7 @@ priv fn Rule.text(r: Rule) -> Vec<u8> {
 pub fn Filter.verdict(f: Filter, path: [u8], dir: bool, side: Side) -> Verdict {
     for r in f.rules {
         if r.merge is .Some(k) {
-            if !r.applies_to(side) { continue }
+            if f.plain || !r.applies_to(side) { continue }
             let found: Verdict = f.scopes.verdict(k, path, dir, side)
             if !(found is .Unmatched) { return found }
         } else {
@@ -179,7 +181,7 @@ pub fn Filter.reason(f: Filter, path: [u8], dir: bool, side: Side) -> Option<str
         let found: Verdict = .Unmatched
         let rule: str = if r.origin is .File || r.merge.is_some() { "<rule from a file read earlier>" } else { shown(r.text()) }
         if r.merge is .Some(k) {
-            if !r.applies_to(side) { continue }
+            if f.plain || !r.applies_to(side) { continue }
             found = f.scopes.verdict(k, path, dir, side)
             rule.push(" [per-dir ${shown(f.merges[k].file)}]")
         } else {

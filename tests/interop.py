@@ -1765,6 +1765,15 @@ for number, options in enumerate(("-v", "-rv", "-dv", "-nv", "-anv", "-av --mkpa
 for number, options in enumerate(("--max-size=0", "--existing", "--exclude=f", "-n", "-t")):
     setup = lambda s, d: dotted_path(s, d); setup.sources = lambda s: [f"{s}/./a/f"]; setup.__name__ = f"unimplied_{number}"; scenario("-R --no-implied-dirs " + options, no_dir_times=True)(setup)
 
+# Rules from the directories above, and what they mean for what is named and for what is in it.
+def ruled_above(s, d, body, where): [write(f"{s}/top/{n}") for n in ("f", "g", "x/f", "x/g")]; write(f"{s}/{where}/.rules", body)
+for number, rule in enumerate(("dir-merge /.rules", "dir-merge .rules", "dir-merge,n /.rules")):
+    for where in (".", "top", "top/x"):
+        for what, body in (("f", "- f\n"), ("all", "- *\n"), ("dir", "- x/\n"), ("top", "- top\n")):
+            for name, sources in (("file", ("top/f",)), ("inside", ("top/",)), ("dir", ("top",)), ("both", ("top/f", "top/x"))):
+                setup = lambda s, d, body=body, where=where: ruled_above(s, d, body, where); setup.sources = lambda s, sources=sources: [f"{s}/{x}" for x in sources]
+                setup.__name__ = f"ruled_above_{number}_{what}_{name}_{where.replace('/', '_').replace('.', 'above')}"; scenario(["-r", f"--filter={rule}"], push_only=True)(setup)
+
 # The rules of a directory that's skipped don't matter.
 def ruled_badly(s, d): write(f"{s}/.rules", "nonsense\n"); write(f"{s}/f")
 for number, options in enumerate(("-v", "-t", "-vR", "-r")):
