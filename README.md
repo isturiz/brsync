@@ -102,6 +102,8 @@ A few things differ on purpose, besides those of [the daemon](#a-daemon):
 - Directories get their exact time. rsync leaves one that is less than a second
   off.
 - `--fuzzy` has its own idea of how alike two names are.
+- `--backup` doesn't delete a directory of yours that has the name a backup is
+  to get, such as `f~`, unless it's empty. rsync deletes it with all it has.
 - When names of a `--files-from` list share directories, `--stats` counts those
   more often than rsync, which sends some of them only once.
 

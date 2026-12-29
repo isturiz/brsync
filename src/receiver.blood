@@ -20,7 +20,7 @@ pub struct Receiver {
     /// Directories that can't be made, because the user wants to keep what has their name.
     barred: Vec<Vec<u8>>
     /// What `--delete-delay` is going to delete.
-    doomed: Vec<Vec<u8>>
+    doomed: Vec<(Vec<u8>, u64)>
     /// The file system that `-x` stays in while deleting.
     home_dev: Option<u64>
     /// Which groups of hard links `--compare-dest` has complete.
@@ -226,9 +226,10 @@ pub fn run_receiver(mut c: Conn, mut o: Options, seeding: Seeding, dest: [u8], l
     r.release_delayed(mut c, o, mut tree, mut others)?
     r.finish_links(mut c, o, mut tree, mut others, false)?
     if o.delete is .After { r.delete_everywhere(mut c, o, mut tree)? }
-    for path in std.mem.take(mut r.doomed) {
+    for (path, ino) in std.mem.take(mut r.doomed) {
         let there: Option<Meta> = try { tree.stat(path)? } catch { std.os.Errno { .. } => .None }
-        if there is .Some(m) { let _ = r.remove(mut c, o, mut tree, path, m, true)? }
+        // By now a backup may have taken the name of what had to go.
+        if there is .Some(m) && m.ino == ino { let _ = r.remove(mut c, o, mut tree, path, m, true)? }
     }
     r.finish_dirs(mut c, o, mut tree)?
     totals.deleted = r.removed_kinds
@@ -1223,7 +1224,7 @@ priv fn Receiver.make_dir(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tr
             let open_mode: u32 = wanted | r.needed()
             try {
                 let dir = if linked { tree.dir(path)? } else { tree.parent(path)? }
-                let leaf: Vec<u8> = if linked || e.is_root() { b".".to_vec() } else { leaf_of(path).to_vec() }
+                let leaf: Vec<u8> = if linked || std.bytes.eq(path, b".") { b".".to_vec() } else { leaf_of(path).to_vec() }
                 r.dress(dir, leaf, e, flags, if open_mode != m.mode & 0o7777 { .Some(open_mode) } else { .None })?
                 if flags & ITEM_ACL != 0 { r.set_lists(o, mut tree, path, i, open_mode)? }
             } catch {
@@ -1278,10 +1279,14 @@ priv fn make_dirs(mut tree: Tree, path: [u8], mask: u32) -> u64 needs { std.os.L
 
 /// The same for backups: a directory has the owner and mode of the one it stands for.
 priv fn Receiver.make_dirs_like(r: Receiver, o: Options, mut tree: Tree, mut other: Tree, path: [u8]) needs { std.os.Libc, Posix } fails { std.os.Errno } {
-    if path.is_empty() || other.stat(path)?.is_some() { return }
+    if path.is_empty() { return }
+    let taken: Option<Meta> = other.stat(path)?
+    if taken is .Some(m) && is_dir(m.mode) { return }
     r.make_dirs_like(o, mut tree, mut other, parent_of(path))?
     let like: Option<Meta> = tree.stat(path)?
     let dir = other.parent(path)?
+    // An earlier backup, of something that had this name.
+    if taken.is_some() { dir.unlink_at_bytes(leaf_of(path), 0)? }
     dir.mkdir_at_bytes(leaf_of(path), 0o700)?
     let .Some(m) = like else { return set_mode(dir, leaf_of(path), 0o755)? }
     let gid: u32 = if o.group && r.may_give(m.gid) { m.gid } else { std.u32.MAX }
@@ -2174,7 +2179,10 @@ priv fn Receiver.put_in_place(mut r: Receiver, mut c: Conn, o: Options, mut tree
         return
     }
     // Without a copy of the old version there's no replacing it.
-    if o.backup && there.is_some() && !r.back_up(mut c, o, mut tree, path, true)? { fail Fault.new(EXIT_FILE_IO, "stopping, because backups can't be made") }
+    if o.backup && there.is_some() && !r.back_up(mut c, o, mut tree, path, true)? {
+        r.drop_temp(o, false, mut tree, mut others, path, temp)
+        fail Fault.new(EXIT_FILE_IO, "stopping, because backups can't be made")
+    }
     if r.temp_tree.is_some() {
         r.move_temp(mut tree, mut others, path, temp, (.None, path.clone()))?
     } else {
@@ -2217,15 +2225,18 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     }
     let linked: bool = try {
         if r.backup_root.is_empty() {
+            r.make_room_for_backup(mut c, o, mut tree, join_bytes(path, o.suffix))?
             let dir = tree.parent(path)?
             move_aside(dir, leaf_of(path), dir, temp, name, replaced)?
         } else {
             let other: Tree = r.open_backups(o)?
             defer Tree.close(move other)
             r.make_dirs_like(o, mut tree, mut other, parent_of(path))?
+            r.make_room_for_backup(mut c, o, mut other, join_bytes(path, o.suffix))?
             move_aside(tree.parent(path)?, leaf_of(path), other.parent(path)?, temp, name, replaced)?
         }
     } catch {
+        Fault { code, message } => fail Fault { code, message },
         std.os.Errno { code } => {
             c.complain("can't back up \"${shown(path)}\": ${std.os.Errno { code }.message()} ($code)")?
             return false
@@ -2234,6 +2245,26 @@ priv fn Receiver.back_up(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tre
     if c.debug.backup > 0 { c.inform("make_backup: ${if linked { "HLINK" } else { "RENAME" }} ${shown(path)} successful.")? }
     r.tell_backup(mut c, o, path)?
     true
+}
+
+/// Removes the directory at `path`, where a backup is to go. Among backups, with all it has: it's
+/// an older one. Beside the files of the user, only an empty one.
+priv fn Receiver.make_room_for_backup(r: Receiver, mut c: Conn, o: Options, mut at: Tree, path: Vec<u8>) needs { std.os.Libc, Posix } fails { Fault, std.os.Errno } {
+    if !(at.stat(path)? is .Some(m) && is_dir(m.mode)) { return }
+    if !r.backup_root.is_empty() {
+        for item in list_names(at.dir(path)?)? {
+            let below: Vec<u8> = join_path(path, item.name)
+            let inner: Meta = at.stat(below)? ?? fail std.os.Errno { code: std.os.EACCES }
+            if is_dir(inner.mode) { r.make_room_for_backup(mut c, o, mut at, below)? } else { at.parent(below)?.unlink_at_bytes(leaf_of(below), 0)? }
+            c.report_deletion(join_path(o.backup_dir, below), inner.mode)?
+        }
+    }
+    at.parent(path)?.unlink_at_bytes(leaf_of(path), std.os.AT_REMOVEDIR)?
+    at.forget()
+}
+
+priv fn is_backup_name(name: [u8], suffix: [u8]) -> bool {
+    name.len() > suffix.len() && std.bytes.eq(name[name.len() - suffix.len()..name.len()], suffix)
 }
 
 /// `true` if it could be done with a link.
@@ -2442,7 +2473,7 @@ priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: T
             continue
         }
         if c.filtered(r.filter, path, is_dir(m.mode), .Receiving)? || stays { continue }
-        if o.delete is .Delay { r.doomed.push(path); continue }
+        if o.delete is .Delay { r.doomed.push((path, m.ino)); continue }
         let _ = r.remove(mut c, o, mut tree, path, m, true)?
     }
 }
@@ -2493,7 +2524,9 @@ priv fn Receiver.remove(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree
     }
     if !o.dry_run {
         try {
-            if o.backup && !is_dir(m.mode) { if !r.back_up(mut c, o, mut tree, path, false)? { return false } }
+            // What is a backup already goes for good, unless they have a directory of their own.
+            let kept: bool = r.backup_root.is_empty() && is_backup_name(leaf_of(path), o.suffix)
+            if o.backup && !is_dir(m.mode) && !kept { if !r.back_up(mut c, o, mut tree, path, false)? { return false } }
             else {
                 tree.parent(path)?.unlink_at_bytes(leaf_of(path), if is_dir(m.mode) { std.os.AT_REMOVEDIR } else { 0 })?
                 if is_dir(m.mode) { tree.forget() }

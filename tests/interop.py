@@ -1813,6 +1813,14 @@ def in_the_place_of(s, d): write(f"{s}/e/x", "n"); os.symlink("u", f"{s}/e/y"); 
 for name, options in (("deleting", "-rl --delete"), ("forced", "-rl --force"), ("both", "-rl --delete --force"), ("after", "-rl --delete-after"), ("neither", "-rl"), ("backed_up", "-rlb --delete")):
     setup = lambda s, d: in_the_place_of(s, d); setup.__name__ = "counts_what_makes_room_" + name; told(options + " --stats")(setup)
 
+# What is there from earlier backups.
+def backed_up_before(s, d, suffix, delayed=False):
+    k = os.path.dirname(d) + "/kept"; write(f"{s}/x/f", "new"); write(f"{d}/x/f", "old", T0 - 9); write(f"{d}/x/gone"); write(f"{d}/x/gone{suffix}", "older"); write(f"{d}/room/in{suffix}", "older"); os.symlink("q", f"{s}/room")
+    write(f"{s}/link/f", "new"); write(f"{d}/link/f", "old", T0 - 9); write(f"{s}/file/f", "new"); write(f"{d}/file/f", "old", T0 - 9); write(f"{s}/dir", "new"); write(f"{d}/dir", "old", T0 - 9); os.makedirs(k); os.symlink("a", f"{k}/link"); write(f"{k}/file"); write(f"{k}/dir{suffix}/deep/in"); write(f"{k}/x/f{suffix}", "older")
+    write(f"{s}/e", "new"); write(f"{d}/e", "old", T0 - 9); delayed or os.makedirs(f"{d}/e{suffix}")
+for number, (options, suffix) in enumerate((("-ab", "~"), ("-ab --force", "~"), ("-ab --delete", "~"), ("-ab --delete-excluded --exclude=k", "~"), ("-ab --delete --suffix=.bak", ".bak"), ("-ab --backup-dir=../kept", ""), ("-ab --backup-dir=../kept --suffix=~", "~"), ("-ab --backup-dir=../kept --delete --suffix=.old", ".old"), ("-ab --delete-delay --delete-excluded --exclude=k", "~"))):
+    setup = lambda s, d, suffix=suffix or ".x", delayed="delay" in options: backed_up_before(s, d, suffix, delayed); setup.__name__ = f"backed_up_before_{number}"; scenario(options)(setup)
+
 def nearly_as_old(s, d):
     for k in (-3, -2, -1, 0, 1, 2, 3): write(f"{s}/f{k}", "same"); write(f"{d}/f{k}", "same", T0 + k)
     for k in (0, 1, 2, 3): os.makedirs(f"{s}/d{k}"); os.makedirs(f"{d}/d{k}"); os.utime(f"{s}/d{k}", (T0, T0)); os.utime(f"{d}/d{k}", (T0 + k, T0 + k))
@@ -2039,6 +2047,11 @@ def crowded_checks(ours, ctx):
                 except subprocess.TimeoutExpired: code = "HANG"
                 made = [n for n in "abc" if os.path.isfile(f"{w}/d/{n}/f")]; inodes = {os.stat(f"{w}/d/{n}/f").st_ino for n in made}
                 results.append(code == 23 and made == [n for n in "abc" if n not in taken] and len(inodes) <= 1); results[-1] or print(f"FAIL no room for {taken} {options} {far}: status {code}, made {made}, {len(inodes)} files")
+    # What a backup took the place of was to be deleted at the end, and the backup isn't.
+    for far in (False, True):
+        shutil.rmtree(w, ignore_errors=True); write(f"{w}/s/f", "new"); write(f"{w}/d/f", "old", T0 - 9); os.makedirs(f"{w}/d/f~"); there = [f"--rsync-path={ours}", "-e", ctx.rsh, f"{w}/s/", f"h:{w}/d/"] if far else [f"{w}/s/", f"{w}/d/"]
+        code = subprocess.run([ours, "-ab", "--delete-delay", "--delete-excluded", *there]).returncode; kept = os.path.isfile(f"{w}/d/f~") and open(f"{w}/d/f~").read()
+        results.append(code == 0 and kept == "old"); results[-1] or print(f"FAIL backup in the place of what goes: status {code}, kept {kept}")
     return results
 
 
@@ -2726,7 +2739,7 @@ OPENRSYNC_DIFFERS.update({n: "stops elsewhere in a loop" for n in ("link_loop", 
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("ignore_missing", "delete_missing", "delete_missing_force", "delete_missing_dry")})
 OPENRSYNC_DIFFERS.update({"prune_protected": "prunes what a rule protects", "partial_dir_left_behind": "keeps the directory"})
 OPENRSYNC_DIFFERS.update({s["name"]: "has one checksum and one compression" for s in SCENARIOS if s["name"].startswith(("sums_", "zip_"))})
-OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "unimplied_", "delayed_from_elsewhere", "plainly_", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
+OPENRSYNC_DIFFERS.update({s["name"]: "reads numbers its own way" for s in SCENARIOS if s["name"].startswith(("size_", "nanoseconds", "taken_back", "refused_", "window_", "zipped", "keeps_", "elsewhere_", "group_", "in_the_way", "without_modes", "names_with_slash", "from_root", "too_old", "xattr_rule", "patterns_only", "maps_taken_back", "in_place_read", "delayed_and_kept", "followed_with", "removed_by_another", "followed_and", "starts_elsewhere", "announces_", "counts_", "named_twice", "both_ways", "names_from", "matches_with", "not_below", "unreadable_", "itemized_before", "inherits_group", "backup_directories", "linked_", "alike_", "aged_names", "dotted_path", "backed_up_before", "unimplied_", "delayed_from_elsewhere", "plainly_", "tops_", "without_referent", "backup_of_links", "nearly_as_old"))})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't read it" for s in SCENARIOS if s["name"].startswith("env_")})
 OPENRSYNC_DIFFERS.update({s["name"]: "tells things its own way" for s in SCENARIOS if s.get("told")})
 OPENRSYNC_DIFFERS.update({n: "has no such option" for n in ("skip_compress", "skip_compress_zlib", "skip_compress_without_effect", "skip_compress_lz4", "one_thread", "threads", "threads_zlib", "threads_zlibx", "memory_limit", "memory_unlimited", "memory_limit_too_low", "memory_limit_reached")})

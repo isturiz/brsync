@@ -183,6 +183,10 @@ def run(client, server, direction, options, work, case_seed, ctx):
     s, d = f"{work}/src" + r.choice(["/", "/", "/", ""]), f"{work}/" + r.choice(["dst/", "dst/", "dst/", "dst", "new", "new/"])
     # With -R it matters how the source is written.
     if direction != "pull" and any("-R" in o.split() for o in options): s = r.choice([s, "./src", "src/", "./src/", "././src", "src/./a", "./src/a/"])
+    if r.random() < 0.15 and not any("--files-from" in o for o in options):
+        # Not a tree: a directory without anything, one file, or nothing at all.
+        os.makedirs(f"{work}/bare"); alone = [p for p in files_of(f"{work}/src") if os.path.isfile(p) and not os.path.islink(p)] or [f"{work}/bare"]
+        s = r.choice([f"{work}/bare", f"{work}/bare/", r.choice(alone), f"{work}/src/none"])
     remote, place = [f"--rsync-path={server}", "-e", ctx.rsh] if direction != "local" and not ctx.ports else [], work
     if ctx.ports:
         module = r.choice(MODULES if os.geteuid() == 0 else MODULES[:1])
@@ -198,7 +202,9 @@ def run(client, server, direction, options, work, case_seed, ctx):
     elif direction == "push": d = "h:" + d
     elif direction == "pull": s = "h:" + s
     flat = [w.replace("NAMES", f"{work}/names").replace("{W}", place) for o in options for w in shlex.split(o)]
-    try: p = subprocess.run([client, "-i", *flat, *remote, s, d], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30, cwd=work)
+    try:
+        # The second copy over the first is what counts then.
+        for _ in range(2 if ctx.twice else 1): p = subprocess.run([client, "-i", *flat, *remote, s, d], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30, cwd=work)
     except subprocess.TimeoutExpired: return dict(status="HANG", files={}, source={}, out=[], err=b"")
     # What's refused before anything happens may have another status, but has to be refused.
     status = "refused" if p.returncode in ((1, 2, 4, 5, 10, 12) if ctx.ports else (1, 4)) else p.returncode
@@ -320,7 +326,7 @@ def start_daemon(program, ctx):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rsync", default=shutil.which("rsync")); ap.add_argument("--cases", type=int, default=500)
-    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--only", type=int); ap.add_argument("-j", type=int, default=os.cpu_count()); ap.add_argument("--daemon", action="store_true"); ctx = ap.parse_args()
+    ap.add_argument("--seed", type=int, default=1); ap.add_argument("--only", type=int); ap.add_argument("-j", type=int, default=os.cpu_count()); ap.add_argument("--daemon", action="store_true"); ap.add_argument("--twice", action="store_true"); ctx = ap.parse_args()
     ctx.brsync = os.path.abspath(ctx.brsync); ctx.rsync = os.path.abspath(ctx.rsync); ctx.tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-combinations-")); ctx.rsh = f"{ctx.tmp}/rsh"
     with open(ctx.rsh, "w") as f: f.write('#!/bin/sh\nshift\nexec sh -c "$*"\n')
     os.chmod(ctx.rsh, 0o755); os.umask(0o022); failed = 0
