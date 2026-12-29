@@ -2613,10 +2613,11 @@ priv fn list_entry(mut c: Conn, o: Options, e: Entry) needs { std.os.Libc, std.s
     line.push("$size ${local_time(e.mtime)} ")
     if o.atimes { line.push(if is_dir(e.mode) { "                    " } else { "${local_time(e.atime)} " }) }
     if o.crtimes { line.push("${local_time(e.birth)} ") }
-    let out: Vec<u8> = join_bytes(line, c.log.name(e.name))
-    if is_link(e.mode) && !e.target.is_empty() { out = join_bytes(join_bytes(out, b" -> "), c.log.name(e.target)) }
+    // On a server the standard output is the connection, and it's the client who makes names fit to show.
+    let out: Vec<u8> = join_bytes(line, if c.is_server { e.name.clone() } else { c.log.name(e.name) })
+    if is_link(e.mode) && !e.target.is_empty() { out = join_bytes(join_bytes(out, b" -> "), if c.is_server { e.target.clone() } else { c.log.name(e.target) }) }
     out.push('\n')
-    c.log.say(out)
+    if c.is_server { c.write_message(MSG_INFO, out)? } else { c.log.say(out) }
 }
 
 /// 1234567 as `1,234,567`.

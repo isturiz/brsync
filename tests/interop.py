@@ -2039,6 +2039,10 @@ def list_checks(ours, ref, ctx):
     for program in (ref, ours):
         want = go(program, ["-r", "--list-only", f"--rsync-path={ref}", "-e", ctx.rsh, "s/", f"h:{w}/x/"]); results.append(want[0] == 0 and b"a.txt" in b"".join(want[1]) and not os.listdir(f"{w}/x"))
         results[-1] or print(f"FAIL list to another place with {program}: {want}")
+    # A stock client asks the server for that list, and ours doesn't.
+    for args in ("-r", "", "-a", "-ai", "-rv", "-rq", "-r --no-h", "-r -h", "-r8", "-aR", "-r --delete", "-aU", "-r --protocol=29", "-r --no-i-r", "-r --exclude=sub", "-r --files-from=names", "-r --out-format=%n"):
+        want, got = (go(ref, [*args.split(), "--list-only", f"--rsync-path={there}", "-e", ctx.rsh, "s/", f"h:{w}/x/"]) for there in (ref, ours)); results.append(want == got and not os.listdir(f"{w}/x"))
+        results[-1] or print(f"FAIL list by a server {args}\n    status {got[0]}, not {want[0]}\n    missing {[l for l in want[1] if l not in got[1]][:4]}\n    extra   {[l for l in got[1] if l not in want[1]][:4]}")
     return results
 
 
