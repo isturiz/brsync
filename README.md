@@ -102,6 +102,10 @@ A few things differ on purpose, besides those of [the daemon](#a-daemon):
 - Directories get their exact time. rsync leaves one that is less than a second
   off.
 - `--fuzzy` has its own idea of how alike two names are.
+- If one of several sources doesn't exist, `--delete` deletes nothing, as after
+  any error while reading. rsync deletes what came from that source before.
+- A full disk doesn't end the copy. brsync goes on with the files that fit and
+  ends with status 23, where rsync stops with 11.
 - `--backup` doesn't delete a directory of yours that has the name a backup is
   to get, such as `f~`, unless it's empty. rsync deletes it with all it has.
 - When names of a `--files-from` list share directories, `--stats` counts those

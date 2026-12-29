@@ -2047,6 +2047,11 @@ def crowded_checks(ours, ctx):
                 except subprocess.TimeoutExpired: code = "HANG"
                 made = [n for n in "abc" if os.path.isfile(f"{w}/d/{n}/f")]; inodes = {os.stat(f"{w}/d/{n}/f").st_ino for n in made}
                 results.append(code == 23 and made == [n for n in "abc" if n not in taken] and len(inodes) <= 1); results[-1] or print(f"FAIL no room for {taken} {options} {far}: status {code}, made {made}, {len(inodes)} files")
+    # What came from a source that isn't there now is still wanted. And a list of names is about one source.
+    for sources, options, status, kept in ((("a/", "none/"), ("--delete",), 23, True), (("none", "a/"), ("--delete-after",), 23, True), (("a/", "b/"), ("--delete",), 0, False), (("a/", "b/"), ("--files-from=names",), 1, True)):
+        shutil.rmtree(w, ignore_errors=True); write(f"{w}/a/f", "f"); write(f"{w}/b/g", "g"); write(f"{w}/d/own", "own"); write(f"{w}/names", "f\n")
+        code = subprocess.run([ours, "-a", *options, *sources, "d/"], cwd=w, stderr=subprocess.DEVNULL).returncode
+        results.append(code == status and os.path.exists(f"{w}/d/own") == kept and os.path.exists(f"{w}/d/f") == (status != 1)); results[-1] or print(f"FAIL {sources} {options}: status {code}, there {os.listdir(f'{w}/d')}")
     # What a backup took the place of was to be deleted at the end, and the backup isn't.
     for far in (False, True):
         shutil.rmtree(w, ignore_errors=True); write(f"{w}/s/f", "new"); write(f"{w}/d/f", "old", T0 - 9); os.makedirs(f"{w}/d/f~"); there = [f"--rsync-path={ours}", "-e", ctx.rsh, f"{w}/s/", f"h:{w}/d/"] if far else [f"{w}/s/", f"{w}/d/"]

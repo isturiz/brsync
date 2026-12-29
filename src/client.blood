@@ -270,6 +270,7 @@ pub fn run_client(mut o: Options) -> u8
         o.list_only = true
     } else {
         dest = places.pop() ?? .Local { path: Vec.new() }
+        if !o.files_from.is_empty() && places.len() > 1 { fail Fault.new(EXIT_SYNTAX, "--files-from takes one source, which its names are in") }
     }
     if o.list_only && !o.recursive { o.dirs = true }
     // A list of what's here needs nobody else, so what would send it does the listing's part.
