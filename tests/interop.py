@@ -2046,6 +2046,22 @@ def list_checks(ours, ref, ctx):
     return results
 
 
+def argument_checks(ours, ref, ctx):
+    """Which options can be turned off with --no-, and which ones about deleting go together. Whether it deletes before it copies counts too."""
+    results = []; w = f"{ctx.tmp}/w"; moments = ("--delete", "--del", "--delete-before", "--delete-during", "--delete-delay", "--delete-after", "--delete-excluded")
+    # The names are those that ours has in its help, and -a with some letters that stand for them.
+    names = sorted(set(re.findall(r"--([a-z0-9][a-z0-9-]+)", subprocess.run([ours, "--help"], stdout=subprocess.PIPE).stdout.decode())) | {"8", "D", "H", "W", "a", "i-r", "i-d", "u", "v", "z"})
+    cases = [f"--no-{n}" for n in names if not n.startswith("no-")] + [" ".join(c) for c in itertools.product(moments, moments)]
+    def go(program, args):
+        shutil.rmtree(w, ignore_errors=True)
+        for n in "abc": write(f"{w}/s/{n}"); write(f"{w}/s/k/{n}"); write(f"{w}/d/x{n}"); write(f"{w}/d/k/x{n}")
+        p = subprocess.run([program, "-ri", *args.split(), "s/", "d/"], cwd=w, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=30)
+        return p.returncode, [l[:1] for l in p.stdout.split(b"\n") if l[:1] in (b"*", b">")][:1], sorted(os.path.join(b, f)[len(w):] for b, _, fs in os.walk(f"{w}/d") for f in fs)
+    for args in cases:
+        want, got = go(ref, args), go(ours, args); results.append(want == got); results[-1] or print(f"FAIL arguments {args}: want {want}, got {got}")
+    return results
+
+
 def crowded_checks(ours, ctx):
     """Files with several names and no room for one of them. Stock rsync waits forever, or leaves out the others."""
     results = []; w = f"{ctx.tmp}/w"
@@ -2834,6 +2850,7 @@ def main():
     if ctx.k in "crowded names": results = crowded_checks(ours, ctx); passed += sum(results); failed += results.count(False)
     if ctx.k in "appended elsewhere": results = append_checks(ours, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "mounts": results = mount_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
+    if stock and ctx.k in "arguments": results = argument_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "lists":
         results = list_checks(ours, ref, ctx); passed += sum(results); failed += results.count(False)
     if stock and ctx.k in "batch":

@@ -165,6 +165,8 @@ pub struct Options {
     pub modify_window: i64
     pub delete: DeleteWhen
     pub delete_excluded: bool
+    /// Which moments for deleting were named, one bit for each. There can be only one.
+    delete_moments: u32
     pub max_delete: Option<u64>
     pub ignore_errors: bool
     pub force: bool
@@ -287,7 +289,7 @@ pub fn Options.new() -> Options {
         fuzzy: false, fuzzy_elsewhere: false, preallocate: false, alt_dirs: Vec.new(), alt_use: .Link,
         files_from: Vec.new(), from0: false, from_names: .None, recursive_asked: false, no_relative: false, no_dirs: false, mkpath: false, implied_dirs: true,
         old_args: .None, secluded: .None, names_there: Vec.new(), drop_nodes: false, whole_list: false, in_pieces: false, local: false, iconv: .None, modify_window: 0,
-        delete: .Never, delete_excluded: false, max_delete: .None, ignore_errors: false,
+        delete: .Never, delete_excluded: false, delete_moments: 0, max_delete: .None, ignore_errors: false,
         force: false, backup: false, backup_dir: Vec.new(), suffix: Vec.new(), suffix_given: false, max_size: .None,
         min_size: .None, block_size: 0, bwlimit: 0, itemize: false, itemize_all: false, stats: false, progress: false,
         info: Info {}, info_words: Vec.new(), info_asked: Vec.new(), help_on: "", debug: Debug {}, debug_words: Vec.new(), hold_output: false, write_batch: Vec.new(), read_batch: Vec.new(), only_batch: false, tape_fd: -1, words: Vec.new(), packed: Vec.new(), packed_text: .None, max_alloc: 1 << 30, compress_threads: 0, max_alloc_text: "", early_input: Vec.new(), out_format: .None, log_file: Vec.new(), log_file_format: .None,
@@ -520,6 +522,9 @@ priv fn signed_number(name: str, value: str) -> i64 fails { Fault } {
     if value.starts_with("-") && value.len() > 1 { -(number(name, value[1..value.len()])?.to_i64()) } else { number(name, value)?.to_i64() }
 }
 
+/// The options that `--no-` turns off, as in stock rsync.
+priv const NEGATED: str = " 8-bit-output D acls append atimes backup blocking-io bwlimit checksum compress contimeout crtimes delay-updates devices dirs drop-D force from0 fuzzy group hard-links human-readable i-d i-r iconv ignore-errors implied-dirs inc-recursive inplace insecure-links itemize-changes links mkpath motd msgs2stderr munge-links numeric-ids old-args omit-dir-times omit-link-times one-file-system open-noatime owner partial perms progress protect-args prune-empty-dirs recursive relative secluded-args sparse specials super timeout times verbose whole-file write-devices xattrs "
+
 priv fn takes_value(name: str) -> bool {
     match name {
         "exclude" | "include" | "exclude-from" | "include-from" | "filter" | "max-size"
@@ -617,14 +622,14 @@ priv fn Options.set_flag(mut o: Options, name: str, on: bool) -> bool {
         "secluded-args" | "protect-args" => o.secluded = .Some(on),
         "drop-D" => o.drop_nodes = on,
         "iconv" => o.iconv = .Some(Vec.new()),
-        "delete" => o.delete = if on { .Default } else { .Never },
-        "del" | "delete-during" => o.delete = if on { .During } else { .Never },
-        "delete-before" => o.delete = if on { .Before } else { .Never },
-        "delete-after" => o.delete = if on { .After } else { .Never },
-        "delete-delay" => o.delete = if on { .Delay } else { .Never },
+        "delete" => if o.delete is .Never { o.delete = .Default },
+        "del" | "delete-during" => { o.delete = .During; o.delete_moments = o.delete_moments | 1 },
+        "delete-delay" => { o.delete = .Delay; o.delete_moments = o.delete_moments | 1 },
+        "delete-before" => { o.delete = .Before; o.delete_moments = o.delete_moments | 2 },
+        "delete-after" => { o.delete = .After; o.delete_moments = o.delete_moments | 4 },
         "delete-excluded" => {
-            o.delete_excluded = on
-            if on && o.delete is .Never { o.delete = .Default }
+            o.delete_excluded = true
+            if o.delete is .Never { o.delete = .Default }
         },
         "ignore-errors" => o.ignore_errors = on,
         "force" => o.force = on,
@@ -1057,10 +1062,9 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
                 continue
             }
             let plain: str = if name.starts_with("no-") { name[3..name.len()].clone() } else { name.clone() }
-            let known: bool = eq == arg.len() && o.set_flag(
-                if plain.len() == 1 && plain != "D" { long_of(plain.byte(0)) } else { plain },
-                !name.starts_with("no-"),
-            )
+            let full: str = if plain.len() == 1 && plain != "D" { long_of(plain.byte(0)) } else { plain.clone() }
+            let on: bool = !name.starts_with("no-")
+            let known: bool = eq == arg.len() && (on || NEGATED.contains(" $full ")) && o.set_flag(full, on)
             if !known { fail Fault.new(EXIT_SYNTAX, "unknown option: ${as_text(arg)}") }
             o.words.push(Word { name: move plain, flags: arg.clone(), value: .None })
             // Its administrator decides about this.
@@ -1101,6 +1105,7 @@ pub fn Options.parse_from(args: Vec<Vec<u8>>, confined: bool) -> Options needs {
         }
         if word.flags.len() > 1 { o.words.push(move word) }
     }
+    if o.delete_moments > 2 && o.delete_moments != 4 { fail Fault.new(EXIT_SYNTAX, "only one of --delete-before, --delete-during, --delete-delay and --delete-after makes sense") }
     if !o.write_batch.is_empty() && !o.read_batch.is_empty() { fail Fault.new(EXIT_SYNTAX, "--write-batch and --read-batch can not be used together") }
     // A real dry run has nothing to write.
     if o.dry_run { o.only_batch = false; o.write_batch = Vec.new() } else if o.only_batch { o.dry_run = true }
