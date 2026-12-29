@@ -2410,7 +2410,9 @@ priv fn Receiver.delete_everywhere(mut r: Receiver, mut c: Conn, o: Options, mut
 
 /// Deletes what directory `i` has here and not at the source.
 priv fn Receiver.delete_in(mut r: Receiver, mut c: Conn, o: Options, mut tree: Tree, i: u64) needs { std.os.Libc, Posix } fails { Fault } {
-    if r.nowhere { return }
+    // What takes the name of the destination wasn't there, so there's nothing to delete in it. And "." is
+    // the directory around it then, with everything else that's there.
+    if r.nowhere || r.rename_to.is_some() { return }
     if c.io_error & IOERR_GENERAL != 0 && !o.ignore_errors {
         if (tree.stat(r.list[i].name) ?? .None).is_none() { return }
         if !r.delete_unsafe { c.inform("IO error encountered -- skipping file deletion")? }

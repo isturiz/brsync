@@ -939,6 +939,13 @@ def followed(s, d):
 @scenario("-aLc")
 def copy_links_by_checksum(s, d): followed(s, d)
 
+# A directory without anything takes the name of a destination that isn't there. What's around it stays.
+def beside(s, d): os.makedirs(f"{s}/void"); write(f"{d}/keep", "k"); write(f"{d}/other/deep/k", "k"); os.makedirs(f"{d}/none")
+for number, options in enumerate(itertools.product(("--delete", "--delete-before", "--delete-during", "--delete-delay", "--delete-after", "--delete-excluded", "--delete-after --mkpath", "--delete-before --force"), ("void", "void/"), ("new", "new/", "other/new"))):
+    how, source, place = options; named = type(beside)(beside.__code__, globals(), f"beside_{number}")
+    named.sources = lambda s, source=source: [f"{s}/{source}"]; named.target = lambda d, place=place: f"{d}/{place}"
+    scenario(f"-a {how}")(named)
+
 @scenario("-a --drop-D -M--drop-D", linux=True)
 def drop_nodes(s, d): basic(s); os.mkfifo(f"{s}/pipe"); os.mkfifo(f"{d}/pipe"); os.mkfifo(f"{s}/new"); os.geteuid() == 0 and os.mknod(f"{s}/null", 0o666 | stat.S_IFCHR, os.makedev(1, 3))
 
