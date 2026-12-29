@@ -361,6 +361,9 @@ pub fn Conn.write_message(mut c: Conn, tag: u32, body: [u8]) needs { std.os.Libc
 /// Sends everything queued.
 pub fn Conn.flush(mut c: Conn) needs { std.os.Libc } fails { Fault } { c.drain(0)? }
 
+/// Sends until at most `left` bytes are queued.
+pub fn Conn.send_down_to(mut c: Conn, left: u64) needs { std.os.Libc } fails { Fault } { c.drain(left)? }
+
 priv fn Conn.pending(c: Conn) -> u64 { c.output.len() - c.output_at }
 
 /// Writes until at most `left` bytes are waiting.
@@ -595,6 +598,8 @@ pub fn Conn.report_deletion(mut c: Conn, name: [u8], mode: u32) needs { std.os.L
         let body: Vec<u8> = name.to_vec()
         if dir { body.push(0) }
         c.write_message(MSG_DELETED, body)?
+        // There can be many, and whoever waits wants to know that this goes on.
+        if c.pending() >= OUT_HIGH { let _ = c.push_some()? }
     } else if c.info.del > 0 {
         c.write_message(MSG_INFO, "deleting ${shown(name)}${if dir { "/" } else { "" }}\n")?
     }

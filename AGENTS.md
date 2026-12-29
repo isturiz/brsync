@@ -7,6 +7,7 @@ rsync's wire protocol in Blood. One package, sources and unit tests in `src/`.
 - Before a commit: `blood check`, `blood test`, `tests/interop.py build/brsync` and
   `tests/hostile.py build/brsync`, `tests/daemon_conf.py build/brsync` for what is about `rsyncd.conf`,
   and `tests/shapes.py build/brsync --step 17` for sources and destinations of every kind, also through a daemon.
+  `tests/scale.py build/brsync` copies thousands of files: do it after touching who waits for whom.
   `tests/linux.sh` runs it all against stock rsync in a container.
 - Stock rsync is the measure of what an option does. When unsure, record a session of it.
 - Don't open rsync's own source: it's GPL and this is MIT. openrsync (ISC) is fine.

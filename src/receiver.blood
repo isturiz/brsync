@@ -630,6 +630,11 @@ priv fn Receiver.exchange_files(
             r.advance(mut c, o, mut tree, mut others)?
             continue
         }
+        // Nobody answers to what was deleted or changed here, so waiting for that could be forever.
+        if r.has_next() && !c.playing && !c.has(1)? {
+            c.send_down_to(16384)?
+            continue
+        }
         if c.recurses {
             if !r.late_links.is_empty() && !c.unsent.is_empty() { r.finish_pieces(mut c)?; r.finish_links(mut c, o, mut tree, mut others, true)? }
             r.finish_pieces(mut c)?
