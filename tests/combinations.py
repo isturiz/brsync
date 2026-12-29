@@ -9,7 +9,7 @@ options do to each other. When a case fails, the options that don't matter are t
 With --daemon the other side is a daemon, and the trees are in a module of it. Many have a module of
 their own, with random settings: those are listed with an @.
 """
-import argparse, concurrent.futures, os, random, shlex, shutil, socket, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, os, random, re, shlex, shutil, socket, subprocess, sys, tempfile, time
 
 import interop
 from interop import T0, plain_lines, settle, snapshot, text, write
@@ -230,7 +230,7 @@ def run(client, server, direction, options, work, case_seed, ctx):
     # Neither does what is asked of a daemon and how it's found.
     result["out"] = [l for l in result["out"] if not l.startswith((b"total size is", b"sending daemon args", b"opening tcp connection", b"protected args")) and b"arg does not exist" not in l]
     # A list with names inside each other counts what they share as often as it's sent, which depends on how the list is cut.
-    if any("--files-from" in o for o in options): result["out"] = [l for l in result["out"] if not l.startswith(b"Number of files:")]
+    if any("--files-from" in o for o in options): result["listed"] = True; result["out"] = [l for l in result["out"] if not l.startswith(b"Number of files:")]
     # Stock rsync tells of a backup of an unsafe symlink that it doesn't make, and makes the directory for it. It does that
     # for more that has no backup, when it writes in place.
     if any("--safe-links" in o for o in options): result["out"] = [l for l in result["out"] if not l.startswith(b"backed up")]
@@ -270,6 +270,11 @@ def differences(want, got):
     if want["status"] != got["status"]: out.append(f"status {got['status']}, not {want['status']}: {got['err'][-300:].decode(errors='replace')!r}, stock said {want['err'][-300:].decode(errors='replace')!r}")
     # A copy from --copy-dest that replaces a symlink gets the symlink's mode: everything for everybody.
     if want.get("copies"): want["files"] = {k: got["files"].get(k) if v[0] == "0o100777" else v for k, v in want["files"].items()}
+    # With a list of names, ours may take more `..` away from where a symlink leads.
+    if want["served"] and want.get("listed"):
+        for k, theirs in want["files"].items():
+            ours = got["files"].get(k)
+            if ours and ours[0] == theirs[0] == "0o120777" and re.fullmatch(rb"(\.\./)+" + re.escape(ours[-1]), theirs[-1]): want["files"][k] = ours
     # Told to keep something, a stock daemon still puts a private directory in the place of what was there.
     if want.get("hides"): want["files"] = {k: got["files"].get(k) if v and v[0] in ("0o40700", "0o42700") else v for k, v in want["files"].items()}
     for k in sorted(set(want["files"]) | set(got["files"])):

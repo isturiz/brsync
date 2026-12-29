@@ -2485,12 +2485,26 @@ def daemon_checks(ours, ref, ctx):
                     code, out = go(client, "-a", option, f"{url}/open/f", f"{ctx.tmp}/got"); check(f"{option} {who}", code == expected, (code, out))
         # Paths with symlinks and wildcards: stock rsync says what they mean.
         shutil.rmtree(w); basic(f"{w}/m"); write(f"{w}/m/st*r", "odd"); write(f"{w}/m/star", "even"); write(f"{w}/out/o", "o"); os.symlink("sub", f"{w}/m/in"); os.symlink("../out", f"{w}/m/away"); settle(w)
-        for path in ("m/in/b", "m/in/", "m/in", "m/s*", "m/*/b", "m/st\\*r", "m/st[a]r", "m/none*", "m/*/", "*/a.txt", "m/.*", "m/su?/deep", "m/away/../in/b"):
+        for path in ("m/in/b", "m/in/", "m/in", "m/s*", "m/*/b", "m/st\\*r", "m/st[a]r", "m/none*", "m/*/", "*/a.txt", "m/.*", "m/su?/deep", "m/away/../in/b", "m/sub/.", "m/in/.", "m/.", "./m/./sub/."):
             seen = {}
             for program, server in ((ref, ref), (ref, ours), (ours, ours)):
                 got = f"{ctx.tmp}/got3"; shutil.rmtree(got, ignore_errors=True); code, out = go(program, "-a", "--out-format=%i %n", f"rsync://127.0.0.1:{ports[server]}/linked/{path}", f"{got}/")
                 seen[program, server] = code, snapshot(got, dict(check_times=False)) if os.path.isdir(got) else None
             for who, what in seen.items(): check(f"path {path} {who}", what == seen[ref, ref], f"{what}, not {seen[ref, ref]}")
+        # Destinations that symlinks lead to, inside and outside of the module, or that a file is in the way of.
+        for destination in ("gone", "gone/", "gone/x", "away", "away/", "away/x", "away/x/y", "away-file", "away-gone", "in", "in/", "in/.", "in/new", "in-file", "in-file/", "loop", "loop/", "loop/x", "file", "file/", "file/x", "file/x/"):
+            for sources in (["f"], ["dir"], ["dir/"], ["f", "dir"]):
+                seen = {}
+                for program, server in ((ref, ref), (ref, ours), (ours, ref), (ours, ours)):
+                    shutil.rmtree(w); shutil.rmtree(f"{ctx.tmp}/out"); write(f"{ctx.tmp}/out/secret", "s"); basic(f"{w}/s/dir"); write(f"{w}/s/f", "new"); write(f"{w}/open/file", "old"); write(f"{w}/open/d/a.txt", "old"); write(f"{w}/out/file", "outside")
+                    for name, target in (("gone", "nowhere"), ("away", "../../out"), ("away-file", "../../out/secret"), ("away-gone", "../../out/none"), ("in", "d"), ("in-file", "file"), ("loop", "loop")): os.symlink(target, f"{w}/open/{name}")
+                    settle(w); before = snapshot(f"{ctx.tmp}/out", {})
+                    code, out = go(program, "-a", *[f"{w}/s/{s}" for s in sources], f"rsync://127.0.0.1:{ports[server]}/open/open/{destination}")
+                    # Ours has one error for every path that leads out.
+                    seen[program, server] = bool(code) if destination.startswith("away/") else code, snapshot(f"{w}/open", dict(check_times=False))
+                    if server == ours: check(f"nothing outside {sources} {destination}", snapshot(f"{ctx.tmp}/out", {}) == before, out)
+                for who, what in seen.items(): check(f"destination {sources} {destination} {who}", what == seen[ref, ref], f"{what}\n    not {seen[ref, ref]}")
+        shutil.rmtree(f"{ctx.tmp}/out"); write(f"{ctx.tmp}/out/secret", "s")
         # Where several places match, stock rsync picks one, and ours refuses.
         # There's no shell on the way to take away what protects these from one.
         for args in (["--suffix=~ $a*\\x", "--backup-dir=old *fi[l]es\\y"], ["--suffix=\\\\", "--exclude=su[b]"], ["--protocol=29", "--suffix='\\"], ["-s", "--suffix=~ *\\x"], ["--old-args", "--suffix=~ *\\x"], ["--usermap=0:no such,*:bin", "--groupmap=*:7"]):
