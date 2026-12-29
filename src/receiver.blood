@@ -437,7 +437,8 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
             stat_trusted(o.trust_dest(), dest)?
         }
     } catch {
-        e => fail Fault.os(EXIT_FILE_SELECT, "can't look at ${shown(dest)}", e),
+        // There's no making a path through a file.
+        e => fail Fault.os(if o.mkpath && e.code == std.os.ENOTDIR { EXIT_FILE_IO } else { EXIT_FILE_SELECT }, "can't look at ${shown(dest)}", e),
     }
     let folder: Vec<u8> = dest.to_vec()
     // Whatever comes alone takes a name that isn't there yet. Otherwise that's where it all goes.
@@ -465,7 +466,7 @@ priv fn Receiver.open_destination(mut r: Receiver, mut c: Conn, o: Options, dest
     if there is .Some(m) {
         if !is_dir(m.mode) {
             if many || ends_in_slash {
-                fail Fault.new(EXIT_FILE_SELECT, "the destination must be a directory when copying more than one file")
+                fail Fault.new(if o.mkpath && ends_in_slash { EXIT_FILE_IO } else { EXIT_FILE_SELECT }, "the destination must be a directory when copying more than one file")
             }
             r.rename_to = .Some(leaf_of(dest).to_vec())
             folder = parent_of(dest).to_vec()

@@ -143,8 +143,6 @@ pub fn Spot.open(s: Spot, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Lib
     s.dir.open_at_bytes(s.leaf, flags | std.os.o_nofollow() | cloexec_flag(), mode)?
 }
 
-pub fn Spot.make_dir(s: Spot, mode: u32) needs { std.os.Libc } fails { std.os.Errno } { s.dir.mkdir_at_bytes(s.leaf, mode)? }
-
 pub fn Spot.open_dir(s: Spot) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     s.dir.borrow_dir().open_dir_at_nofollow_bytes(s.leaf)?
 }
@@ -166,10 +164,19 @@ pub fn make_dirs_trusted(trust: Trust, path: [u8], mode: u32) -> u64 needs { std
     above + 1
 }
 
+/// Makes the directory `path`. A symlink that leads nowhere is in the way, as for `mkdir`: what it
+/// points to isn't what was asked for.
 pub fn make_dir_trusted(trust: Trust, path: [u8], mode: u32) needs { std.os.Libc, Posix } fails { std.os.Errno } {
-    let s: Spot = Spot.find(trust, path)?
+    let end: u64 = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let bare: [u8] = path[0..end]
+    let above: Vec<u8> = parent_of(bare).to_vec()
+    if above.is_empty() { above.push(if bare.len() > 0 && bare[0] == '/' { '/' } else { '.' }) }
+    let s: Spot = Spot.find(trust, above)?
     defer Spot.close(move s)
-    s.make_dir(mode)?
+    let dir: std.os.DirFd = s.open_dir()?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.borrow_dir().mkdir_at_bytes(leaf_of(bare), mode)?
 }
 
 pub fn open_trusted(trust: Trust, path: [u8], flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc, Posix } fails { std.os.Errno } {
