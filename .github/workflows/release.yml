@@ -1,0 +1,97 @@
+# Builds and tests the programs of a release, and leaves them in a draft. Run by hand it only
+# builds and tests them.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Static programs, which run on any distribution.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [root, user]
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: tests/linux.sh
+        env:
+          PART: ${{ matrix.part }}
+          STATIC: 1
+      - if: matrix.part == 'root'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: build/linux/brsync
+          if-no-files-found: error
+
+  # The one for Intel runs in Rosetta.
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        blood: [macos-arm64, macos-x64]
+        part: [scenarios, rest]
+        include:
+          - { blood: macos-arm64, target: aarch64-apple-darwin }
+          - { blood: macos-x64, target: x86_64-apple-darwin }
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
+        with:
+          cache: false
+      - run: brew install rsync
+      - run: tests/macos.sh
+        env:
+          PART: ${{ matrix.part }}
+          TARGET: ${{ matrix.blood }}
+      - if: matrix.part == 'scenarios'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: build/brsync
+          if-no-files-found: error
+
+  pack:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+      - name: Pack each program
+        run: |
+          chmod +x programs/*/brsync
+          mkdir dist
+          for dir in programs/*; do
+              cp README.md LICENSE "$dir"
+              tar -C "$dir" --owner=0 --group=0 -czf "dist/brsync-$(basename "$dir").tar.gz" brsync README.md LICENSE
+          done
+          cd dist && sha256sum -- * | tee SHA256SUMS
+      - name: Check that the tag is the version of the program
+        if: github.ref_type == 'tag'
+        run: programs/x86_64-unknown-linux-musl/brsync --version | grep -F "brsync  version ${GITHUB_REF_NAME#v}  "
+      - if: github.ref_type == 'tag'
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist

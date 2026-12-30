@@ -16,4 +16,9 @@ rsync's wire protocol in Blood. One package, sources and unit tests in `src/`.
 - An option that isn't supported is an error. Never accept one and ignore it.
 - Bytes from the other side are hostile: every length and index has a limit, and names go through
   `check_name`. Reach files through `Tree`, never by joining paths.
+- The version of Blood is written only in `package.blood`, and that of brsync there and in
+  `src/options.blood`. A tag such as `v0.1.0` builds and tests the programs of a release, and leaves them
+  in a draft. Once it's published, `Formula/brsync.rb` in isturiz/homebrew-tap gets its checksums.
+- The programs for Linux are linked with musl: `STATIC=1 tests/linux.sh` tests one. What comes from the C
+  library may differ there from Debian's.
 - Commits follow Conventional Commits.

@@ -33,18 +33,8 @@ jobs:
     timeout-minutes: 90
     env:
       PART: ${{ matrix.part }}
-      BLOOD: 0.0.25
     steps:
       - uses: actions/checkout@v4
       - run: brew install rsync
-      - name: Install Blood
-        run: |
-          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD"
-          file="blood-$BLOOD-macos-arm64.tar.gz"
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "$base/$file"
-          curl -fsSLO "$base/SHA256SUMS.txt"
-          grep " $file\$" SHA256SUMS.txt | shasum -a 256 -c -
-          mkdir blood && tar -xzf "$file" -C blood
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
       - run: tests/macos.sh

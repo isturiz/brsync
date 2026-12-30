@@ -230,6 +230,7 @@ SLOWER(ssize_t, pwrite, (int fd, const void *b, size_t n, off_t o), (fd, b, n, o
 def slow(ours, ref, word):
     """The same with --timeout for work that has nothing to do with the contents that come and go."""
     if word not in "slow": return
+    if sys.platform != "darwin" and subprocess.run(["ldd", ours], capture_output=True).returncode: print("skip slow: a static program keeps its own functions"); return
     top = os.getcwd()
     with open("slow.c", "w") as f: f.write(SLOW)
     if not shutil.which("cc") or subprocess.run(["cc", "-w", "-shared", "-fPIC", "-o", "slow.so", "slow.c", "-ldl"]).returncode: print("skip slow: there's no C compiler that works"); return
