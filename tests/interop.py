@@ -9,6 +9,7 @@ and has to leave the same files, exit with the same status and list the same cha
 import argparse, functools, glob, hashlib, itertools, os, platform, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 T0 = 1_600_000_000
+OLD_MAC = platform.mac_ver()[0].startswith("15.")
 SCENARIOS = []
 
 
@@ -2524,8 +2525,8 @@ def daemon_checks(ours, ref, ctx):
                     for name, target in (("gone", "nowhere"), ("away", "../../out"), ("away-file", "../../out/secret"), ("away-gone", "../../out/none"), ("in", "d"), ("in-file", "file"), ("loop", "loop")): os.symlink(target, f"{w}/open/{name}")
                     settle(w); before = snapshot(f"{ctx.tmp}/out", {})
                     code, out = go(program, "-a", *[f"{w}/s/{s}" for s in sources], f"rsync://127.0.0.1:{ports[server]}/open/open/{destination}")
-                    # Ours has one error for every path that leads out.
-                    seen[program, server] = bool(code) if destination.startswith("away/") else code, snapshot(f"{w}/open", dict(check_times=False))
+                    # Ours has one error for every path that leads out. A slash after a link to a file means something else to macOS 15, and stock ends with another one.
+                    seen[program, server] = bool(code) if destination.startswith("away/") or OLD_MAC and destination == "in-file/" else code, snapshot(f"{w}/open", dict(check_times=False))
                     if server == ours: check(f"nothing outside {sources} {destination}", snapshot(f"{ctx.tmp}/out", {}) == before, out)
                 for who, what in seen.items(): check(f"destination {sources} {destination} {who}", what == seen[ref, ref], f"{what}\n    not {seen[ref, ref]}")
         shutil.rmtree(f"{ctx.tmp}/out"); write(f"{ctx.tmp}/out/secret", "s")
@@ -2807,7 +2808,7 @@ OPENRSYNC_DIFFERS.update({"in_one_piece": "has no such option", "piecewise_damag
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file", "ruled_above"))})
 
-if platform.mac_ver()[0].startswith("15."): OPENRSYNC_DIFFERS["sparse"] = "leaves a file of nothing but zeros empty, up to macOS 15"
+if OLD_MAC: OPENRSYNC_DIFFERS["sparse"] = "leaves a file of nothing but zeros empty, up to macOS 15"
 
 
 def main():

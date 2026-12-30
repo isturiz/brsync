@@ -257,9 +257,10 @@ def slow(ours, ref, word):
              ("matches", "-aI --no-W", "big", "prev"), ("sums", "-aI --no-W", "big", "prev")]
     ways = [("stock", ref, ref), ("ours", ours, ours), ("stock->ours", ref, ours), ("ours->stock", ours, ref)]
     jobs = [(n, case, (who, c, s, way)) for n, (case, way, (who, c, s)) in enumerate(itertools.product(cases, ("push", "pull"), ways))]
-    # They only sleep, so they can all do it at once. No script may be open for writing by then: the system refuses to run those.
+    # They only sleep, so many can do it at once, but in Rosetta too many take longer to start than the limit. No script may be open for
+    # writing by then: the system refuses to run those.
     lines = [prepare(j) for j in jobs]
-    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool: results = list(pool.map(attempt, lines))
+    with concurrent.futures.ThreadPoolExecutor(min(len(jobs), 8 * os.cpu_count())) as pool: results = list(pool.map(attempt, lines))
     for (n, case, (who, _, _, way)), (status, took, err) in zip(jobs, results):
         stock = results[n - n % len(ways)][0]
         # With stock on both sides some of these fail, and then one of them may be to blame.
