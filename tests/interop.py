@@ -2348,7 +2348,11 @@ echo "out of $1"; exit ${{2:-0}}
     # The protocol lets a proxy say more after the addresses. Stock hangs up then.
     conf, port = configure(ours, f"use chroot = no\nproxy protocol = yes\nproxy protocol hosts = 127.0.0.1\n[four]\npath = {w}/m\nhosts allow = 10.1.2.3\n"); d = launch_daemon(ours, port, conf)
     try:
-        with socket.create_connection(("127.0.0.1", port), 5) as c: c.settimeout(5); c.sendall(four[:14] + b"\0\x10" + four[16:] + b"\4\0\1x" + b"@RSYNCD: 31.0 sha512 sha256 sha1 md5 md4\nfour\n"); time.sleep(0.3); said = c.recv(4096)
+        with socket.create_connection(("127.0.0.1", port), 5) as c:
+            c.settimeout(5); c.sendall(four[:14] + b"\0\x10" + four[16:] + b"\4\0\1x" + b"@RSYNCD: 31.0 sha512 sha256 sha1 md5 md4\nfour\n"); said = b""
+            try:
+                while b"OK\n" not in said and b"@ERROR" not in said and (more := c.recv(4096)): said += more
+            except OSError: pass
     finally: d.terminate(); d.wait()
     check("behind a proxy: with more after the addresses", b"@RSYNCD: OK" in said, said)
     if root and sys.platform == "linux":

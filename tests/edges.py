@@ -233,7 +233,11 @@ def slow(ours, ref, word):
     if sys.platform != "darwin" and subprocess.run(["ldd", ours], capture_output=True).returncode: print("skip slow: a static program keeps its own functions"); return
     top = os.getcwd()
     with open("slow.c", "w") as f: f.write(SLOW)
-    if not shutil.which("cc") or subprocess.run(["cc", "-w", "-shared", "-fPIC", "-o", "slow.so", "slow.c", "-ldl"]).returncode: print("skip slow: there's no C compiler that works"); return
+    preload, kinds = ("DYLD_INSERT_LIBRARIES", ["-arch", "arm64", "-arch", "arm64e", "-arch", "x86_64"]) if sys.platform == "darwin" else ("LD_PRELOAD", [])
+    if not shutil.which("cc") or subprocess.run(["cc", "-w", "-shared", "-fPIC", *kinds, "-o", "slow.so", "slow.c", "-ldl"]).returncode: print("skip slow: there's no C compiler that works"); return
+    # Without the protection of the system a Mac puts it into the shell too, which may refuse it.
+    for line in (["/bin/sh", "-c", ":"], [ours, "--version"], [ref, "--version"]):
+        if subprocess.run(line, env=dict(os.environ, **{preload: f"{top}/slow.so"}), capture_output=True).returncode: print(f"skip slow: {line[0]} doesn't start with other functions"); return
     for d in ("many", "same", "none", "big", "old", "prev"): os.makedirs(f"{top}/slow/{d}")
     for i in range(1800): put(f"slow/many/{i}"); put(f"slow/same/{i}")
     for d, text, when in (("big", "\0", 1.6e9), ("prev", "\0", 1.6e9), ("old", "x", 1.5e9)): put(f"slow/{d}/f", text * 40_000_000, int(when) * NS)
@@ -242,7 +246,7 @@ def slow(ours, ref, word):
         # The one that works a lot is the receiver, or the sender for the first of these, and the other waits for it.
         sends = what in ("lists", "matches"); lazy = {"client": (way == "pull") != sends, "server": (way == "push") != sends}; letter = {"lists": "s", "looks": "s", "deletes": "u", "matches": "r", "sums": "r"}.get(what, "w")
         for name, program in (("client", client), ("server", server)):
-            with open(f"{w}/{name}", "w") as f: f.write(f"#!/bin/sh\nexport SLOW={letter} {'DYLD_INSERT_LIBRARIES' if sys.platform == 'darwin' else 'LD_PRELOAD'}={top}/slow.so\n" * lazy[name] or "#!/bin/sh\nunset SLOW\n"); f.write(f'exec {program} "$@"\n')
+            with open(f"{w}/{name}", "w") as f: f.write(f"#!/bin/sh\nexport SLOW={letter} {preload}={top}/slow.so\n" * lazy[name] or "#!/bin/sh\nunset SLOW\n"); f.write(f'exec {program} "$@"\n')
             os.chmod(f"{w}/{name}", 0o755)
         s, d = f"{top}/slow/{source}/", f"{w}/d/"; line = [f"{w}/client", *options.replace("PREV", f"{top}/slow/prev").split(), "--timeout=4", "-e", f"{top}/rsh", f"--rsync-path={w}/server", ("h:" if way == "pull" else "") + s, ("h:" if way == "push" else "") + d]
         return line
