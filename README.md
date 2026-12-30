@@ -88,10 +88,10 @@ between the two, with little else going on. No network was involved, and over
 one it usually sets the pace.
 `tests/bench.py build/brsync` repeats it.
 
-| | rsync 3.5.0 | brsync |
+| | rsync 3.5.3 | brsync |
 |---|---|---|
-| Long options, without the `--no-` forms | 143 | all of them |
-| Newest protocol | 32 (33 in 3.5.2) | 33 |
+| Long options, without the `--no-` forms | 162 | all but a dozen, most new in 3.5.3 |
+| Newest protocol | 33 | 33 |
 | Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
 | Memory for the file list | freed as it goes | mostly kept until the end |
 | Program size, arm64 Linux | 0.7 MB | 1.9 MB |
@@ -99,12 +99,7 @@ one it usually sets the pace.
 
 A few things differ on purpose, besides those of [the daemon](#a-daemon):
 
-- Directories get their exact time. rsync leaves one that is less than a second
-  off. With `--keep-dirlinks` it gives the time to the symlink, and brsync to
-  the directory that it leads to.
 - `--fuzzy` has its own idea of how alike two names are.
-- If one of several sources doesn't exist, `--delete` deletes nothing, as after
-  any error while reading. rsync deletes what came from that source before.
 - A full disk doesn't end the copy. brsync goes on with the files that fit and
   ends with status 23, where rsync stops with 11.
 - `--backup` doesn't delete a directory of yours that has the name a backup is
@@ -112,8 +107,8 @@ A few things differ on purpose, besides those of [the daemon](#a-daemon):
 - With `--timeout`, a server that hangs ends the copy, after 60 times the limit
   at most if it may only be busy with a big file. rsync goes on waiting for one
   that it receives from.
-- When names of a `--files-from` list share directories, `--stats` counts those
-  more often than rsync, which sends some of them only once.
+- With `--keep-dirlinks` rsync gives a directory's time to the symlink that
+  stands in its place; brsync gives it to the directory it leads to.
 
 For data that matters, use rsync.
 
