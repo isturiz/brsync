@@ -184,7 +184,10 @@ pub fn file_digest(mut c: Conn, dir: std.os.BorrowedDirFd, name: [u8], kind: Has
 priv fn digest_open(mut c: Conn, move fd: std.os.Fd, kind: HashKind) -> [u8; 20] needs { std.os.Libc } fails { std.os.Errno, Fault } {
     defer std.os.close(move fd) ?? ()
     let h = Hasher.new(kind)
-    let chunk: Vec<u8> = std.Vec.filled(262144, 0u8)
+    // Getting a big one for each of many small files takes longer than reading them. What isn't a
+    // plain file may have no size and still have contents.
+    let size: u64 = std.num.max(Meta.from_stat(fd.fstat()?).size, 0).to_u64()
+    let chunk: Vec<u8> = std.Vec.filled(std.num.min(std.num.max(size, 4096), 262144), 0u8)
     loop {
         let got: u64 = fd.read(mut chunk)?
         if got == 0 { break }
