@@ -44,7 +44,9 @@ pub layer Charsets.Live: Charsets needs { IconvSys, std.Unsafe } {
         cells.write_at(3, room)
         // Forget what an earlier name left undone.
         let _ = IconvSys.iconv(handle, 0, 0, 0, 0)
-        if IconvSys.iconv(handle, block, block + 8, block + 16, block + 24) == -1 { return .None }
+        // Some systems put a `*` or a `?` for what the other set lacks, and return how many. Two names
+        // could end up the same.
+        if IconvSys.iconv(handle, block, block + 8, block + 16, block + 24) != 0 { return .None }
         if IconvSys.iconv(handle, 0, 0, block + 16, block + 24) == -1 { return .None }
         let out: Vec<u8> = []
         for i in 0..room - cells.read_at(3) { out.push(bytes.read_at(text.len() + i)) }

@@ -8,6 +8,8 @@ test "names go to UTF-8 and back" {
         assert latin.from_wire("dñ/x") is .Some(back) && back == name
         assert latin.from_wire("日本").is_none()
         assert latin.to_wire(b"") is .Some(empty) && empty.is_empty()
+        // macOS lacks this one, and puts a `?` instead of failing.
+        if Charsets.open(b"UTF-8", b"GB18030") is .Some(chinese) && Charsets.convert(chinese, "€") is .Some(euro) { assert euro != b"?".to_vec() }
         // A failure doesn't spoil the next one.
         assert latin.from_wire(b"plain") is .Some(p) && p == b"plain".to_vec()
         let utf8: NameCodec = NameCodec.open(b"UTF-8")?
