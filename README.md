@@ -70,22 +70,22 @@ runs of each, copying between two directories of one machine:
 
 | | rsync 3.5.0 | brsync | brsync takes |
 |---|---|---|---|
-| New 500 MB file | 0.24 s | 0.23 s | 0.96x |
-| 20,000 new small files (82 MB) | 0.42 s | 0.48 s | 1.13x |
-| 20,000 files, nothing to do | 0.10 s | 0.07 s | 0.64x |
-| 20,000 files, compared by checksum (`-c`) | 0.19 s | 0.20 s | 1.09x |
-| 200 MB file with 41 edits, delta | 0.15 s | 0.16 s | 1.10x |
-| 200 MB of text, compressed (`-z`) | 0.74 s | 0.66 s | 0.89x |
+| New 500 MB file | 0.24 s | 0.22 s | 0.93x |
+| 20,000 new small files (82 MB) | 0.41 s | 0.48 s | 1.15x |
+| 20,000 files, nothing to do | 0.09 s | 0.07 s | 0.80x |
+| 20,000 files, compared by checksum (`-c`) | 0.18 s | 0.19 s | 1.03x |
+| 200 MB file with 41 edits, delta | 0.14 s | 0.16 s | 1.16x |
+| 200 MB of text, compressed (`-z`) | 0.74 s | 0.65 s | 0.88x |
 
 Both send about the same: 0.7 MB for the delta, and 71.4 MB (rsync) against
 70.5 MB (brsync) for the compressed text. The largest process peaked at 7 to
-11 MiB of memory in rsync and 7 to 15 MiB in brsync. The gap grows with the
-number of files: with 200,000 of them it was 8 MiB against 88.
+11 MiB of memory in rsync and 5 to 10 MiB in brsync. It grows with the number of
+files: with 200,000 of them it was 8 MiB against 49.
 
-Measured at commit 9e4c9ca on an Apple M5 Pro, in an arm64 Debian container,
-with the defaults, which are the same in both: XXH128 and zstd. Runs alternated
-between the two, with little else going on. No network was involved, and over
-one it usually sets the pace.
+Measured with the program for Linux of [the release](#install), on an Apple M5
+Pro in an arm64 Debian container, with the defaults, which are the same in both:
+XXH128 and zstd. Runs alternated between the two, with little else going on. No
+network was involved, and over one it usually sets the pace.
 `tests/bench.py build/brsync` repeats it.
 
 | | rsync 3.5.3 | brsync |
@@ -94,7 +94,7 @@ one it usually sets the pace.
 | Newest protocol | 33 | 33 |
 | Starts copying | while it still reads the tree | the same, except from a source with `--relative`, `--files-from` or `--iconv` |
 | Memory for the file list | freed as it goes | mostly kept until the end |
-| Program size, arm64 Linux | 0.7 MB | 1.9 MB |
+| Program size, arm64 Linux | 0.7 MB | 2.2 MB, static |
 | Age | since 1996 | since December 2026 |
 
 A few things differ on purpose, besides those of [the daemon](#a-daemon):
@@ -114,8 +114,34 @@ For data that matters, use rsync.
 
 ## Install
 
-There are no binaries yet. Building needs [Blood](https://blood-lang.org)
-0.0.25 and Clang 16 or newer, on macOS (Apple silicon) or Linux:
+With [Homebrew](https://brew.sh), on macOS and Linux:
+
+```sh
+brew install isturiz/tap/brsync
+```
+
+Or download it from the [latest release](https://github.com/isturiz/brsync/releases/latest)
+and put it in a directory of your `PATH`, such as `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/isturiz/brsync/releases/latest/download/brsync-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin brsync
+```
+
+| System | File |
+|---|---|
+| macOS 15 or later, Apple silicon | `brsync-aarch64-apple-darwin.tar.gz` |
+| macOS 15 or later, Intel | `brsync-x86_64-apple-darwin.tar.gz` |
+| Linux, ARM | `brsync-aarch64-unknown-linux-musl.tar.gz` |
+| Linux, x86-64 | `brsync-x86_64-unknown-linux-musl.tar.gz` |
+
+Those for Linux are static and run on any distribution. In exchange, they only
+know the users and groups in `/etc/passwd` and `/etc/group`, not those of LDAP or
+the like, whose files keep their numbers. `--iconv` has fewer character sets, and
+takes `.` for UTF-8 in any locale but `C`. A program that you build has neither
+limit. That needs [Blood](https://github.com/anomalyco/blood), in the version that
+[`package.blood`](package.blood) asks for, and Clang 16 or newer, on macOS (Apple
+silicon) or Linux:
 
 ```sh
 git clone https://github.com/isturiz/brsync && cd brsync
