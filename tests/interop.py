@@ -6,7 +6,7 @@ and has to leave the same files, exit with the same status and list the same cha
 
     tests/interop.py build/brsync [--rsync PATH] [-k TEXT] [--protocols 27,31]
 """
-import argparse, functools, glob, hashlib, itertools, os, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
+import argparse, functools, glob, hashlib, itertools, os, platform, random, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 T0 = 1_600_000_000
 SCENARIOS = []
@@ -2802,6 +2802,8 @@ OPENRSYNC_DIFFERS.update({n: "has no --no-inc-recursive" for n in ("hard_links_l
 OPENRSYNC_DIFFERS.update({"in_one_piece": "has no such option", "piecewise_damaged": "not checked: its --append differs"})
 OPENRSYNC_DIFFERS.update({n: "ignores --chmod" for n in ("chmod", "chmod_twice", "chmod_without_perms")})
 OPENRSYNC_DIFFERS.update({s["name"]: "doesn't anchor patterns at their file, nor clear them" for s in SCENARIOS if s["name"].startswith(("dir_merge", "filter_file", "ruled_above"))})
+
+if platform.mac_ver()[0].startswith("15."): OPENRSYNC_DIFFERS["sparse"] = "leaves a file of nothing but zeros empty, up to macOS 15"
 
 
 def main():

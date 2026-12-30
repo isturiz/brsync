@@ -231,7 +231,9 @@ class Trial:
         # What runs after the last visit takes its time on a busy machine.
         size = lambda: [os.path.getsize(p) for k in ("logs", "tells") if k in t.c for p in sorted(glob.glob(f"{t.w}/{t.c[k]}*"))]
         time.sleep(0.15); before = None
-        while before != size(): before = size(); time.sleep(0.3 if before else 0)
+        # Nobody waits for the program after a transfer, and in Rosetta it's slow to start.
+        late = "post-xfer" in t.c["conf"][1]
+        while before != size(): before = size(); time.sleep(1.5 if late else 0.3 if before else 0)
         t.daemon.send_signal(signal.SIGTERM)
         try: t.daemon.wait(5)
         except subprocess.TimeoutExpired: t.daemon.kill(); t.notes.append("the daemon doesn't stop")
