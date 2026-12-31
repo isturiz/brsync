@@ -7,7 +7,7 @@ pub shareable extern service IconvSys {
     /// Four addresses: of the input's address, how much is left of it, and the same for the output.
     fn iconv(handle: i64, input: u64, input_left: u64, output: u64, output_left: u64) -> i64 = "iconv";
     fn setlocale(category: i32, name: std.ffi.CStr) -> u64 = "setlocale";
-    fn nl_langinfo(item: i32) -> u64 = "nl_langinfo";
+    fn nl_langinfo(item: i32) -> Option<std.ffi.CStr> = "nl_langinfo";
     fn malloc(size: std.ffi.CSize) -> u64 = "malloc";
     fn free(block: u64) = "free";
 }
@@ -22,6 +22,9 @@ pub service Charsets {
     fn of_locale() -> Vec<u8>;
 }
 
+/// `iconv` takes the addresses of two addresses and moves them along, which only raw pointers can
+/// give it. They stay in `convert`, inside one block that has room for the longest result, and
+/// nothing else here needs `std.Unsafe`.
 pub layer Charsets.Live: Charsets needs { IconvSys, std.Unsafe } {
     fn open(from: [u8], to: [u8]) -> Option<i64> {
         provide { std.mem.Arena } {
@@ -53,17 +56,10 @@ pub layer Charsets.Live: Charsets needs { IconvSys, std.Unsafe } {
         .Some(move out)
     }
     fn of_locale() -> Vec<u8> {
-        provide { std.mem.Arena } {
-            // LC_CTYPE and CODESET.
-            let _ = IconvSys.setlocale(if std.os.macos() { 2 } else { 0 }, std.ffi.cstr_static(""))
-            let name: u64 = IconvSys.nl_langinfo(if std.os.macos() { 0 } else { 14 })
-            let out: Vec<u8> = []
-            if name != 0 {
-                let at = std.ffi.Ptr.from_raw<u8>(name)
-                while out.len() < 64 && at.read_at(out.len()) != 0 { out.push(at.read_at(out.len())) }
-            }
-            if out.is_empty() { b"UTF-8".to_vec() } else { out }
-        }
+        // LC_CTYPE and CODESET.
+        let _ = IconvSys.setlocale(if std.os.macos() { 2 } else { 0 }, std.ffi.cstr_static(""))
+        let name: str = if IconvSys.nl_langinfo(if std.os.macos() { 0 } else { 14 }) is .Some(set) { set.to_str() ?? "" } else { "" }
+        if name == "" { b"UTF-8".to_vec() } else { std.bytes.of_str(name) }
     }
 }
 
