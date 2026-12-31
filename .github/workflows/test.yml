@@ -18,7 +18,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: tests/linux.sh
         env:
           PART: ${{ matrix.part }}
@@ -34,7 +34,7 @@ jobs:
     env:
       PART: ${{ matrix.part }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: brew install rsync
       - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
       - run: tests/macos.sh
