@@ -4,6 +4,8 @@ Package {
     src: "src"
     entry: "brsync.main"
     toolchain: "0.0.25"
+    // What std has no call for: names as raw bytes below an open directory, owners and other users,
+    // extended attributes, creation times, `iconv`, and what a daemon needs. See src/sys.blood.
     ffi: Ffi { symbols: [
         "readlinkat", "symlinkat", "utimensat", "setattrlistat", "fsetattrlist", "fchmodat", "fchownat", "fchmod", "fchown", "mknodat", "mkfifoat",
         "umask", "geteuid", "getegid", "getgroups", "getpwuid", "getpwnam",

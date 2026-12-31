@@ -1,7 +1,8 @@
 /// Users and groups. Numbers rarely mean the same on two machines, so names travel with them.
 namespace brsync
 
-/// The text a C pointer leads to.
+/// The text a C pointer leads to, up to its zero or 256 bytes. Only for the names in the records
+/// of [[Accounts]], which the system ends in a zero.
 priv fn text_at(address: u64) -> Vec<u8> needs { std.Unsafe } {
     let out: Vec<u8> = []
     let at = std.ffi.Ptr.from_raw<u8>(address)

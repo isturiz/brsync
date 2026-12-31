@@ -43,6 +43,9 @@ pub fn hook_command(text: str, vars: Vec<(str, str)>) -> str needs { std.sys.Env
     fill_in(text, vars)
 }
 
+/// The settings hold commands for a shell, with its quotes, pipes and variables, as in stock rsync.
+/// They're the administrator's own. What a client says goes into the environment, and into the
+/// command only by way of [[hook_command]].
 priv fn shell_words(command: str) -> Vec<Vec<u8>> needs { std.sys.Env } {
     let shell: str = std.os.env("RSYNC_SHELL") ?? "/bin/sh"
     [std.bytes.of_str(shell), b"-c".to_vec(), std.bytes.of_str(command)]

@@ -90,6 +90,7 @@ priv fn run() -> u8
 }
 
 pub fn main() -> u8 {
+    // `std.Unsafe` is for the two layers below. `run` doesn't ask for it, so nothing else can use it.
     provide { std.sys.Host, std.os.Libc, Posix, XattrSys, IconvSys, NameSys, std.sys.ProcSys, std.Unsafe } {
         provide { Accounts.Live, Charsets.Live, std.tasks.PoolTasks } { run() }
     }
