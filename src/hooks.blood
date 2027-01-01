@@ -108,7 +108,8 @@ pub fn Hook.run(h: Hook, vars: Vec<(str, str)>) -> (i32, Vec<u8>) needs { std.os
 
 priv fn Hook.tell(h: Hook, vars: Vec<(str, str)>) needs { std.os.Libc } {
     let words = std.bytes.Bytes.new()
-    for v in as_env(vars) { words.push_bytes(v); words.push_byte(0) }
+    // A zero ends each of them, so none can have one of its own.
+    for v in as_env(vars) { words.push_bytes(v[0..std.bytes.find_byte(v, 0, v.len(), 0)]); words.push_byte(0) }
     words.push_byte(0)
     write_fully(h.tell_fd, words)
 }

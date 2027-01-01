@@ -16,6 +16,7 @@ priv fn Conn.read_until(mut c: Conn, stop: u8) -> Vec<u8> needs { std.os.Libc } 
         let b: u8 = c.read_u8()?
         if b == stop { return out }
         if out.len() >= LINE_MAX { fail Fault.stream("a line that doesn't end") }
+        if b == 0 { fail Fault.stream("a line with a zero byte") }
         out.push(b)
     }
 }
