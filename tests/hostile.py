@@ -253,10 +253,40 @@ def raced(ours, tmp, seconds, way):
     return bad
 
 
+def meddling(ours, tmp):
+    """Words for the programs that brsync runs: arguments of a client for those of a daemon, and hosts for those of a client."""
+    top = f"{tmp}/w"; shutil.rmtree(top, ignore_errors=True); os.makedirs(f"{top}/mod"); open(f"{top}/mod/f", "w").write("f"); bad = 0
+    open(f"{top}/hook", "w").write(f"#!/bin/sh\nexport -p > {top}/told\n"); open(f"{top}/rsh", "w").write(f'#!/bin/sh\nprintf "%s\\n" "$@" > {top}/argv\nexit 9\n'); [os.chmod(f"{top}/{f}", 0o755) for f in ("hook", "rsh")]
+    with socket.create_server(("127.0.0.1", 0)) as s: port = s.getsockname()[1]
+    with open(f"{top}/conf", "w") as f: f.write(f"port = {port}\naddress = 127.0.0.1\nuse chroot = no\n" + ("uid = 0\ngid = 0\n" if os.geteuid() == 0 else "") + f"[m]\npath = {top}/mod\npre-xfer exec = {top}/hook\n")
+    daemon = subprocess.Popen([ours, "--daemon", "--no-detach", f"--config={top}/conf"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try: socket.create_connection(("127.0.0.1", port), 1).close(); break
+        except OSError: time.sleep(0.05)
+    for protocol, stop in ((28, b"\n"), (29, b"\n"), (31, b"\0")):
+        for path in (b"m/f", b"m/f\0PLANTED=1", b"m/f\0\0PLANTED=1"):
+            if os.path.exists(f"{top}/told"): os.remove(f"{top}/told")
+            with socket.create_connection(("127.0.0.1", port)) as c:
+                c.settimeout(10); f = c.makefile("rb"); f.readline(); c.sendall(b"@RSYNCD: %d.0%s\nm\n" % (protocol, b" md5" if protocol > 30 else b"")); f.readline()
+                try: c.sendall(stop.join([b"--server", b"--sender", b"-r", b".", path]) + stop + stop); c.shutdown(socket.SHUT_WR); f.read()
+                except OSError: pass
+            time.sleep(0.2); told = open(f"{top}/told").read() if os.path.exists(f"{top}/told") else ""
+            ok = not any(line.split("=")[0].endswith("PLANTED") for line in told.splitlines()) and ("RSYNC_REQUEST" in told or b"\0" in path); bad += not ok; print(f"{'ok  ' if ok else 'FAIL'} an argument for a daemon's program, protocol {protocol}: {path!r}")
+    daemon.terminate(); daemon.wait()
+    for host, good in (("far-1.example", True), ("[::1]", True), ("a;touch${IFS}mark;", False), ("$(touch${IFS}mark)", False), ("a|touch\tmark", False), ("a\ntouch\tmark\n", False), ("-oProxyCommand=x", False), ("[-x]", False), ("u@-x", False)):
+        for kind, args, env in (("a shell", ["-e", f"{top}/rsh", "--", f"{host}:f", f"{top}/got"], {}), ("a shell to a daemon", ["-e", f"{top}/rsh", "--", f"{host}::m/f", f"{top}/got"], {}), ("a program", ["--", f"{host}::m/f", f"{top}/got"], {"RSYNC_CONNECT_PROG": f"{top}/rsh %H"})):
+            if kind != "a program" and not good and "-" != host.strip("[")[0] and "@-" not in host: continue  # It's a single argument there.
+            if os.path.exists(f"{top}/argv"): os.remove(f"{top}/argv")
+            code = subprocess.run([ours, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=20, cwd=top, env=dict(os.environ, **env)).returncode
+            ran = open(f"{top}/argv").read().split("\n")[0] if os.path.exists(f"{top}/argv") else None
+            ok = not os.path.exists(f"{top}/mark") and (ran == host.strip("[]") if good else ran is None and code in (1, 10)); bad += not ok; print(f"{'ok  ' if ok else 'FAIL'} the host of {kind}: {host!r}, exit {code}")
+    return bad
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("brsync"); ap.add_argument("--rounds", type=int, default=300); ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(); tmp = os.path.realpath(tempfile.mkdtemp(prefix="brsync-hostile."))
     ours = os.path.abspath(a.brsync)
-    try: failures = malicious(ours, tmp) + trespassing(ours, tmp) + raced(ours, tmp, 15, "../secret") + raced(ours, tmp, 15, "kept") + disturbed(ours, tmp, a.rounds, a.seed) + corrupted(ours, tmp, a.rounds, a.seed)
+    try: failures = malicious(ours, tmp) + meddling(ours, tmp) + trespassing(ours, tmp) + raced(ours, tmp, 15, "../secret") + raced(ours, tmp, 15, "kept") + disturbed(ours, tmp, a.rounds, a.seed) + corrupted(ours, tmp, a.rounds, a.seed)
     finally: shutil.rmtree(tmp, ignore_errors=True)
     sys.exit(1 if failures else 0)
