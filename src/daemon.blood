@@ -204,7 +204,7 @@ priv fn reach_daemon(mut c: Conn, o: Options, address: str, port: u16) -> Option
         let i: u64 = 0
         while i < program.len() {
             let pair: bool = program.byte(i) == '%' && i + 1 < program.len()
-            if pair && program.byte(i + 1) == 'H' { command.push(host); i += 2 }
+            if pair && program.byte(i + 1) == 'H' { command.push(host_for_shell(address)?); i += 2 }
             else if pair && program.byte(i + 1) == '%' { command.push("%"); i += 2 }
             else { command.push(program[i..i + 1]); i += 1 }
         }

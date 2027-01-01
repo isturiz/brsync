@@ -241,6 +241,27 @@ pub fn Peer.finish(p: Peer, mut c: Conn, result: Result<u8, Fault>) -> u8 needs 
     }
 }
 
+/// The host in an address: without its user, and without the brackets of an IPv6 address. Whatever
+/// program gets it takes a dash at the start for an option.
+pub fn host_of(address: str) -> str fails { Fault } {
+    let at: u64 = 0
+    for i in 0..address.len() { if address.byte(i) == '@' { at = i + 1 } }
+    let host: str = address[at..address.len()].clone()
+    if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.starts_with("-") { fail Fault.new(EXIT_SYNTAX, "invalid remote host: a name can't start with a dash") }
+    host
+}
+
+/// The host as part of a command for a shell. As in stock rsync, only what a name or an address is
+/// made of gets there.
+pub fn host_for_shell(address: str) -> str fails { Fault } {
+    let host: str = try { host_of(address)? } catch { e => fail Fault { code: EXIT_SOCKET, message: e.message } }
+    let good: bool = host != ""
+    for b in std.bytes.of_str(host) { if !std.text.is_ascii_alnum(b) && std.bytes.find_byte(b"%+-._~:", 0, 7, b) == 7 { good = false } }
+    if !good { fail Fault.new(EXIT_SOCKET, "unsafe host characters for RSYNC_CONNECT_PROG") }
+    "'$host'"
+}
+
 /// The command that runs rsync on `address`, which may begin with a user, through a remote shell.
 /// `named` when the shell's command may have a user already, and the one in `address` is for a
 /// daemon.
@@ -254,10 +275,8 @@ pub fn remote_command(o: Options, shell: Vec<u8>, address: str, named: bool) -> 
     for i in 0..address.len() { if address.byte(i) == '@' { at = i } }
     if at < address.len() {
         if !has_user { argv.push(b"-l".to_vec()); argv.push(std.bytes.of_str(address[0..at])) }
-        argv.push(std.bytes.of_str(address[at + 1..address.len()]))
-    } else {
-        argv.push(std.bytes.of_str(address))
     }
+    argv.push(std.bytes.of_str(host_of(address)?))
     argv.append_move(if o.remote_path.is_empty() { [b"rsync".to_vec()] } else { split_command(o.remote_path) })
     argv
 }

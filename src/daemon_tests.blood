@@ -21,6 +21,13 @@ test "remote places" {
     assert Place.parse(b"[::1]:p", 873)? == Place.Shell { host: "[::1]", path: b"p".to_vec() }
 }
 
+test "a host is only a host" {
+    for (address, host) in [("h", "h"), ("u@h", "h"), ("u@x@h", "h"), ("[::1]", "::1"), ("u@[fe80::1%en0]", "fe80::1%en0"), ("-u@h", "h"), ("", "")] { assert host_of(address)? == host }
+    for bad in ["-x", "u@-x", "[-x]", "@-oProxyCommand=x"] { assert (try host_of(bad.clone())).is_err() }
+    assert host_for_shell("u;x@far-1.example")? == "'far-1.example'" && host_for_shell("[::1]")? == "'::1'"
+    for bad in ["", "-x", "a;b", "$(x)", "a b", "`x`", "a'b", "a\nb", "ñ"] { assert (try host_for_shell(bad.clone())).is_err() }
+}
+
 test "arguments survive a remote shell" {
     assert as_text(quote_for_shell(b"a b$(rm)*", true)) == "a\\ b\\$\\(rm\\)*"
     assert as_text(quote_for_shell(b"-rf", true)) == "./-rf"
